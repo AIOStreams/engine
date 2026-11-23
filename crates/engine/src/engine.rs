@@ -16,8 +16,8 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ pub struct Engine {
     can_keep: bool,
     _port_map: Option<PortMap>,
     state: Option<Arc<State>>,
-    events: Receiver<Event>,
+    events: Mutex<Receiver<Event>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -198,7 +198,7 @@ impl Engine {
             can_keep,
             _port_map: port_map,
             state,
-            events,
+            events: Mutex::new(events),
             thread: Some(thread),
         })
     }
@@ -289,8 +289,9 @@ impl Engine {
             .collect())
     }
 
-    pub fn events(&self) -> &Receiver<Event> {
-        &self.events
+    /// What the engine reports, for one consumer at a time.
+    pub fn events(&self) -> MutexGuard<'_, Receiver<Event>> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
