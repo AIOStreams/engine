@@ -56,6 +56,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiostreams-torrent-host"
+version = "0.1.0"
+dependencies = [
+ "aiostreams-stream",
+ "aiostreams-torrent-engine",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aiostreams-torrent-sim"
 version = "0.1.0"
 dependencies = [
