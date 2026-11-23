@@ -3,7 +3,7 @@ use crate::source::Source;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -15,8 +15,25 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(60);
 const CHUNK: usize = 1 << 20;
 const MAX_HEAD: usize = 16 * 1024;
+/// The largest request body taken, enough for a `.torrent` file.
+const MAX_BODY: usize = 16 << 20;
 
 type Routes = Arc<RwLock<HashMap<String, Arc<dyn Source>>>>;
+
+/// Answers the requests a server gets outside its routes.
+pub trait Handler: Send + Sync {
+    fn handle(&self, request: &Request) -> Reply;
+}
+
+pub enum Reply {
+    /// Served with the request's range, as a route's source is.
+    Source(Arc<dyn Source>),
+    Body {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+}
 
 /// A loopback HTTP server for sources: GET and HEAD with ranges, keep-alive, CORS.
 pub struct Server {
@@ -35,6 +52,10 @@ pub struct Route {
 
 impl Server {
     pub fn bind(addr: SocketAddr) -> io::Result<Server> {
+        Server::bind_with(addr, None)
+    }
+
+    pub fn bind_with(addr: SocketAddr, handler: Option<Arc<dyn Handler>>) -> io::Result<Server> {
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         let routes: Routes = Arc::default();
@@ -42,7 +63,7 @@ impl Server {
         let (accept_routes, accept_stopping) = (routes.clone(), stopping.clone());
         thread::Builder::new()
             .name("stream-accept".into())
-            .spawn(move || accept(listener, accept_routes, accept_stopping))?;
+            .spawn(move || accept(listener, accept_routes, handler, accept_stopping))?;
         Ok(Server {
             addr,
             routes,
@@ -97,17 +118,22 @@ impl Drop for Route {
     }
 }
 
-fn accept(listener: TcpListener, routes: Routes, stopping: Arc<AtomicBool>) {
+fn accept(
+    listener: TcpListener,
+    routes: Routes,
+    handler: Option<Arc<dyn Handler>>,
+    stopping: Arc<AtomicBool>,
+) {
     for conn in listener.incoming() {
         if stopping.load(Ordering::SeqCst) {
             return;
         }
         let Ok(conn) = conn else { continue };
-        let routes = routes.clone();
+        let (routes, handler) = (routes.clone(), handler.clone());
         let spawned = thread::Builder::new()
             .name("stream-conn".into())
             .spawn(move || {
-                if let Err(e) = serve(conn, &routes) {
+                if let Err(e) = serve(conn, &routes, handler.as_deref()) {
                     log::debug!("stream connection ended: {e}");
                 }
             });
@@ -117,15 +143,16 @@ fn accept(listener: TcpListener, routes: Routes, stopping: Arc<AtomicBool>) {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
+pub struct Request {
+    pub method: String,
+    pub path: String,
     headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
     keep_alive: bool,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -133,12 +160,12 @@ impl Request {
     }
 }
 
-fn serve(mut conn: TcpStream, routes: &Routes) -> io::Result<()> {
+fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) -> io::Result<()> {
     conn.set_nodelay(true)?;
     conn.set_read_timeout(Some(IDLE))?;
     let mut input = BufReader::new(conn.try_clone()?);
     while let Some(request) = read_request(&mut input)? {
-        if !respond(&mut conn, &request, routes)? {
+        if !respond(&mut conn, &request, routes, handler)? {
             return Ok(());
         }
     }
@@ -162,6 +189,7 @@ fn read_request(input: &mut BufReader<TcpStream>) -> io::Result<Option<Request>>
         method: method.to_string(),
         path: path.to_string(),
         headers: Vec::new(),
+        body: Vec::new(),
         keep_alive: version != Some("HTTP/1.0"),
     };
     loop {
@@ -187,32 +215,71 @@ fn read_request(input: &mut BufReader<TcpStream>) -> io::Result<Option<Request>>
     if let Some(connection) = request.header("connection") {
         request.keep_alive = !connection.eq_ignore_ascii_case("close");
     }
+    let length = request
+        .header("content-length")
+        .map_or(Ok(0), str::parse::<usize>)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content length"))?;
+    if length > MAX_BODY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
+    request.body.resize(length, 0);
+    input.read_exact(&mut request.body)?;
     Ok(Some(request))
 }
 
 /// Returns whether the connection stays open for another request.
-fn respond(conn: &mut TcpStream, request: &Request, routes: &Routes) -> io::Result<bool> {
+fn respond(
+    conn: &mut TcpStream,
+    request: &Request,
+    routes: &Routes,
+    handler: Option<&dyn Handler>,
+) -> io::Result<bool> {
     let keep = request.keep_alive;
-    match request.method.as_str() {
-        "OPTIONS" => {
-            return status(
-                conn,
-                204,
-                keep,
-                &[("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())],
-            );
-        }
-        "GET" | "HEAD" => {}
-        _ => return status(conn, 405, keep, &[]),
+    if request.method == "OPTIONS" {
+        return status(
+            conn,
+            204,
+            keep,
+            &[("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())],
+        );
     }
-    let token = request
-        .path
-        .strip_prefix("/s/")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("");
-    let Some(source) = routes.read().unwrap().get(token).cloned() else {
+    let source = match (request.path.strip_prefix("/s/"), handler) {
+        (Some(rest), _) => {
+            let token = rest.split('/').next().unwrap_or("");
+            routes.read().unwrap().get(token).cloned()
+        }
+        (None, Some(handler)) => match handler.handle(request) {
+            Reply::Source(source) => Some(source),
+            Reply::Body {
+                status,
+                content_type,
+                body,
+            } => {
+                let length = body.len().to_string();
+                head(
+                    conn,
+                    status,
+                    keep,
+                    &[
+                        ("Content-Type", content_type.into()),
+                        ("Content-Length", length),
+                    ],
+                )?;
+                conn.write_all(&body)?;
+                return Ok(keep);
+            }
+        },
+        (None, None) => None,
+    };
+    let Some(source) = source else {
         return status(conn, 404, keep, &[]);
     };
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return status(conn, 405, keep, &[]);
+    }
     let info = match source.info(INFO_TIMEOUT) {
         Ok(info) => info,
         Err(e) if e.kind() == io::ErrorKind::TimedOut => return status(conn, 504, keep, &[]),
@@ -292,12 +359,18 @@ fn head(conn: &mut TcpStream, code: u16, keep: bool, extra: &[(&str, String)]) -
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "",
     }
@@ -417,5 +490,35 @@ mod tests {
         drop(route);
         let gone = exchange(server.addr(), &format!("GET {path} HTTP/1.0\r\n\r\n"));
         assert!(gone.starts_with("HTTP/1.1 404"));
+    }
+
+    struct Echo;
+
+    impl Handler for Echo {
+        fn handle(&self, request: &Request) -> Reply {
+            match request.method.as_str() {
+                "POST" => Reply::Body {
+                    status: 200,
+                    content_type: "text/plain",
+                    body: request.body.clone(),
+                },
+                _ => Reply::Source(Arc::new(Bytes((b'a'..=b'z').collect()))),
+            }
+        }
+    }
+
+    #[test]
+    fn hands_other_requests_to_the_handler() {
+        let server =
+            Server::bind_with("127.0.0.1:0".parse().unwrap(), Some(Arc::new(Echo))).unwrap();
+        let out = exchange(
+            server.addr(),
+            "POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloGET /y HTTP/1.1\r\nRange: bytes=0-2\r\nConnection: close\r\n\r\n",
+        );
+        let (first, second) = out.split_once("hello").unwrap();
+        assert!(
+            first.starts_with("HTTP/1.1 200 OK\r\n") && first.contains("Content-Length: 5\r\n")
+        );
+        assert!(second.starts_with("HTTP/1.1 206") && second.ends_with("abc"));
     }
 }
