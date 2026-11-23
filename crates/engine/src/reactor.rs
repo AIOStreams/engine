@@ -26,6 +26,9 @@ pub(crate) const LSD: Token = Token(5);
 const FIRST_CONN: usize = 6;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
+/// A stream socket hands over all it holds, so a short read drained it. Windows only
+/// signals a socket again after a read that would block, so there it reads on.
+const SHORT_READ_DRAINS: bool = !cfg!(windows);
 const NET_CHECK: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTALS_EVERY: Duration = Duration::from_secs(60);
@@ -769,34 +772,38 @@ impl Reactor {
     /// Moves a connection's handshake with the proxy along; the session hears of the
     /// connection once the proxy has made it.
     fn negotiate(&mut self, token: Token, now: Time) {
-        let Some(c) = self.conns.get_mut(&token) else {
-            return;
-        };
-        let id = c.id;
-        let mut buf = [0u8; 512];
-        let n = match c.stream.read(&mut buf) {
-            Ok(0) => return self.drop_conn(id, true, now),
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return,
-            Err(_) => return self.drop_conn(id, true, now),
-        };
-        let Some(h) = c.socks.as_mut() else {
-            return;
-        };
-        match h.received(&buf[..n]) {
-            Ok(None) => {
-                let out = h.take_output();
-                if !out.is_empty() && c.stream.write_all(&out).is_err() {
-                    self.drop_conn(id, true, now);
+        loop {
+            let Some(c) = self.conns.get_mut(&token) else {
+                return;
+            };
+            let id = c.id;
+            let mut buf = [0u8; 512];
+            let n = match c.stream.read(&mut buf) {
+                Ok(0) => return self.drop_conn(id, true, now),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return self.drop_conn(id, true, now),
+            };
+            let Some(h) = c.socks.as_mut() else {
+                return;
+            };
+            match h.received(&buf[..n]) {
+                Ok(None) => {
+                    let out = h.take_output();
+                    if !out.is_empty() && c.stream.write_all(&out).is_err() {
+                        return self.drop_conn(id, true, now);
+                    }
                 }
-            }
-            Ok(Some(_)) => {
-                c.socks = None;
-                self.session.connected(id, now);
-            }
-            Err(e) => {
-                log::debug!("the proxy did not connect {id:?}: {e}");
-                self.drop_conn(id, true, now);
+                Ok(Some(_)) => {
+                    c.socks = None;
+                    self.session.connected(id, now);
+                    return self.again.push(token);
+                }
+                Err(e) => {
+                    log::debug!("the proxy did not connect {id:?}: {e}");
+                    return self.drop_conn(id, true, now);
+                }
             }
         }
     }
@@ -820,8 +827,7 @@ impl Reactor {
                 .read_vectored(&mut [IoSliceMut::new(first), IoSliceMut::new(then)])
             {
                 Ok(0) => return self.drop_conn(id, true, now),
-                // A stream socket hands over all it holds, so a short read drained it.
-                Ok(n) if n < room => return self.session.received(id, n, now),
+                Ok(n) if SHORT_READ_DRAINS && n < room => return self.session.received(id, n, now),
                 Ok(n) => self.session.received(id, n, now),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
