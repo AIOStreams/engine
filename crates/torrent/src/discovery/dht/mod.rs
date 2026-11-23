@@ -41,6 +41,10 @@ pub(crate) struct Dht {
     queries: HashMap<u16, Query>,
     tid: u16,
     found: Vec<(InfoHash, Vec<SocketAddr>)>,
+    /// The bootstrap hosts have been asked for this run.
+    booted: bool,
+    /// Some node answered this run.
+    answered: bool,
 }
 
 impl Dht {
@@ -55,6 +59,8 @@ impl Dht {
             queries: HashMap::new(),
             tid: 0,
             found: Vec::new(),
+            booted: false,
+            answered: false,
         }
     }
 
@@ -62,11 +68,13 @@ impl Dht {
         std::mem::take(&mut self.found)
     }
 
-    /// Starts resolving the bootstrap hosts when nothing is known yet.
+    /// Asks for the bootstrap hosts once per run until some node has answered, even
+    /// with nodes from an earlier run, which may all have gone since.
     fn boot(&mut self, out: &mut Outbox) {
-        if !self.nodes.is_empty() || !self.resolving.is_empty() {
+        if self.booted || self.answered {
             return;
         }
+        self.booted = true;
         for host in &self.bootstrap {
             let Some((name, port)) = host.rsplit_once(':') else {
                 continue;
@@ -213,6 +221,7 @@ impl Dht {
         };
         let lookup = query.lookup;
         if let Some(node) = response.id.filter(|_| !response.error) {
+            self.answered = true;
             self.add_node(node, from);
         }
         if let Some(l) = self.lookups.get_mut(&lookup) {
@@ -253,6 +262,15 @@ impl Dht {
         self.lookups
             .retain(|_, l| now.since(l.started) < LOOKUP_LIMIT);
         self.pump_all(now, out);
+    }
+
+    /// Nodes that answered, the most recent last: worth starting from next run.
+    pub fn good_nodes(&self) -> Vec<(NodeId, SocketAddr)> {
+        self.nodes
+            .iter()
+            .filter(|(id, _)| *id != UNKNOWN)
+            .copied()
+            .collect()
     }
 
     pub fn deadline(&self) -> Option<Time> {

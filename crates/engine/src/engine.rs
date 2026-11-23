@@ -106,7 +106,10 @@ impl Engine {
             }
             None => None,
         };
-        let session = Session::new(config, random_seed(), Time::ZERO);
+        let mut session = Session::new(config, random_seed(), Time::ZERO);
+        if let Some(state) = &state {
+            session.add_dht_nodes(state.dht_nodes());
+        }
         let reactor = Reactor::new(
             poll,
             session,

@@ -214,6 +214,19 @@ impl Session {
             .map_or_else(Vec::new, |t| t.good_peers(max))
     }
 
+    /// DHT nodes that answered, to hand back to `add_dht_nodes` next run.
+    pub fn dht_nodes(&self) -> Vec<([u8; 20], SocketAddr)> {
+        self.dht.as_ref().map_or_else(Vec::new, Dht::good_nodes)
+    }
+
+    pub fn add_dht_nodes(&mut self, nodes: impl IntoIterator<Item = ([u8; 20], SocketAddr)>) {
+        if let Some(dht) = self.dht.as_mut() {
+            for (id, addr) in nodes {
+                dht.add_node(id, addr);
+            }
+        }
+    }
+
     pub fn torrent_of(&self, stream: StreamId) -> Option<InfoHash> {
         self.streams.get(&stream).copied()
     }
@@ -594,6 +607,7 @@ impl Session {
             if let Some(t) = self.torrents.get_mut(&hash)
                 && !t.is_private()
             {
+                log::debug!("{hash}: the DHT gave {} peers", peers.len());
                 t.add_peers(peers, Origin::Dht, &mut ctx!(self, now, memory));
             }
         }

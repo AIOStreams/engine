@@ -106,6 +106,27 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// DHT nodes that answered last run.
+    pub fn dht_nodes(&self) -> Vec<([u8; 20], SocketAddr)> {
+        let text = fs::read_to_string(self.dir.join("dht")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let (id, addr) = line.split_once(' ')?;
+                let id: InfoHash = id.parse().ok()?;
+                Some((*id.as_bytes(), addr.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// The DHT nodes file to write.
+    pub fn dht_file(&self, nodes: &[([u8; 20], SocketAddr)]) -> (PathBuf, Vec<u8>) {
+        let text: String = nodes
+            .iter()
+            .map(|(id, addr)| format!("{} {addr}\n", InfoHash::new(*id)))
+            .collect();
+        (self.dir.join("dht"), text.into_bytes())
+    }
+
     pub fn last(&self, hash: InfoHash) -> Option<LastOutcome> {
         let last = *self.outcomes.lock().unwrap().get(&hash)?;
         let age = SystemTime::now()

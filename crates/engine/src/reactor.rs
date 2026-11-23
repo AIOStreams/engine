@@ -1,7 +1,7 @@
 use crate::dns;
 use crate::net::Net;
 use crate::socks::{self, Route};
-use crate::state::{Outcome, PEERS_KEPT, State};
+use crate::state::{self, Outcome, PEERS_KEPT, State};
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
     Action, ConnId, Counts, Event, Failure, InfoHash, Phase, Read, ReaderId, Session, Source,
@@ -230,7 +230,12 @@ impl Reactor {
                     let id = self.session.scrape(sources, within, now);
                     self.scrapes.insert(id, reply);
                 }
-                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
+                    if let Some(state) = self.state.clone() {
+                        self.keep_dht_nodes(&state, true);
+                    }
+                    return false;
+                }
                 Err(TryRecvError::Empty) => return true,
             }
         }
@@ -357,6 +362,7 @@ impl Reactor {
             let (path, bytes) = state.record(hash, outcome);
             self.workers.run(Job::Write { path, bytes });
         }
+        self.keep_dht_nodes(&state, false);
         let peers = self.session.good_peers(hash, PEERS_KEPT);
         if !peers.is_empty() {
             let text: String = peers.iter().map(|p| format!("{p}\n")).collect();
@@ -365,6 +371,20 @@ impl Reactor {
                 path,
                 bytes: text.into_bytes(),
             });
+        }
+    }
+
+    /// Saves the DHT nodes that answered; `now` writes them on this thread, as on the way out.
+    fn keep_dht_nodes(&self, state: &State, now: bool) {
+        let nodes = self.session.dht_nodes();
+        if nodes.is_empty() {
+            return;
+        }
+        let (path, bytes) = state.dht_file(&nodes);
+        if now {
+            let _ = state::write_file(&path, &bytes);
+        } else {
+            self.workers.run(Job::Write { path, bytes });
         }
     }
 
