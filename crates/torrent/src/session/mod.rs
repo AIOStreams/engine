@@ -118,7 +118,11 @@ impl Session {
     /// Splits the disk cache evenly between the torrents not parked, shrinking any
     /// that now hold more than their share.
     fn share_disk(&mut self, now: Time) {
-        let open = self.torrents.values().filter(|t| !t.is_parked()).count();
+        let open = self
+            .torrents
+            .values()
+            .filter(|t| !t.is_parked() && !t.is_kept())
+            .count();
         self.disk_share = self.config.disk / open.max(1) as u64;
         let memory = self.memory_share();
         for t in self.torrents.values_mut() {
@@ -130,7 +134,7 @@ impl Session {
         let active = self
             .torrents
             .values()
-            .filter(|t| t.is_active())
+            .filter(|t| t.is_busy())
             .count()
             .max(1) as u64;
         self.config.memory / active
@@ -224,6 +228,32 @@ impl Session {
                 break;
             };
             self.park(hash, now);
+        }
+        self.share_disk(now);
+    }
+
+    /// Unparks kept torrents still filling, the longest waiting first, while there is room.
+    fn resume_fills(&mut self, now: Time) {
+        let active = self.torrents.values().filter(|t| !t.is_parked()).count();
+        let room = self.config.max_active.saturating_sub(active);
+        if room == 0 {
+            return;
+        }
+        let mut waiting: Vec<(Time, InfoHash)> = self
+            .torrents
+            .iter()
+            .filter(|(_, t)| t.is_parked() && t.is_filling())
+            .map(|(h, t)| (t.last_used(), *h))
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        waiting.sort_unstable();
+        let memory = self.memory_share();
+        for (_, hash) in waiting.into_iter().take(room) {
+            if let Some(t) = self.torrents.get_mut(&hash) {
+                t.unpark(&mut ctx!(self, now, memory));
+            }
         }
         self.share_disk(now);
     }
@@ -335,6 +365,23 @@ impl Session {
         self.torrents
             .get(self.streams.get(&stream)?)?
             .buffered(stream)
+    }
+
+    /// Keeps the torrent's files, all of them or those listed, in the host's download
+    /// folder. `Event::Completed` follows once every piece of them is written.
+    pub fn keep(
+        &mut self,
+        hash: InfoHash,
+        files: Option<Vec<usize>>,
+        now: Time,
+    ) -> Result<(), Error> {
+        let memory = self.memory_share();
+        let t = self.torrents.get_mut(&hash).ok_or(Error::UnknownTorrent)?;
+        t.unpark(&mut ctx!(self, now, memory));
+        t.keep(files, &mut ctx!(self, now, memory));
+        self.admit(hash, now);
+        self.next_tick = now;
+        Ok(())
     }
 
     /// Starts streaming a file. `StreamReady` follows once the file is known.
@@ -596,6 +643,7 @@ impl Session {
         if !idle.is_empty() {
             self.share_disk(now);
         }
+        self.resume_fills(now);
         let memory = self.memory_share();
         let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
         for hash in hashes {
@@ -630,7 +678,7 @@ impl Session {
         self.route_tracker_results(now);
         self.route_dht_peers(now);
         self.drain_dht_nodes();
-        let active = self.torrents.values().any(|t| t.is_active());
+        let active = self.torrents.values().any(|t| t.is_busy());
         self.next_tick = now + if active { ACTIVE_TICK } else { IDLE_TICK };
     }
 

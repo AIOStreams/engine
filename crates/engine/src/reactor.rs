@@ -319,7 +319,12 @@ impl Reactor {
                 }
                 Action::Get { id, url } => self.workers.run(Job::Get { id, url }),
                 Action::Hash { id, data } => self.workers.run(Job::Hash { id, data }),
-                Action::OpenCache { torrent } => self.cache(DiskJob::Open(torrent)),
+                Action::OpenCache { torrent, keep } => {
+                    let meta = keep.then(|| self.session.metainfo(torrent)).flatten();
+                    if let Some(disk) = &self.disk {
+                        disk.open(torrent, meta.as_deref());
+                    }
+                }
                 Action::Write {
                     torrent,
                     piece,

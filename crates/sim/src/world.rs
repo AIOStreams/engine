@@ -82,6 +82,8 @@ pub struct Outcome {
     pub reopens: u32,
     pub peak_memory: u64,
     pub seek_wait: Option<Duration>,
+    /// When every piece of the kept files was written.
+    pub completed: Option<Duration>,
     /// Real time spent inside the core.
     pub engine: Duration,
 }
@@ -106,6 +108,9 @@ impl fmt::Display for Outcome {
         )?;
         if let Some(wait) = self.seek_wait {
             write!(f, " | seek {:.2} s", wait.as_secs_f64())?;
+        }
+        if let Some(done) = self.completed {
+            write!(f, " | kept in {:.1} s", done.as_secs_f64())?;
         }
         if !self.finished {
             write!(f, " | DID NOT FINISH")?;
@@ -143,6 +148,8 @@ pub struct World {
     /// Pieces in the disk cache; reads give back the content's own bytes.
     disk: HashSet<u32>,
     disk_free: Time,
+    keep: bool,
+    completed: Option<Time>,
 }
 
 impl World {
@@ -176,6 +183,11 @@ impl World {
         let stream = session
             .open(hash, FileChoice::Largest, opts, Time::ZERO)
             .expect("the torrent was just added");
+        if scenario.keep {
+            session
+                .keep(hash, None, Time::ZERO)
+                .expect("the torrent was just added");
+        }
         let reader = session
             .reader(stream, Time::ZERO)
             .expect("the stream was just opened");
@@ -205,13 +217,17 @@ impl World {
             peak_memory: 0,
             disk: HashSet::new(),
             disk_free: Time::ZERO,
+            keep: scenario.keep,
+            completed: None,
         }
     }
 
     pub fn run(mut self) -> Outcome {
         self.drain();
         self.player_turn();
-        while !self.player.finished(self.now) && self.now.since(Time::ZERO) < LIMIT {
+        while (!self.player.finished(self.now) || (self.keep && self.completed.is_none()))
+            && self.now.since(Time::ZERO) < LIMIT
+        {
             let next = self.queue.peek().map(|s| s.at);
             let deadline = self.session.deadline();
             if next.is_none_or(|at| deadline <= at) {
@@ -419,8 +435,10 @@ impl World {
             }
         }
         while let Some(event) = self.session.poll_event() {
-            if let Event::Corrupt { .. } = event {
-                self.corrupt_events += 1;
+            match event {
+                Event::Corrupt { .. } => self.corrupt_events += 1,
+                Event::Completed { .. } => self.completed = Some(self.now),
+                _ => {}
             }
         }
     }
@@ -494,7 +512,7 @@ impl World {
     }
 
     fn outcome(mut self) -> Outcome {
-        let finished = self.player.finished(self.now);
+        let finished = self.player.finished(self.now) && (!self.keep || self.completed.is_some());
         let stats = self.session.stats(self.hash).unwrap_or_default();
         Outcome {
             start: self.player.started.map(|t| t.since(Time::ZERO)),
@@ -509,6 +527,7 @@ impl World {
             reopens: self.reopens,
             peak_memory: self.peak_memory,
             seek_wait: self.player.seek_wait,
+            completed: self.completed.map(|t| t.since(Time::ZERO)),
             engine: self.engine,
         }
     }

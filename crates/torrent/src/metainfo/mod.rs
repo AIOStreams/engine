@@ -23,6 +23,7 @@ pub struct Metainfo {
     piece_length: u32,
     hashes: Box<[[u8; 20]]>,
     files: Box<[File]>,
+    single: bool,
     length: u64,
     private: bool,
     trackers: Vec<String>,
@@ -125,6 +126,7 @@ impl Metainfo {
             piece_length: piece_length as u32,
             hashes,
             files,
+            single: dict.list("files").is_none(),
             length,
             private: dict.int("private") == Some(1),
             trackers: Vec::new(),
@@ -180,6 +182,11 @@ impl Metainfo {
 
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    /// A one-file torrent's name is its file's; otherwise it names the folder holding the files.
+    pub fn is_single_file(&self) -> bool {
+        self.single
     }
 
     pub fn files(&self) -> &[File] {

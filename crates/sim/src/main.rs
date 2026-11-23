@@ -110,8 +110,9 @@ fn mean(outcomes: &[Outcome]) -> String {
     let unfinished = outcomes.iter().filter(|o| !o.finished).count();
     let bad = outcomes.iter().map(|o| o.bad_bytes).sum::<u64>();
     let sought = outcomes.iter().any(|o| o.seek_wait.is_some());
+    let kept = outcomes.iter().any(|o| o.completed.is_some());
     format!(
-        "start {:>5.2} s | rebuffered {:>5.1} s x{:<3.1} | down {:>6.1} MiB wasted {:>5.1} MiB | hash fails {:.1} | memory {:>5.1} MiB | core {:>4.0} ms{}{}{}{}",
+        "start {:>5.2} s | rebuffered {:>5.1} s x{:<3.1} | down {:>6.1} MiB wasted {:>5.1} MiB | hash fails {:.1} | memory {:>5.1} MiB | core {:>4.0} ms{}{}{}{}{}",
         avg(&|o| o.start.unwrap_or(Duration::ZERO).as_secs_f64()),
         avg(&|o| o.stalled.as_secs_f64()),
         avg(&|o| o.stalls as f64),
@@ -123,6 +124,12 @@ fn mean(outcomes: &[Outcome]) -> String {
         if sought {
             let wait = avg(&|o| o.seek_wait.unwrap_or(Duration::ZERO).as_secs_f64());
             format!(" | seek {wait:.2} s")
+        } else {
+            String::new()
+        },
+        if kept {
+            let secs = avg(&|o| o.completed.unwrap_or_default().as_secs_f64());
+            format!(" | kept in {secs:.1} s")
         } else {
             String::new()
         },

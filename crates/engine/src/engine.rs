@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::Disk;
+use crate::disk::{Disk, Folders};
 use crate::net::{Bind, Net};
 use crate::reactor::{Command, LISTEN, Reactor, WAKER};
 use crate::socks::{self, Proxy, Route};
@@ -49,6 +49,7 @@ impl Shared {
 /// hashing, name lookups and HTTP trackers.
 pub struct Engine {
     shared: Arc<Shared>,
+    can_keep: bool,
     state: Option<Arc<State>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
@@ -67,6 +68,8 @@ pub struct Options {
     /// Where the disk cache of `Config::disk` bytes goes; `cache` in the state
     /// folder when not given. Without either there is no disk cache.
     pub cache: Option<PathBuf>,
+    /// Where kept torrents' files are written. Without it nothing can be kept.
+    pub downloads: Option<PathBuf>,
 }
 
 /// What trackers and the engine's memory say of a torrent.
@@ -100,17 +103,27 @@ impl Engine {
         let cache = options
             .cache
             .or_else(|| state.as_ref().map(|s| s.dir().join("cache")));
-        let disk = match cache {
-            Some(dir) if config.disk > 0 => Some(Disk::start(
-                dir,
-                config.disk,
-                done_tx.clone(),
-                waker.clone(),
-            )?),
-            _ => {
-                config.disk = 0;
-                None
+        if cache.is_none() {
+            config.disk = 0;
+        }
+        let records = state
+            .as_ref()
+            .map(|s| s.dir().join("kept"))
+            .or_else(|| options.downloads.as_ref().map(|d| d.join(".kept")))
+            .or_else(|| cache.as_ref().map(|c| c.join("kept")));
+        let can_keep = options.downloads.is_some();
+        let disk = match records {
+            Some(records) if config.disk > 0 || can_keep => {
+                let folders = Folders {
+                    cache: cache
+                        .filter(|_| config.disk > 0)
+                        .map(|dir| (dir, config.disk)),
+                    downloads: options.downloads,
+                    records,
+                };
+                Some(Disk::start(folders, done_tx.clone(), waker.clone())?)
             }
+            _ => None,
         };
         let user_agent = config.client.clone();
         let proxy = options.proxy.as_ref();
@@ -147,6 +160,7 @@ impl Engine {
             .spawn(move || reactor.run())?;
         Ok(Engine {
             shared: Arc::new(Shared { commands, waker }),
+            can_keep,
             state,
             events,
             thread: Some(thread),
@@ -174,6 +188,16 @@ impl Engine {
             known = known.peer(peer);
         }
         source.merge(known)
+    }
+
+    /// Keeps a torrent's files, all of them or those listed, in the download folder.
+    pub fn keep(&self, hash: InfoHash, files: Option<Vec<usize>>) -> Result<(), Error> {
+        if !self.can_keep {
+            return Err(Error::NoDownloadFolder);
+        }
+        Ok(self
+            .shared
+            .call(move |session, now| session.keep(hash, files, now))??)
     }
 
     pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {

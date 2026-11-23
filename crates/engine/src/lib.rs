@@ -24,6 +24,8 @@ use std::fmt;
 pub enum Error {
     Torrent(aiostreams_torrent::Error),
     Stopped,
+    /// Keeping files needs a download folder in `Options`.
+    NoDownloadFolder,
 }
 
 impl fmt::Display for Error {
@@ -31,6 +33,7 @@ impl fmt::Display for Error {
         match self {
             Error::Torrent(e) => e.fmt(f),
             Error::Stopped => f.write_str("the torrent engine has stopped"),
+            Error::NoDownloadFolder => f.write_str("no download folder to keep files in"),
         }
     }
 }

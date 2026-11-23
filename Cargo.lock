@@ -50,6 +50,7 @@ dependencies = [
  "sha1",
  "socket2",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

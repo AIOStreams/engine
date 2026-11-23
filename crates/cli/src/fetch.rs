@@ -1,5 +1,5 @@
 use crate::usage;
-use aiostreams_torrent_engine::torrent::{Event, FileChoice, Source, StreamFile, StreamOptions};
+use aiostreams_torrent_engine::torrent::{Event, FileChoice, StreamFile, StreamOptions};
 use std::error::Error;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
@@ -20,14 +20,6 @@ const MARKS: [u64; 10] = [
     1 << 30,
     2 << 30,
 ];
-
-/// A `.torrent` file's path, a magnet or an info hash.
-fn parse(target: &str) -> Result<Source, Box<dyn Error>> {
-    if std::path::Path::new(target).is_file() {
-        return Ok(Source::torrent(&std::fs::read(target)?)?);
-    }
-    Ok(Source::parse(target)?)
-}
 
 /// Reads a file of a torrent from its start the way a player would, and
 /// prints when each step lands. `--status` adds a line a second; `--again` reads
@@ -57,11 +49,11 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     let target = target.ok_or("which torrent?")?;
-    let source = parse(&target)?.sources(&sources);
+    let source = crate::source(&target)?.sources(&sources);
 
     let start = Instant::now();
     let at = move || format!("[{:>6} ms]", start.elapsed().as_millis());
-    let engine = crate::start_engine()?;
+    let engine = crate::start_engine(None)?;
     let opts = StreamOptions {
         bitrate: rate.map(|r| r as u64),
         ..Default::default()

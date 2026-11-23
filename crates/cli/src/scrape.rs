@@ -22,7 +22,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|t| Ok(Source::parse(t)?.sources(&sources)))
         .collect::<Result<Vec<Source>, Box<dyn Error>>>()?;
-    let engine = crate::start_engine()?;
+    let engine = crate::start_engine(None)?;
     let start = Instant::now();
     let counts = engine.scrape(list, WITHIN)?;
     for s in counts {

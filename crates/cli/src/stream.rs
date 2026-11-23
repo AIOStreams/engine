@@ -1,5 +1,5 @@
 use aiostreams_stream::Server;
-use aiostreams_torrent_engine::torrent::{FileChoice, Source, StreamFile, StreamOptions};
+use aiostreams_torrent_engine::torrent::{FileChoice, StreamFile, StreamOptions};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,13 +25,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     let target = target.ok_or("which torrent?")?;
-    let source = if std::path::Path::new(&target).is_file() {
-        Source::torrent(&std::fs::read(&target)?)?
-    } else {
-        Source::parse(&target)?
-    };
+    let source = crate::source(&target)?;
 
-    let engine = crate::start_engine()?;
+    let engine = crate::start_engine(None)?;
     let hash = engine.add(source.sources(sources))?;
     let stream = Arc::new(engine.open(hash, choice, StreamOptions::default())?);
     let server = Server::bind(listen)?;

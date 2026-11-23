@@ -22,6 +22,8 @@ pub struct Scenario {
     pub seek: Option<(u64, u64)>,
     pub disk: u64,
     pub profile: Profile,
+    /// Keeps the torrent's files, running until every piece is written.
+    pub keep: bool,
     pub peers: fn(&mut Rng) -> Vec<Behaviour>,
 }
 
@@ -37,6 +39,7 @@ pub fn all() -> Vec<Scenario> {
         seek: None,
         disk: 0,
         profile: Profile::Desktop,
+        keep: false,
         peers,
     };
     vec![
@@ -115,6 +118,25 @@ pub fn all() -> Vec<Scenario> {
                 "lite-back",
                 "lite, going back to the start from 96 MiB",
                 16 << 20,
+                healthy,
+            )
+        },
+        Scenario {
+            keep: true,
+            play: 16 << 20,
+            ..base(
+                "download",
+                "healthy, keeping the whole torrent",
+                1 << 20,
+                healthy,
+            )
+        },
+        Scenario {
+            keep: true,
+            ..base(
+                "watch-keep",
+                "healthy, keeping the torrent while one of its files plays",
+                1 << 20,
                 healthy,
             )
         },

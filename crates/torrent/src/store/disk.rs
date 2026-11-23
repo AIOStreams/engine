@@ -36,6 +36,10 @@ impl DiskCache {
         self.writing += len;
     }
 
+    pub fn writes_pending(&self) -> bool {
+        self.writing > 0
+    }
+
     pub fn written(&mut self, len: u64) {
         self.writing = self.writing.saturating_sub(len);
     }

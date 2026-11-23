@@ -1,4 +1,5 @@
 pub(crate) mod demand;
+mod keep;
 mod metadata;
 pub(crate) mod pieces;
 mod schedule;
@@ -17,6 +18,7 @@ use crate::wire::{
 };
 use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
+use keep::Keep;
 use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Sent, Write};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +44,11 @@ const TRIM_EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(20);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+/// Pieces of kept files read back and hashed at once after an unclean stop.
+const RECHECKS: usize = 2;
+/// Pieces of kept files fetched at once in the background.
+const MIN_FILL: usize = 2;
+const MAX_FILL: usize = 32;
 /// Smallest saving worth copying a held piece's remaining bytes for.
 const MIN_TRIM: u64 = 1 << 20;
 /// Long enough without a stream that a re-open or the next file of a pack finds
@@ -99,6 +106,7 @@ pub(crate) struct Torrent {
     store: MemoryStore,
     cached: DiskCache,
     cache_open: bool,
+    keep: Option<Keep>,
     parked: bool,
     last_used: Time,
     /// Pieces being read back from the disk cache.
@@ -140,6 +148,7 @@ impl Torrent {
             store: MemoryStore::default(),
             cached: DiskCache::default(),
             cache_open: false,
+            keep: None,
             parked: false,
             last_used: now,
             loading: HashSet::new(),
@@ -204,6 +213,11 @@ impl Torrent {
         !self.streams.is_empty()
     }
 
+    /// Streaming, or fetching kept files in the background.
+    pub fn is_busy(&self) -> bool {
+        self.is_active() || (self.is_filling() && !self.parked)
+    }
+
     pub fn is_parked(&self) -> bool {
         self.parked
     }
@@ -213,7 +227,10 @@ impl Torrent {
     }
 
     pub fn should_park(&self, now: Time) -> bool {
-        !self.parked && self.streams.is_empty() && now.since(self.last_used) >= PARK_AFTER
+        !self.parked
+            && self.streams.is_empty()
+            && !self.is_filling()
+            && now.since(self.last_used) >= PARK_AFTER
     }
 
     /// Drops every connection and all it holds in memory, keeping the metainfo, the
@@ -235,7 +252,7 @@ impl Torrent {
         self.wants_dirty = true;
     }
 
-    fn unpark(&mut self, ctx: &mut Ctx) {
+    pub fn unpark(&mut self, ctx: &mut Ctx) {
         if !self.parked {
             return;
         }
@@ -247,6 +264,8 @@ impl Torrent {
         self.lookup_next = ctx.now;
         self.book.wake_all();
         self.open_cache(ctx);
+        self.dial(ctx);
+        self.wants_dirty = true;
     }
 
     // Discovery
@@ -979,6 +998,9 @@ impl Torrent {
         self.name = Some(meta.name().to_string());
         self.pieces = Some(pieces);
         self.meta = Some(meta.clone());
+        if let Some(k) = &mut self.keep {
+            k.resolve(&meta);
+        }
         self.open_cache(ctx);
         ctx.out.emit(Event::Metadata {
             torrent: self.hash,
@@ -1455,21 +1477,52 @@ impl Torrent {
         readers
     }
 
-    // Disk cache
+    // Disk store
 
     pub fn open_cache(&mut self, ctx: &mut Ctx) {
-        if ctx.config.disk > 0 && self.meta.is_some() && !self.cache_open && !self.parked {
+        let wanted = ctx.config.disk > 0 || self.keep.is_some();
+        if wanted && self.meta.is_some() && !self.cache_open && !self.parked {
             self.cache_open = true;
-            ctx.out.act(Action::OpenCache { torrent: self.hash });
+            ctx.out.act(Action::OpenCache {
+                torrent: self.hash,
+                keep: self.keep.is_some(),
+            });
         }
     }
 
     fn close_cache(&mut self, ctx: &mut Ctx) {
-        if self.cache_open {
-            self.cache_open = false;
-            self.cached = DiskCache::default();
-            ctx.out.act(Action::CloseCache { torrent: self.hash });
+        if !self.cache_open {
+            return;
         }
+        self.cache_open = false;
+        let cached = std::mem::take(&mut self.cached);
+        if let Some(pieces) = self.pieces.as_mut() {
+            for piece in cached.pieces().filter(|p| !self.store.has_whole(*p)) {
+                pieces.evicted(piece);
+            }
+        }
+        ctx.out.act(Action::CloseCache { torrent: self.hash });
+    }
+
+    /// Keeps the torrent's files from now on: its store reopens as those files.
+    pub fn keep(&mut self, files: Option<Vec<usize>>, ctx: &mut Ctx) {
+        let mut keep = Keep::new(files);
+        if let Some(meta) = &self.meta {
+            keep.resolve(meta);
+        }
+        self.keep = Some(keep);
+        self.close_cache(ctx);
+        self.open_cache(ctx);
+        self.wants_dirty = true;
+        self.assign_due = true;
+    }
+
+    pub fn is_kept(&self) -> bool {
+        self.keep.is_some()
+    }
+
+    pub fn is_filling(&self) -> bool {
+        self.keep.as_ref().is_some_and(|k| !k.completed)
     }
 
     fn cache(&mut self, piece: u32, buf: &Arc<Vec<u8>>, ctx: &mut Ctx) {
@@ -1478,12 +1531,14 @@ impl Torrent {
         };
         let piece_length = meta.piece_length() as u64;
         let (len, budget) = (buf.len() as u64, ctx.disk);
-        if !self.cache_open
-            || budget < piece_length
-            || self.cached.contains(piece)
-            || !self.cached.has_room_to_write(len)
-        {
+        if !self.cache_open || self.cached.contains(piece) {
             return;
+        }
+        match &self.keep {
+            Some(k) if !k.wants(piece) => return,
+            Some(_) => return self.write(piece, buf, ctx),
+            None if budget < piece_length || !self.cached.has_room_to_write(len) => return,
+            None => {}
         }
         let fits = |cached: &DiskCache| (cached.len() as u64 + 1) * piece_length <= budget;
         if !fits(&self.cached) {
@@ -1492,7 +1547,11 @@ impl Torrent {
                 return;
             }
         }
-        self.cached.writing(piece, len);
+        self.write(piece, buf, ctx);
+    }
+
+    fn write(&mut self, piece: u32, buf: &Arc<Vec<u8>>, ctx: &mut Ctx) {
+        self.cached.writing(piece, buf.len() as u64);
         ctx.out.act(Action::Write {
             torrent: self.hash,
             piece,
@@ -1506,6 +1565,9 @@ impl Torrent {
         let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
             return;
         };
+        if self.keep.is_some() {
+            return;
+        }
         let piece_length = meta.piece_length() as u64;
         let mut used = self.cached.len() as u64 * piece_length;
         if used <= budget {
@@ -1582,7 +1644,8 @@ impl Torrent {
         };
         let data = data.filter(|d| d.len() == meta.piece_size(piece) as usize);
         let Some(data) = data else {
-            return self.uncache(piece, ctx);
+            self.uncache(piece, ctx);
+            return self.recheck_kept(ctx);
         };
         let buf = Arc::new(data);
         if self.cached.doubted.contains(&piece) {
@@ -1608,7 +1671,8 @@ impl Torrent {
                 "{}: piece {piece} from the cache failed its hash",
                 self.hash
             );
-            return self.uncache(piece, ctx);
+            self.uncache(piece, ctx);
+            return self.recheck_kept(ctx);
         }
         log::debug!(
             "{}: piece {piece} from the cache passed its hash",
@@ -1617,11 +1681,34 @@ impl Torrent {
         self.cached.doubted.remove(&piece);
         self.store.insert(piece, buf);
         self.on_verified(piece, ctx);
+        self.recheck_kept(ctx);
+    }
+
+    /// Hashes the doubted pieces of kept files in the background, a few at a time.
+    fn recheck_kept(&mut self, ctx: &mut Ctx) {
+        if self.keep.is_none() || !self.cache_open {
+            return;
+        }
+        let room = RECHECKS.saturating_sub(self.loading.len() + self.rechecks.len());
+        let next: Vec<u32> = self
+            .cached
+            .doubted
+            .iter()
+            .copied()
+            .filter(|p| !self.loading.contains(p) && !self.rechecks.contains_key(p))
+            .take(room)
+            .collect();
+        for piece in next {
+            self.load(piece, ctx);
+        }
     }
 
     fn uncache(&mut self, piece: u32, ctx: &mut Ctx) {
         if !self.cached.remove(piece) {
             return;
+        }
+        if let Some(k) = &mut self.keep {
+            k.lost(piece);
         }
         ctx.out.act(Action::Discard {
             torrent: self.hash,
@@ -1643,6 +1730,9 @@ impl Torrent {
         self.cached.written(meta.piece_size(piece) as u64);
         if ok || !self.cached.remove(piece) {
             return;
+        }
+        if let Some(k) = &mut self.keep {
+            k.lost(piece);
         }
         if !self.store.has_whole(piece)
             && let Some(pieces) = self.pieces.as_mut()
@@ -1877,6 +1967,24 @@ impl Torrent {
             pieces.needs(piece) && !store.covers(piece, (from - base) as u32, (to - base) as u32)
         };
         self.wants = demand::wanted(&streams, meta, needs, memory);
+        let piece_length = meta.piece_length() as u64;
+        if let Some(k) = self.keep.as_mut()
+            && self.cache_open
+            && self.cached.has_room_to_write(piece_length)
+        {
+            let window = ((memory / 2 / piece_length) as usize).clamp(MIN_FILL, MAX_FILL);
+            let wanted: HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
+            for piece in k.fill(&self.cached, window, |p| pieces.needs(p)) {
+                if !wanted.contains(&piece) {
+                    self.wants.push(Want {
+                        piece,
+                        urgent: false,
+                        reverse: false,
+                        due: Duration::MAX,
+                    });
+                }
+            }
+        }
         for &piece in self.doubts.keys() {
             if pieces.needs(piece) && !self.wants.iter().any(|w| w.piece == piece) {
                 self.wants.push(Want {
@@ -2000,6 +2108,13 @@ impl Torrent {
         self.assign(ctx);
         self.report_waits(now);
         self.report_verdicts(now, ctx.out);
+        self.recheck_kept(ctx);
+        if let Some(k) = &mut self.keep
+            && k.check(&self.cached)
+        {
+            log::debug!("{}: every kept piece written", self.hash);
+            ctx.out.emit(Event::Completed { torrent: self.hash });
+        }
         self.report_readable(ctx);
     }
 

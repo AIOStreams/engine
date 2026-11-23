@@ -24,24 +24,25 @@ pub enum Action {
     Get { id: u64, url: String },
     /// SHA-1 of the data, then call `hashed`.
     Hash { id: u64, data: Chunk },
-    /// Open the torrent's disk cache, then call `restore_cache` with what it holds.
-    /// Cache actions must run in the order given.
-    OpenCache { torrent: InfoHash },
-    /// Write a verified piece to the torrent's disk cache, then call `written`.
+    /// Open the torrent's disk store, then call `restore_cache` with the pieces it
+    /// holds: the torrent's own files in the host's download folder when `keep`, else
+    /// the cache. Store actions must run in the order given.
+    OpenCache { torrent: InfoHash, keep: bool },
+    /// Write a verified piece to the torrent's disk store, then call `written`.
     Write {
         torrent: InfoHash,
         piece: u32,
         data: Chunk,
     },
-    /// Read a piece back from the torrent's disk cache, then call `loaded`.
+    /// Read a piece back from the torrent's disk store, then call `loaded`.
     Load {
         id: u64,
         torrent: InfoHash,
         piece: u32,
     },
-    /// Delete these pieces from the torrent's disk cache.
+    /// These pieces are no longer held: delete them from the cache, or forget them in kept files.
     Discard { torrent: InfoHash, pieces: Vec<u32> },
-    /// Nothing uses the torrent's disk cache until the next `OpenCache`; its files stay.
+    /// Nothing uses the torrent's disk store until the next `OpenCache`; its files stay.
     CloseCache { torrent: InfoHash },
     /// A read that was pending can be retried.
     Wake(ReaderId),
@@ -79,6 +80,10 @@ pub enum Event {
     /// without waiting for them.
     Readable {
         stream: StreamId,
+    },
+    /// Every piece of the files kept has been written.
+    Completed {
+        torrent: InfoHash,
     },
     /// What trackers said of each torrent a scrape asked about; `None` where none answered.
     Scraped {
