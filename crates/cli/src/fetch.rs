@@ -195,7 +195,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let stats = engine.stats(hash)?.unwrap_or_default();
     println!(
-        "\nread {:.1} MiB in {:.2} s ({:.1} MiB/s after the request) | peers known {} connected {} unchoked {} seeds {} | downloaded {:.1} MiB wasted {:.2} MiB verified {:.1} MiB hash fails {} | memory {:.1} MiB",
+        "\nread {:.1} MiB in {:.2} s ({:.1} MiB/s after the request) | peers known {} connected {} unchoked {} seeds {} | downloaded {:.1} MiB wasted {:.2} MiB verified {:.1} MiB hash fails {} | uploaded {:.1} MiB | memory {:.1} MiB",
         read as f64 / 1048576.0,
         start.elapsed().as_secs_f64(),
         read as f64 / 1048576.0 / secs,
@@ -207,6 +207,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         stats.wasted as f64 / 1048576.0,
         stats.verified as f64 / 1048576.0,
         stats.hash_fails,
+        stats.uploaded as f64 / 1048576.0,
         stats.memory as f64 / 1048576.0,
     );
     if let Some(u) = usage::now() {

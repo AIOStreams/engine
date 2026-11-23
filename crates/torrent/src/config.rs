@@ -33,6 +33,8 @@ pub struct Config {
     pub dht_bootstrap: Vec<String>,
     /// Requests we accept in flight from one peer.
     pub reqq: u32,
+    /// Reach peers over IPv6 too. The engine turns it off on hosts without a global IPv6
+    /// address, and when traffic is bound or proxied.
     pub ipv6: bool,
     /// Open connections encrypted, rather than only retrying encrypted when a peer closes on plaintext.
     pub encrypt_first: bool,
@@ -118,7 +120,7 @@ impl Config {
                 .map(|s| s.to_string())
                 .collect(),
             reqq: 500,
-            ipv6: false,
+            ipv6: true,
             encrypt_first: false,
             listen: None,
             utp: true,

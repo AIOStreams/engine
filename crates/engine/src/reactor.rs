@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 pub(crate) const WAKER: Token = Token(0);
 pub(crate) const UDP: Token = Token(1);
 pub(crate) const LISTEN: Token = Token(2);
-const FIRST_CONN: usize = 3;
+const UDP6: Token = Token(3);
+pub(crate) const LISTEN6: Token = Token(4);
+const FIRST_CONN: usize = 5;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
 const NET_CHECK: Duration = Duration::from_secs(2);
@@ -74,6 +76,7 @@ pub(crate) struct Reactor {
     pub clock: Instant,
     /// None while the bound network is gone.
     udp: Option<UdpSocket>,
+    udp6: Option<UdpSocket>,
     net: Net,
     net_checked: Option<Instant>,
     proxy: Option<Route>,
@@ -86,7 +89,8 @@ pub(crate) struct Reactor {
     pub workers: Workers,
     disk: Option<Disk>,
     state: Option<Arc<State>>,
-    listener: Option<TcpListener>,
+    /// IPv4 and IPv6.
+    listeners: [Option<TcpListener>; 2],
     conns: HashMap<Token, Conn>,
     tokens: HashMap<ConnId, Token>,
     next_token: usize,
@@ -111,13 +115,14 @@ impl Reactor {
         workers: Workers,
         disk: Option<Disk>,
         state: Option<Arc<State>>,
-        listener: Option<TcpListener>,
+        listeners: [Option<TcpListener>; 2],
     ) -> Reactor {
         Reactor {
             poll,
             session,
             clock: Instant::now(),
             udp: None,
+            udp6: None,
             net,
             net_checked: None,
             proxy,
@@ -129,7 +134,7 @@ impl Reactor {
             workers,
             disk,
             state,
-            listener,
+            listeners,
             conns: HashMap::new(),
             tokens: HashMap::new(),
             next_token: FIRST_CONN,
@@ -167,8 +172,10 @@ impl Reactor {
             for event in events.iter() {
                 match event.token() {
                     WAKER => {}
-                    UDP => self.receive_datagrams(now),
-                    LISTEN => self.accept(now),
+                    UDP => self.receive_datagrams(false, now),
+                    UDP6 => self.receive_datagrams(true, now),
+                    LISTEN => self.accept(0, now),
+                    LISTEN6 => self.accept(1, now),
                     token => {
                         let readable =
                             event.is_readable() || event.is_read_closed() || event.is_error();
@@ -305,7 +312,8 @@ impl Reactor {
                 }
                 Action::Close(conn) => self.drop_conn(conn, false, now),
                 Action::Send { to, data } => {
-                    let Some(udp) = &self.udp else { continue };
+                    let socket = if to.is_ipv6() { &self.udp6 } else { &self.udp };
+                    let Some(udp) = socket else { continue };
                     let sent = match &self.proxy {
                         None => udp.send_to(&data, to),
                         Some(Route {
@@ -488,7 +496,7 @@ impl Reactor {
         }
         self.net_checked = Some(Instant::now());
         match (self.net.available(), self.udp.is_some()) {
-            (true, false) => match self.net.udp() {
+            (true, false) => match self.udp_socket() {
                 Ok(mut udp) => {
                     if let Err(e) = self
                         .poll
@@ -502,6 +510,7 @@ impl Reactor {
                         log::info!("{:?} is up", self.net.bind().unwrap());
                     }
                     self.udp = Some(udp);
+                    self.open_udp6();
                     self.session.set_online(true, now);
                 }
                 Err(e) => log::warn!("could not open the UDP socket: {e}"),
@@ -525,9 +534,38 @@ impl Reactor {
         }
     }
 
-    /// Takes every connection waiting on the listen socket.
-    fn accept(&mut self, now: Time) {
-        let Some(listener) = self.listener.as_ref() else {
+    /// On the listen port when there is one and it's free, else anywhere.
+    fn udp_socket(&self) -> std::io::Result<UdpSocket> {
+        let port = self.session.config().listen.unwrap_or(0);
+        self.net.udp(port).or_else(|e| {
+            log::debug!("UDP port {port} taken ({e}); using another");
+            self.net.udp(0)
+        })
+    }
+
+    fn open_udp6(&mut self) {
+        if !self.session.config().ipv6 || self.udp6.is_some() {
+            return;
+        }
+        let port = self.session.config().listen.unwrap_or(0);
+        let opened = self
+            .net
+            .udp6(port)
+            .or_else(|_| self.net.udp6(0))
+            .and_then(|mut udp| {
+                let registry = self.poll.registry();
+                registry.register(&mut udp, UDP6, Interest::READABLE)?;
+                Ok(udp)
+            });
+        match opened {
+            Ok(udp) => self.udp6 = Some(udp),
+            Err(e) => log::debug!("no IPv6 UDP socket: {e}"),
+        }
+    }
+
+    /// Takes every connection waiting on a listen socket.
+    fn accept(&mut self, which: usize, now: Time) {
+        let Some(listener) = self.listeners[which].as_ref() else {
             return;
         };
         loop {
@@ -783,13 +821,15 @@ impl Reactor {
         }
     }
 
-    fn receive_datagrams(&mut self, now: Time) {
-        let Some(udp) = self.udp.as_ref() else {
+    fn receive_datagrams(&mut self, six: bool, now: Time) {
+        let socket = if six { &self.udp6 } else { &self.udp };
+        let Some(udp) = socket.as_ref() else {
             return;
         };
         let relay = self
             .proxy
             .as_ref()
+            .filter(|_| !six)
             .map(|route| route.relay.as_ref().map(|(_, relay)| *relay));
         loop {
             match udp.recv_from(&mut self.datagram) {

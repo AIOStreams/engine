@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::disk::{Disk, Folders};
 use crate::net::{Bind, Net};
-use crate::reactor::{Command, LISTEN, Reactor, WAKER};
+use crate::reactor::{Command, LISTEN, LISTEN6, Reactor, WAKER};
 use crate::socks::{self, Proxy, Route};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
@@ -128,16 +128,26 @@ impl Engine {
         let user_agent = config.client.clone();
         let proxy = options.proxy.as_ref();
         let workers = Workers::start(hashers, 2, user_agent, &net, proxy, done_tx, waker.clone());
-        let listener = match config.listen {
-            Some(port) => {
-                let mut l = net.listener(port)?;
-                poll.registry()
-                    .register(&mut l, LISTEN, Interest::READABLE)?;
-                config.listen = Some(l.local_addr()?.port());
-                Some(l)
+        config.ipv6 &= route.is_none() && net.has_v6();
+        let mut listeners = [None, None];
+        if let Some(port) = config.listen {
+            let mut l = net.listener(port)?;
+            poll.registry()
+                .register(&mut l, LISTEN, Interest::READABLE)?;
+            let port = l.local_addr()?.port();
+            config.listen = Some(port);
+            listeners[0] = Some(l);
+            if config.ipv6 {
+                match net.listener6(port) {
+                    Ok(mut l) => {
+                        poll.registry()
+                            .register(&mut l, LISTEN6, Interest::READABLE)?;
+                        listeners[1] = Some(l);
+                    }
+                    Err(e) => log::debug!("no IPv6 listener: {e}"),
+                }
             }
-            None => None,
-        };
+        }
         let mut session = Session::new(config, random_seed(), Time::ZERO);
         if let Some(state) = &state {
             session.add_dht_nodes(state.dht_nodes());
@@ -153,7 +163,7 @@ impl Engine {
             workers,
             disk,
             state.clone(),
-            listener,
+            listeners,
         );
         let thread = thread::Builder::new()
             .name("torrent-reactor".into())

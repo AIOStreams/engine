@@ -1,6 +1,6 @@
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Where the engine's traffic must leave from, such as a VPN's interface. While
 /// it is gone nothing leaves at all.
@@ -46,27 +46,37 @@ impl Net {
     }
 
     /// Binds a new socket as asked; true when that gave it a local address.
-    fn bound(&self, socket: &Socket) -> io::Result<bool> {
+    fn bound(&self, socket: &Socket, port: u16) -> io::Result<bool> {
         match &self.bind {
             None => Ok(false),
             Some(Bind::Address(ip)) => {
-                socket.bind(&SockAddr::from(SocketAddr::new(*ip, 0)))?;
+                socket.bind(&SockAddr::from(SocketAddr::new(*ip, port)))?;
                 Ok(true)
             }
-            Some(Bind::Interface(name)) => bind_interface(socket, name),
+            Some(Bind::Interface(name)) => bind_interface(socket, name, port),
         }
     }
 
-    fn socket(&self, kind: Type, protocol: Protocol) -> io::Result<(Socket, bool)> {
-        let socket = Socket::new(Domain::IPV4, kind, Some(protocol))?;
+    fn socket(
+        &self,
+        domain: Domain,
+        kind: Type,
+        protocol: Protocol,
+        port: u16,
+    ) -> io::Result<(Socket, bool)> {
+        let socket = Socket::new(domain, kind, Some(protocol))?;
         socket.set_nonblocking(true)?;
-        let addressed = self.bound(&socket)?;
+        let addressed = self.bound(&socket, port)?;
         Ok((socket, addressed))
     }
 
     /// Starts a connection; it completes when the socket turns writable.
     pub fn connect(&self, addr: SocketAddr) -> io::Result<mio::net::TcpStream> {
-        let (socket, _) = self.socket(Type::STREAM, Protocol::TCP)?;
+        if self.bind.is_some() && addr.is_ipv6() {
+            return Err(bound_v4());
+        }
+        let domain = Domain::for_address(addr);
+        let (socket, _) = self.socket(domain, Type::STREAM, Protocol::TCP, 0)?;
         match socket.connect(&SockAddr::from(addr)) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock || in_progress(&e) => {}
@@ -75,15 +85,45 @@ impl Net {
         Ok(mio::net::TcpStream::from_std(socket.into()))
     }
 
-    pub fn udp(&self) -> io::Result<mio::net::UdpSocket> {
-        let (socket, addressed) = self.socket(Type::DGRAM, Protocol::UDP)?;
+    /// On `port` when given, so uTP and DHT peers find us where TCP ones do.
+    pub fn udp(&self, port: u16) -> io::Result<mio::net::UdpSocket> {
+        let (socket, addressed) = self.socket(Domain::IPV4, Type::DGRAM, Protocol::UDP, port)?;
         if !addressed {
             socket.bind(&SockAddr::from(SocketAddr::from((
                 Ipv4Addr::UNSPECIFIED,
-                0,
+                port,
             ))))?;
         }
         Ok(mio::net::UdpSocket::from_std(socket.into()))
+    }
+
+    /// Whether the host has a global IPv6 address and traffic isn't tied to one network.
+    pub fn has_v6(&self) -> bool {
+        self.bind.is_none()
+            && interfaces().iter().any(|i| match i.addr {
+                if_addrs::IfAddr::V6(ref v6) => v6.ip.segments()[0] & 0xe000 == 0x2000,
+                _ => false,
+            })
+    }
+
+    pub fn udp6(&self, port: u16) -> io::Result<mio::net::UdpSocket> {
+        let socket = v6_only(Type::DGRAM, Protocol::UDP)?;
+        socket.bind(&SockAddr::from(SocketAddr::from((
+            Ipv6Addr::UNSPECIFIED,
+            port,
+        ))))?;
+        Ok(mio::net::UdpSocket::from_std(socket.into()))
+    }
+
+    pub fn listener6(&self, port: u16) -> io::Result<mio::net::TcpListener> {
+        let socket = v6_only(Type::STREAM, Protocol::TCP)?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&SockAddr::from(SocketAddr::from((
+            Ipv6Addr::UNSPECIFIED,
+            port,
+        ))))?;
+        socket.listen(128)?;
+        Ok(mio::net::TcpListener::from_std(socket.into()))
     }
 
     pub fn listener(&self, port: u16) -> io::Result<mio::net::TcpListener> {
@@ -110,17 +150,25 @@ impl Net {
         timeout: std::time::Duration,
     ) -> io::Result<std::net::TcpStream> {
         if self.bind.is_some() && addr.is_ipv6() {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "bound traffic is IPv4 only",
-            ));
+            return Err(bound_v4());
         }
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-        self.bound(&socket)?;
+        self.bound(&socket, 0)?;
         socket.connect_timeout(&SockAddr::from(addr), timeout)?;
         socket.set_tcp_nodelay(true)?;
         Ok(socket.into())
     }
+}
+
+fn bound_v4() -> io::Error {
+    io::Error::new(ErrorKind::Unsupported, "bound traffic is IPv4 only")
+}
+
+fn v6_only(kind: Type, protocol: Protocol) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV6, kind, Some(protocol))?;
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 #[cfg(unix)]
@@ -147,13 +195,13 @@ fn interface_v4(name: &str) -> Option<Ipv4Addr> {
 /// Ties a socket to an interface: by device where the system allows it, so the
 /// routing table can't send it out another way, else by the interface's address.
 /// True when that gave it a local address.
-fn bind_interface(socket: &Socket, name: &str) -> io::Result<bool> {
+fn bind_interface(socket: &Socket, name: &str, port: u16) -> io::Result<bool> {
     if bind_device(socket, name)? {
         return Ok(false);
     }
     let ip = interface_v4(name)
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("no interface {name}")))?;
-    socket.bind(&SockAddr::from(SocketAddr::from((ip, 0))))?;
+    socket.bind(&SockAddr::from(SocketAddr::from((ip, port))))?;
     Ok(true)
 }
 
