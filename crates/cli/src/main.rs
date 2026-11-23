@@ -13,7 +13,7 @@ fn main() -> ExitCode {
         Some("stream") => stream::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status]; stream: [--listen ADDR])"
+                "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats]; stream: [--listen ADDR])"
             );
             return ExitCode::from(2);
         }

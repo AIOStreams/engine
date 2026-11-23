@@ -32,6 +32,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut mib: u64 = 64;
     let mut sources = Vec::new();
     let mut status = false;
+    let mut stats = false;
     let mut rate: Option<f64> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -42,6 +43,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             "--mib" => mib = value()?.parse()?,
             "--source" => sources.push(value()?.clone()),
             "--status" => status = true,
+            "--stats" => stats = true,
             "--rate" => rate = Some(value()?.parse::<f64>()? * 1048576.0),
             other => target = Some(other.to_string()),
         }
@@ -160,7 +162,13 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             };
             println!("{} {label}", at());
         }
-        if status && last_status.elapsed() >= Duration::from_secs(1) {
+        if last_status.elapsed() < Duration::from_secs(1) {
+            continue;
+        }
+        if stats && let Some(s) = stream.stats()? {
+            println!("{} {}", at(), serde_json::to_string(&s)?);
+        }
+        if status {
             let s = engine.stats(hash)?.unwrap_or_default();
             let ahead = stream.buffered()?.map_or(0, |b| b.1);
             println!(
@@ -176,9 +184,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 s.down_rate / 1048576.0,
                 s.memory as f64 / 1048576.0,
             );
-            last_status = Instant::now();
-            last_offset = offset;
         }
+        last_status = Instant::now();
+        last_offset = offset;
     }
     let (read, stalls) = reading.join().map_err(|_| "reader panicked")??;
     let secs = read_start.elapsed().as_secs_f64();

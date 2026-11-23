@@ -12,5 +12,6 @@ aiostreams-stream.workspace = true
 aiostreams-torrent.workspace = true
 log.workspace = true
 mio.workspace = true
+serde_json.workspace = true
 sha1.workspace = true
 ureq.workspace = true

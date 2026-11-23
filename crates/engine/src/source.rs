@@ -1,5 +1,5 @@
 use crate::stream::{Reader, Stream};
-use aiostreams_stream::{FileInfo, Source};
+use aiostreams_stream::{FileInfo, Source, Stats};
 use aiostreams_torrent::StreamFile;
 use std::io;
 use std::time::Duration;
@@ -18,6 +18,10 @@ impl Source for Stream {
 
     fn open(&self) -> io::Result<Box<dyn aiostreams_stream::Reader>> {
         Ok(Box::new(self.reader().map_err(io::Error::other)?))
+    }
+
+    fn stats(&self) -> Option<Stats> {
+        Stream::stats(self).ok().flatten()
     }
 }
 

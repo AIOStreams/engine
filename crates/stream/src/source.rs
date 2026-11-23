@@ -1,3 +1,4 @@
+use crate::Stats;
 use std::io;
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ pub trait Source: Send + Sync {
 
     /// A cursor for one consumer, such as one request.
     fn open(&self) -> io::Result<Box<dyn Reader>>;
+
+    fn stats(&self) -> Option<Stats> {
+        None
+    }
 }
 
 pub trait Reader: Send {

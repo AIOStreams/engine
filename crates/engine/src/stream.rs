@@ -1,6 +1,8 @@
 use crate::Error;
 use crate::engine::Shared;
 use crate::reactor::Command;
+use crate::stats;
+use aiostreams_stream::Stats;
 use aiostreams_torrent::{Chunk, Read, ReaderId, StreamFile, StreamId, StreamStatus};
 use std::io;
 use std::sync::Arc;
@@ -58,6 +60,10 @@ impl Stream {
         let stream = self.id;
         self.shared
             .call(move |session, now| session.status(stream, now))
+    }
+
+    pub fn stats(&self) -> Result<Option<Stats>, Error> {
+        Ok(self.status()?.as_ref().map(stats::from_status))
     }
 
     /// Where it is being read, and how many bytes from there are held in order.

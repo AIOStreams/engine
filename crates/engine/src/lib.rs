@@ -1,9 +1,11 @@
 mod engine;
 mod reactor;
 mod source;
+mod stats;
 mod stream;
 mod workers;
 
+pub use aiostreams_stream::Stats;
 pub use aiostreams_torrent as torrent;
 pub use engine::Engine;
 pub use stream::{Reader, Stream};

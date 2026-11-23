@@ -46,6 +46,8 @@ pub enum Verdict {
 #[derive(Debug, Clone, Default)]
 pub struct StreamStatus {
     pub phase: Option<Phase>,
+    /// Bytes have been delivered.
+    pub started: bool,
     pub verdict: Option<Verdict>,
     pub position: u64,
     /// Bytes held in order from `position`.
@@ -76,6 +78,7 @@ impl Torrent {
         let (phase, verdict) = self.phase(stream, now);
         Some(StreamStatus {
             phase: Some(phase),
+            started: s.delivered > 0,
             verdict,
             position,
             buffered,
