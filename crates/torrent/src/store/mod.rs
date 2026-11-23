@@ -15,6 +15,14 @@ impl Chunk {
         debug_assert!(range.end <= buf.len());
         Chunk { buf, range }
     }
+
+    pub(crate) fn owned(data: Vec<u8>) -> Chunk {
+        let len = data.len();
+        Chunk {
+            buf: Arc::new(data),
+            range: 0..len,
+        }
+    }
 }
 
 impl Deref for Chunk {

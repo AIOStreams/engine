@@ -14,6 +14,14 @@ pub(crate) struct Block {
     pub writer: Option<ConnId>,
     /// Who delivered it.
     pub from: Option<ConnId>,
+    /// A peer asked for a second copy, to confirm the first.
+    pub confirming: Option<ConnId>,
+    /// A second copy matched.
+    pub confirmed: bool,
+    /// A second copy differed: one of the two is wrong.
+    pub disputed: bool,
+    /// Handed to a reader before the piece was verified.
+    pub served: bool,
 }
 
 impl Block {
@@ -42,6 +50,8 @@ pub(crate) struct Partial {
     pub reverse: bool,
     pub hashing: bool,
     pub owner: Option<ConnId>,
+    /// Second copies that arrived before the first finished.
+    copies: Vec<(u32, Vec<u8>)>,
 }
 
 impl Partial {
@@ -159,6 +169,7 @@ impl Pieces {
                     reverse,
                     hashing: false,
                     owner: None,
+                    copies: Vec::new(),
                 },
             );
         }
@@ -210,7 +221,84 @@ impl Pieces {
             } else if b.asked[0] == Some(conn) {
                 b.asked = [b.asked[1], None];
             }
+            if b.confirming == Some(conn) {
+                b.confirming = None;
+            }
         });
+    }
+
+    /// Asks `conn` for a second copy of a received block nothing has confirmed.
+    pub fn confirm(&mut self, piece: u32, block: u32, conn: ConnId) -> bool {
+        let Some(b) = self
+            .partial
+            .get_mut(&piece)
+            .and_then(|p| p.blocks.get_mut(block as usize))
+        else {
+            return false;
+        };
+        if !b.received()
+            || b.confirmed
+            || b.disputed
+            || b.confirming.is_some()
+            || b.from == Some(conn)
+        {
+            return false;
+        }
+        b.confirming = Some(conn);
+        true
+    }
+
+    /// Whether a payload that can't be kept should still be held to check the block against.
+    pub fn wants_copy(&self, piece: u32, block: u32) -> bool {
+        let Some(p) = self.partial.get(&piece) else {
+            return false;
+        };
+        p.blocks
+            .get(block as usize)
+            .is_some_and(|b| (b.received() || b.writer.is_some()) && !b.confirmed && !b.disputed)
+    }
+
+    /// Compares a second copy with the block, now or once its first copy is in.
+    pub fn compare(&mut self, piece: u32, block: u32, copy: Vec<u8>) {
+        let Some(p) = self.partial.get_mut(&piece) else {
+            return;
+        };
+        let Some(b) = p.blocks.get_mut(block as usize) else {
+            return;
+        };
+        b.confirming = None;
+        if !b.received() {
+            p.copies.push((block, copy));
+            return;
+        }
+        let start = (block * BLOCK) as usize;
+        let same = p.buf.get(start..start + copy.len()) == Some(&copy[..]);
+        b.confirmed = same;
+        b.disputed = !same;
+    }
+
+    /// Blocks from `block` on that may be read before the piece is verified:
+    /// received, not disputed, and either confirmed or from a `trusted` sender.
+    pub fn readable_run(&self, piece: u32, block: u32, trusted: impl Fn(ConnId) -> bool) -> u32 {
+        let Some(p) = self.partial.get(&piece) else {
+            return 0;
+        };
+        let blocks = p.blocks.get(block as usize..).unwrap_or_default();
+        let ok = |b: &&Block| !b.disputed && (b.confirmed || b.from.is_some_and(&trusted));
+        blocks.iter().take_while(ok).count() as u32
+    }
+
+    /// Copies bytes `[start, end)` of a piece in progress out for a reader.
+    pub fn serve(&mut self, piece: u32, start: usize, end: usize) -> Vec<u8> {
+        let Some(p) = self.partial.get_mut(&piece) else {
+            return Vec::new();
+        };
+        for b in start / BLOCK as usize..end.div_ceil(BLOCK as usize) {
+            if let Some(b) = p.blocks.get_mut(b) {
+                b.served = true;
+            }
+        }
+        p.buf[start..end].to_vec()
     }
 
     /// `conn` went away partway through the block's payload.
@@ -314,6 +402,10 @@ impl Pieces {
         if complete {
             p.hashing = true;
         }
+        if let Some(i) = p.copies.iter().position(|(b, _)| *b == block) {
+            let (_, copy) = p.copies.swap_remove(i);
+            self.compare(piece, block, copy);
+        }
         Delivery::Stored { cancel, complete }
     }
 
@@ -325,22 +417,25 @@ impl Pieces {
         Some((p.buf, from))
     }
 
-    /// The hash failed: the piece starts over. Returns who sent what.
-    pub fn failed(&mut self, piece: u32) -> Vec<ConnId> {
+    /// The hash failed: the piece starts over. Returns who sent what, and
+    /// whether any of it had already been read.
+    pub fn failed(&mut self, piece: u32) -> (Vec<ConnId>, bool) {
         let Some(p) = self.partial.get_mut(&piece) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let blamed = senders(p);
+        let served = p.blocks.iter().any(|b| b.served);
         if Arc::get_mut(&mut p.buf).is_none() {
             p.buf = Arc::new(vec![0; p.buf.len()]);
         }
         p.blocks.fill(Block::default());
+        p.copies.clear();
         p.free = p.blocks.len() as u32;
         p.received = 0;
         p.cursor = 0;
         p.hashing = false;
         p.owner = None;
-        blamed
+        (blamed, served)
     }
 
     /// Forgets a held piece, as when the store evicts it.
@@ -485,7 +580,7 @@ mod tests {
             assert_eq!(done, b == 3);
         }
         assert!(!p.needs(0));
-        assert_eq!(p.failed(0), vec![A]);
+        assert_eq!(p.failed(0), (vec![A], false));
         assert_eq!(p.free_blocks(0), 4);
         assert!(p.needs(0));
         for b in 0..4 {
@@ -497,6 +592,28 @@ mod tests {
         assert_eq!((buf.len(), from), (65536, vec![B]));
         assert!(p.have.get(0));
         assert_eq!(p.ask(0, A, false, t), None);
+    }
+
+    #[test]
+    fn second_copies_confirm_or_dispute_early_reads() {
+        let mut p = pieces();
+        let t = Time::ZERO;
+        for b in 0..3 {
+            p.ask(0, A, false, t);
+            p.start_write(0, b, b * BLOCK, BLOCK, A, t, STALE);
+            p.region(0, b).unwrap().fill(7);
+            p.finish_write(0, b, A);
+        }
+        assert_eq!(p.readable_run(0, 0, |_| false), 0);
+        assert_eq!(p.readable_run(0, 0, |c| c == A), 3);
+        assert!(p.confirm(0, 0, B));
+        assert!(!p.confirm(0, 0, B));
+        p.compare(0, 0, vec![7; BLOCK as usize]);
+        p.compare(0, 1, vec![8; BLOCK as usize]);
+        assert_eq!(p.readable_run(0, 0, |_| false), 1);
+        assert_eq!(p.readable_run(0, 0, |c| c == A), 1);
+        assert_eq!(p.serve(0, 100, 200).len(), 100);
+        assert_eq!(p.failed(0), (vec![A], true));
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         choice,
         StreamOptions {
             bitrate: rate.map(|r| r as u64),
+            ..Default::default()
         },
     )?;
     println!("{} added {hash}", at());

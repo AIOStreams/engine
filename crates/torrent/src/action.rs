@@ -45,6 +45,10 @@ pub enum Event {
         stream: StreamId,
         reason: Failure,
     },
+    /// Bytes read before their piece was verified were wrong; whatever played them should load again.
+    Corrupt {
+        stream: StreamId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +56,8 @@ pub enum Failure {
     NoFile,
     /// The stream or its torrent was closed.
     Closed,
+    /// Bytes this reader was given were wrong.
+    Corrupt,
 }
 
 impl fmt::Display for Failure {
@@ -59,6 +65,7 @@ impl fmt::Display for Failure {
         f.write_str(match self {
             Failure::NoFile => "no such file in the torrent",
             Failure::Closed => "closed",
+            Failure::Corrupt => "bytes already read were corrupt",
         })
     }
 }

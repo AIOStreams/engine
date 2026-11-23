@@ -150,13 +150,15 @@ fn request(peer: &mut Peer, pieces: &Pieces, piece: u32, block: u32, now: Time, 
     );
 }
 
-/// Asks a second, faster peer for urgent blocks whose holder is late.
+/// Asks a second, faster peer for urgent blocks whose holder is late and, when
+/// `confirm` is set, for a second copy of urgent blocks no trusted peer sent.
 /// `starting` is set until the stream's first bytes have arrived.
 pub(crate) fn race(
     peers: &mut IdMap<ConnId, Peer>,
     pieces: &mut Pieces,
     wants: &[Want],
     starting: bool,
+    confirm: bool,
     now: Time,
     out: &mut Outbox,
 ) {
@@ -203,7 +205,27 @@ pub(crate) fn race(
                 (now.since(b.at) >= limit).then_some((i as u32, holder))
             })
             .collect();
-        for (block, holder) in late {
+        let unconfirmed: Vec<(u32, ConnId)> = if confirm {
+            partial
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !b.confirmed && !b.disputed && b.confirming.is_none())
+                .filter_map(|(i, b)| Some((i as u32, b.from?)))
+                .filter(|(_, from)| !peers.get(from).is_some_and(Peer::trusted))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let asks = late
+            .into_iter()
+            .map(|(block, holder)| (block, holder, false));
+        let asks = asks.chain(
+            unconfirmed
+                .into_iter()
+                .map(|(block, from)| (block, from, true)),
+        );
+        for (block, holder, second_copy) in asks {
             let other = peers
                 .values()
                 .filter(|p| p.conn != holder && p.can_request() && p.has(want.piece))
@@ -212,7 +234,12 @@ pub(crate) fn race(
                 .min_by(|a, b| a.eta(PRIOR_RATE).total_cmp(&b.eta(PRIOR_RATE)))
                 .map(|p| p.conn);
             let Some(other) = other else { continue };
-            if pieces.race(want.piece, block, other) {
+            let asked = if second_copy {
+                pieces.confirm(want.piece, block, other)
+            } else {
+                pieces.race(want.piece, block, other)
+            };
+            if asked {
                 request(
                     peers.get_mut(&other).unwrap(),
                     pieces,

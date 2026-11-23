@@ -17,6 +17,7 @@ use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
 use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Write};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,6 +86,8 @@ pub(crate) struct Torrent {
     store: MemoryStore,
     streams: Vec<Stream>,
     wants: Vec<Want>,
+    /// Pieces of `wants` a reader will reach within seconds.
+    urgent: HashSet<u32>,
     wants_dirty: bool,
     assign_due: bool,
     waiters: Vec<Waiter>,
@@ -112,6 +115,7 @@ impl Torrent {
             store: MemoryStore::default(),
             streams: Vec::new(),
             wants: Vec::new(),
+            urgent: HashSet::new(),
             wants_dirty: true,
             assign_due: false,
             waiters: Vec::new(),
@@ -368,6 +372,15 @@ impl Torrent {
             return Some([p.framer.space(), &mut []]);
         };
         let rest = (block.length - done) as usize;
+        if let Some((_, _, copy)) = p.copy.as_mut() {
+            let first = &mut copy[done as usize..];
+            let then = if first.len() == rest {
+                p.framer.space()
+            } else {
+                &mut []
+            };
+            return Some([first, then]);
+        }
         let region = match p.writing {
             Some((piece, index)) => pieces
                 .as_mut()
@@ -763,7 +776,12 @@ impl Torrent {
     // Blocks and pieces
 
     fn on_block(&mut self, conn: ConnId, b: BlockRef, ctx: &mut Ctx) {
-        let Torrent { peers, pieces, .. } = self;
+        let Torrent {
+            peers,
+            pieces,
+            urgent,
+            ..
+        } = self;
         let index = b.offset / BLOCK;
         let write = match pieces.as_mut() {
             Some(pieces) if b.piece < pieces.count() => {
@@ -794,16 +812,48 @@ impl Torrent {
                 p.framer.take_buffered(Some(region))
             }
             None => {
-                if keep && let Some(pieces) = pieces.as_mut() {
+                p.writing = None;
+                let Some(pieces) = pieces.as_mut() else {
+                    return;
+                };
+                if keep {
                     pieces.abort_write(b.piece, index, conn);
                 }
-                p.writing = None;
-                p.framer.take_buffered(None)
+                let check = !keep
+                    && urgent.contains(&b.piece)
+                    && b.offset == index * BLOCK
+                    && b.length == pieces.block_len(b.piece, index)
+                    && pieces.wants_copy(b.piece, index);
+                if check {
+                    let copy = &mut p
+                        .copy
+                        .insert((b.piece, index, vec![0; b.length as usize]))
+                        .2;
+                    p.framer.take_buffered(Some(copy))
+                } else {
+                    p.framer.take_buffered(None)
+                }
             }
         };
         if let Some(block) = done {
             self.block_done(conn, block, ctx);
         }
+    }
+
+    /// Wakes readers waiting inside a block that just became readable early.
+    fn wake_block(&mut self, piece: u32, block: u32, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        let start = meta.piece_offset(piece) + (block * BLOCK) as u64;
+        let end = start + BLOCK as u64;
+        self.waiters.retain(|w| match w.at {
+            Some(at) if (start..end).contains(&at) => {
+                ctx.out.act(Action::Wake(w.reader));
+                false
+            }
+            _ => true,
+        });
     }
 
     fn block_done(&mut self, conn: ConnId, block: BlockRef, ctx: &mut Ctx) {
@@ -817,6 +867,7 @@ impl Torrent {
             return;
         };
         let writing = p.writing.take();
+        let copy = p.copy.take();
         let index = block.offset / BLOCK;
         let asked_at = p
             .inflight
@@ -826,6 +877,12 @@ impl Torrent {
             .map(|r| r.at);
         p.block_arrived(block.length, asked_at, ctx.now);
         stats.downloaded += block.length as u64;
+        if let (Some((piece, index, copy)), Some(pieces)) = (copy, pieces.as_mut()) {
+            stats.wasted += block.length as u64;
+            pieces.compare(piece, index, copy);
+            self.wake_block(piece, index, ctx);
+            return;
+        }
         let delivery = match (writing, pieces.as_mut()) {
             (Some((piece, index)), Some(pieces)) => pieces.finish_write(piece, index, conn),
             _ => Delivery::Unwanted,
@@ -849,6 +906,7 @@ impl Torrent {
                 q.send(&Message::Cancel(block), ctx.out);
             }
         }
+        self.wake_block(block.piece, index, ctx);
         if complete {
             self.verify(block.piece, ctx);
         }
@@ -887,13 +945,16 @@ impl Torrent {
             }
             self.on_verified(piece, ctx);
         } else {
-            let senders = pieces.failed(piece);
+            let (senders, served) = pieces.failed(piece);
             self.stats.hash_fails += 1;
             log::debug!(
-                "{}: piece {piece} failed its hash ({} senders)",
+                "{}: piece {piece} failed its hash ({} senders, read early: {served})",
                 self.hash,
                 senders.len()
             );
+            if served {
+                self.corrupt(piece, ctx);
+            }
             for s in &senders {
                 let Some(p) = self.peers.get_mut(s) else {
                     continue;
@@ -907,6 +968,28 @@ impl Torrent {
             }
         }
         self.assign_due = true;
+    }
+
+    /// A piece some reader already had bytes of failed its hash: those readers' next reads fail.
+    fn corrupt(&mut self, piece: u32, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        let start = meta.piece_offset(piece);
+        let end = start + meta.piece_size(piece) as u64;
+        for s in &mut self.streams {
+            let Some(f) = s.file else { continue };
+            if f.offset >= end || f.offset + f.length <= start {
+                continue;
+            }
+            ctx.out.emit(Event::Corrupt { stream: s.id });
+            for r in &s.readers {
+                if !s.corrupted.contains(&r.id) {
+                    s.corrupted.push(r.id);
+                }
+                ctx.out.act(Action::Wake(r.id));
+            }
+        }
     }
 
     fn on_verified(&mut self, piece: u32, ctx: &mut Ctx) {
@@ -1046,6 +1129,10 @@ impl Torrent {
         if s.failed {
             return Read::Failed(Failure::NoFile);
         }
+        if let Some(i) = s.corrupted.iter().position(|r| *r == reader) {
+            s.corrupted.swap_remove(i);
+            return Read::Failed(Failure::Corrupt);
+        }
         let (Some(f), Some(meta)) = (s.file, self.meta.clone()) else {
             wait(&mut self.waiters, reader, None, ctx.now);
             return Read::Pending;
@@ -1067,20 +1154,40 @@ impl Torrent {
         s.cursor = offset;
         s.last_read = ctx.now;
         let end = at + (f.length - offset).min(max as u64);
+        let early = !s.opts.verified_only;
         let mut chunks = Vec::new();
         let mut pos = at;
         while pos < end {
             let piece = meta.piece_at(pos);
-            let Some(buf) = self.store.get(piece) else {
+            let base = meta.piece_offset(piece);
+            let within = (pos - base) as usize;
+            if let Some(buf) = self.store.get(piece) {
+                let stop = (base + buf.len() as u64).min(end);
+                chunks.push(Chunk::new(buf.clone(), within..(stop - base) as usize));
+                pos = stop;
+                continue;
+            }
+            let Some(pieces) = self.pieces.as_mut().filter(|_| early) else {
                 break;
             };
-            let base = meta.piece_offset(piece);
-            let stop = (base + buf.len() as u64).min(end);
-            chunks.push(Chunk::new(
-                buf.clone(),
-                (pos - base) as usize..(stop - base) as usize,
-            ));
+            let peers = &self.peers;
+            let trusted = |c: ConnId| peers.get(&c).is_some_and(Peer::trusted);
+            let block = within as u32 / BLOCK;
+            let run = pieces.readable_run(piece, block, trusted);
+            if run == 0 {
+                break;
+            }
+            let run_end = ((block + run) * BLOCK).min(meta.piece_size(piece)) as u64;
+            let stop = (base + run_end).min(end);
+            chunks.push(Chunk::owned(pieces.serve(
+                piece,
+                within,
+                (stop - base) as usize,
+            )));
             pos = stop;
+            if stop < base + meta.piece_size(piece) as u64 {
+                break;
+            }
         }
         if chunks.is_empty() {
             wait(&mut self.waiters, reader, Some(at), ctx.now);
@@ -1105,7 +1212,13 @@ impl Torrent {
         let mut streams: Vec<&Stream> = self.streams.iter().filter(|s| s.file.is_some()).collect();
         streams.sort_by(|a, b| b.last_read.cmp(&a.last_read));
         self.wants = demand::wanted(&streams, meta, |p| pieces.needs(p), memory / 10 * 6);
-        let wanted: std::collections::HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
+        self.urgent = self
+            .wants
+            .iter()
+            .filter(|w| w.urgent)
+            .map(|w| w.piece)
+            .collect();
+        let wanted: HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
         let stale: Vec<u32> = pieces
             .partials()
             .map(|(p, _)| p)
@@ -1180,7 +1293,16 @@ impl Torrent {
         if let Some(pieces) = self.pieces.as_mut() {
             schedule::expire(&mut self.peers, pieces, now);
             if !self.wants.is_empty() {
-                schedule::race(&mut self.peers, pieces, &self.wants, starting, now, ctx.out);
+                let confirm = self.streams.iter().any(|s| !s.opts.verified_only);
+                schedule::race(
+                    &mut self.peers,
+                    pieces,
+                    &self.wants,
+                    starting,
+                    confirm,
+                    now,
+                    ctx.out,
+                );
             }
         }
         if now.since(self.trimmed) >= TRIM_EVERY {

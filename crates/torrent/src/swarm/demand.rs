@@ -13,6 +13,8 @@ const TAIL: u64 = 2 << 20;
 pub struct StreamOptions {
     /// The file's bitrate in bytes a second, when known.
     pub bitrate: Option<u64>,
+    /// Waits for each piece's hash before handing out its bytes.
+    pub verified_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +41,8 @@ pub(crate) struct Stream {
     pub cursor: u64,
     pub last_read: Time,
     pub delivered: u64,
+    /// Readers whose next read fails because bytes they were given turned out wrong.
+    pub corrupted: Vec<ReaderId>,
     /// The file's end has been fetched once.
     pub tail_done: bool,
 }
@@ -63,6 +67,7 @@ impl Stream {
             cursor: 0,
             last_read: now,
             delivered: 0,
+            corrupted: Vec::new(),
             tail_done: false,
         }
     }
@@ -181,6 +186,7 @@ mod tests {
             FileChoice::Largest,
             StreamOptions {
                 bitrate: Some(1 << 20),
+                ..Default::default()
             },
             Time::ZERO,
         );

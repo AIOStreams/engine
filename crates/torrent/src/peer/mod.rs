@@ -62,6 +62,8 @@ pub(crate) struct Peer {
     pub snubbed: bool,
     /// The block whose payload is being read, if we keep it.
     pub writing: Option<(u32, u32)>,
+    /// A second copy of a block being read to check the first against.
+    pub copy: Option<(u32, u32, Vec<u8>)>,
     pub metadata_inflight: u32,
     pub good_pieces: u32,
     pub bad_pieces: u32,
@@ -95,6 +97,7 @@ impl Peer {
             last_send: now,
             snubbed: false,
             writing: None,
+            copy: None,
             metadata_inflight: 0,
             good_pieces: 0,
             bad_pieces: 0,
@@ -137,6 +140,11 @@ impl Peer {
 
     pub fn has(&self, piece: u32) -> bool {
         self.holdings.has(piece)
+    }
+
+    /// Has supplied a piece that verified and none that failed.
+    pub fn trusted(&self) -> bool {
+        self.good_pieces > 0 && self.bad_pieces == 0
     }
 
     pub fn reqq(&self) -> u32 {
