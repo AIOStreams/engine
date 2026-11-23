@@ -11,6 +11,14 @@ pub struct Totals {
     pub seeding: Duration,
 }
 
+/// How much of a kept torrent's files is written, in pieces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeptProgress {
+    pub pieces: u32,
+    pub written: u32,
+    pub completed: bool,
+}
+
 /// A torrent whose files are kept: every verified piece of them is written, and the
 /// rest is fetched in order once streams have what they need.
 pub(crate) struct Keep {
@@ -81,6 +89,17 @@ impl Keep {
     pub fn lost(&mut self, piece: u32) {
         self.cursor = self.cursor.min(piece);
         self.completed = false;
+    }
+
+    pub fn progress(&self, cached: &DiskCache) -> KeptProgress {
+        let Some(pieces) = &self.pieces else {
+            return KeptProgress::default();
+        };
+        KeptProgress {
+            pieces: pieces.ones().count() as u32,
+            written: pieces.ones().filter(|&p| cached.contains(p)).count() as u32,
+            completed: self.completed,
+        }
     }
 
     /// True once, when the last kept piece has been written.

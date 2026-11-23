@@ -22,7 +22,7 @@ use crate::wire::{
 use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
 use keep::Keep;
-pub use keep::Totals;
+pub use keep::{KeptProgress, Totals};
 use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Sent, Write};
 use std::collections::{HashMap, HashSet};
@@ -2392,6 +2392,7 @@ impl Torrent {
             up_rate: self.peers.values().map(|p| p.up.get()).sum(),
             seeding: false,
             parked: self.parked,
+            kept: self.keep.as_ref().map(|k| k.progress(&self.cached)),
         }
     }
 
@@ -2528,4 +2529,5 @@ pub struct TorrentStats {
     pub seeding: bool,
     /// Holding no connections and nothing in memory until a stream is opened.
     pub parked: bool,
+    pub kept: Option<KeptProgress>,
 }
