@@ -19,6 +19,7 @@ pub mod wire;
 pub use action::{Action, Event, Failure, Read};
 pub use bitfield::Bitfield;
 pub use config::{Config, DEFAULT_DHT_BOOTSTRAP, DEFAULT_TRACKERS, Profile};
+pub use discovery::tracker::Counts;
 pub use error::Error;
 pub use id::{ConnId, ReaderId, StreamId};
 pub use metainfo::{File, FileChoice, InfoHash, Magnet, Metainfo, Source};

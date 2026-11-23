@@ -1,4 +1,5 @@
-use super::{AnnounceEvent, AnnounceReply, AnnounceRequest};
+use super::{AnnounceEvent, AnnounceReply, AnnounceRequest, Counts};
+use crate::InfoHash;
 use crate::bencode::{self, Value};
 use crate::url::percent_encode;
 use crate::wire::pex::compact;
@@ -29,6 +30,53 @@ pub(crate) fn announce_url(
         AnnounceEvent::Stopped => url.push_str("&event=stopped"),
     }
     url
+}
+
+/// BEP 48: the announce URL with `announce` in its last path part turned into `scrape`.
+pub(crate) fn scrape_url(announce: &str, hashes: &[InfoHash]) -> Option<String> {
+    let (path, query) = announce.split_once('?').unwrap_or((announce, ""));
+    let (base, last) = path.rsplit_once('/')?;
+    let rest = last.strip_prefix("announce")?;
+    let mut url = format!("{base}/scrape{rest}");
+    let mut sep = '?';
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(query);
+        sep = '&';
+    }
+    for hash in hashes {
+        url.push(sep);
+        url.push_str("info_hash=");
+        url.push_str(&percent_encode(hash.as_bytes()));
+        sep = '&';
+    }
+    Some(url)
+}
+
+pub(crate) fn parse_scrape(body: &[u8]) -> Result<Vec<(InfoHash, Counts)>, String> {
+    let value = bencode::decode(body).map_err(|e| e.to_string())?;
+    let d = value
+        .as_dict()
+        .ok_or("tracker answer is not a dictionary")?;
+    if let Some(reason) = d.bytes("failure reason") {
+        return Err(String::from_utf8_lossy(reason).into_owned());
+    }
+    let files = d.dict("files").ok_or("no files in the scrape answer")?;
+    let count = |f: &bencode::Dict<'_>, key: &str| {
+        f.int(key).map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+    };
+    Ok(files
+        .iter()
+        .filter_map(|(hash, f)| {
+            let hash = InfoHash::new(hash.try_into().ok()?);
+            let f = f.as_dict()?;
+            let counts = Counts {
+                seeders: count(f, "complete"),
+                leechers: count(f, "incomplete"),
+            };
+            Some((hash, counts))
+        })
+        .collect())
 }
 
 pub(crate) fn parse_announce(body: &[u8]) -> Result<AnnounceReply, String> {
@@ -74,7 +122,6 @@ pub(crate) fn parse_announce(body: &[u8]) -> Result<AnnounceReply, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InfoHash;
 
     #[test]
     fn builds_the_query() {
@@ -118,6 +165,27 @@ mod tests {
         assert_eq!(
             parse_announce(b"d14:failure reason4:nopee").unwrap_err(),
             "nope"
+        );
+    }
+
+    #[test]
+    fn scrapes_where_the_announce_url_allows() {
+        let hashes = [InfoHash::new([0xab; 20])];
+        let url = scrape_url("http://t.example/x/announce.php?k=1", &hashes).unwrap();
+        assert!(url.starts_with("http://t.example/x/scrape.php?k=1&info_hash=%AB"));
+        assert!(scrape_url("http://t.example/a", &hashes).is_none());
+        let mut body = b"d5:filesd20:".to_vec();
+        body.extend_from_slice(&[0xab; 20]);
+        body.extend_from_slice(b"d8:completei7e10:incompletei3eeee");
+        assert_eq!(
+            parse_scrape(&body).unwrap(),
+            [(
+                hashes[0],
+                Counts {
+                    seeders: 7,
+                    leechers: 3
+                }
+            )]
         );
     }
 }

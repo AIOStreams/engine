@@ -1,17 +1,33 @@
 //! BEP 15 messages.
 
-use super::{AnnounceEvent, AnnounceReply, AnnounceRequest};
+use super::{AnnounceEvent, AnnounceReply, AnnounceRequest, Counts};
+use crate::InfoHash;
 use crate::wire::pex::compact;
 
 const PROTOCOL_ID: u64 = 0x0417_2710_1980;
 const CONNECT: u32 = 0;
 const ANNOUNCE: u32 = 1;
+const SCRAPE: u32 = 2;
 const ERROR: u32 = 3;
 
 pub(crate) enum Response {
-    Connect { tid: u32, connection: u64 },
-    Announce { tid: u32, reply: AnnounceReply },
-    Error { tid: u32, message: String },
+    Connect {
+        tid: u32,
+        connection: u64,
+    },
+    Announce {
+        tid: u32,
+        reply: AnnounceReply,
+    },
+    /// Counts in the order the hashes were asked for.
+    Scrape {
+        tid: u32,
+        counts: Vec<Counts>,
+    },
+    Error {
+        tid: u32,
+        message: String,
+    },
 }
 
 impl Response {
@@ -19,6 +35,7 @@ impl Response {
         match self {
             Response::Connect { tid, .. }
             | Response::Announce { tid, .. }
+            | Response::Scrape { tid, .. }
             | Response::Error { tid, .. } => *tid,
         }
     }
@@ -61,6 +78,17 @@ pub(crate) fn announce(
     out
 }
 
+pub(crate) fn scrape(connection: u64, tid: u32, hashes: &[InfoHash]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 20 * hashes.len());
+    out.extend_from_slice(&connection.to_be_bytes());
+    out.extend_from_slice(&SCRAPE.to_be_bytes());
+    out.extend_from_slice(&tid.to_be_bytes());
+    for hash in hashes {
+        out.extend_from_slice(hash.as_bytes());
+    }
+    out
+}
+
 pub(crate) fn parse(data: &[u8]) -> Option<Response> {
     if data.len() < 8 {
         return None;
@@ -86,6 +114,18 @@ pub(crate) fn parse(data: &[u8]) -> Option<Response> {
                     .collect(),
             },
         }),
+        SCRAPE => Some(Response::Scrape {
+            tid,
+            counts: data[8..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .map(|c| Counts {
+                    seeders: u32::from_be_bytes(c[..4].try_into().unwrap()),
+                    leechers: u32::from_be_bytes(c[8..].try_into().unwrap()),
+                })
+                .collect(),
+        }),
         ERROR => Some(Response::Error {
             tid,
             message: String::from_utf8_lossy(&data[8..]).into_owned(),
@@ -97,7 +137,6 @@ pub(crate) fn parse(data: &[u8]) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InfoHash;
 
     #[test]
     fn builds_and_reads_packets() {
@@ -134,5 +173,19 @@ mod tests {
             Some(Response::Error { tid: 7, .. })
         ));
         assert!(parse(&[0; 5]).is_none());
+
+        assert_eq!(scrape(42, 8, &[InfoHash::new([1; 20]); 2]).len(), 56);
+        let mut reply = vec![0, 0, 0, 2, 0, 0, 0, 8];
+        reply.extend_from_slice(&[0, 0, 0, 5, 0, 0, 0, 50, 0, 0, 0, 2]);
+        let Some(Response::Scrape { counts, .. }) = parse(&reply) else {
+            panic!("not a scrape")
+        };
+        assert_eq!(
+            counts,
+            [Counts {
+                seeders: 5,
+                leechers: 2
+            }]
+        );
     }
 }

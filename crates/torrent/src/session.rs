@@ -2,7 +2,7 @@ use crate::action::{Action, Event, Failure, Outbox, Read};
 use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::discovery::dht::Dht;
-use crate::discovery::tracker::Trackers;
+use crate::discovery::tracker::{SCRAPE_HASHES, Scrapes, Trackers};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::Origin;
 use crate::rand::Rng;
@@ -31,6 +31,7 @@ pub struct Session {
     streams: IdMap<StreamId, InfoHash>,
     readers: IdMap<ReaderId, StreamId>,
     trackers: Trackers,
+    scrapes: Scrapes,
     dht: Option<Dht>,
     jobs: IdMap<u64, (InfoHash, u32)>,
     half_open: usize,
@@ -79,6 +80,7 @@ impl Session {
             streams: IdMap::default(),
             readers: IdMap::default(),
             trackers: Trackers::new(key),
+            scrapes: Scrapes::default(),
             dht,
             jobs: IdMap::default(),
             half_open: 0,
@@ -156,6 +158,43 @@ impl Session {
             });
         }
         self.jobs.retain(|_, (h, _)| *h != hash);
+    }
+
+    /// Asks trackers how many seeders and leechers each torrent has, without joining any
+    /// swarm. `Event::Scraped` with the returned id follows once every tracker has
+    /// answered, or after `within` with what had arrived.
+    pub fn scrape(&mut self, sources: Vec<Source>, within: Duration, now: Time) -> u64 {
+        self.now = self.now.max(now);
+        let id = self.out.id();
+        let mut hashes: Vec<InfoHash> = Vec::new();
+        let mut by_tracker: HashMap<String, Vec<InfoHash>> = HashMap::new();
+        for s in &sources {
+            if !hashes.contains(&s.info_hash) {
+                hashes.push(s.info_hash);
+            }
+            let private = s.metainfo.as_ref().is_some_and(|m| m.is_private());
+            let defaults: &[String] = if private { &[] } else { &self.config.trackers };
+            for url in s.trackers.iter().chain(defaults) {
+                let list = by_tracker.entry(url.clone()).or_default();
+                if !list.contains(&s.info_hash) {
+                    list.push(s.info_hash);
+                }
+            }
+        }
+        let mut jobs = 0;
+        for (url, list) in by_tracker {
+            for chunk in list.chunks(SCRAPE_HASHES) {
+                let chunk = chunk.to_vec();
+                self.trackers
+                    .scrape(&url, id, chunk, &mut self.rng, now, &mut self.out);
+                jobs += 1;
+            }
+        }
+        if let Some(counts) = self.scrapes.start(id, hashes, jobs, now + within) {
+            self.out.emit(Event::Scraped { id, counts });
+        }
+        self.route_tracker_results(now);
+        id
     }
 
     pub fn metainfo(&self, hash: InfoHash) -> Option<Arc<Metainfo>> {
@@ -405,6 +444,9 @@ impl Session {
             }
         }
         self.trackers.tick(now, &mut self.out);
+        for (id, counts) in self.scrapes.overdue(now) {
+            self.out.emit(Event::Scraped { id, counts });
+        }
         if let Some(dht) = self.dht.as_mut() {
             dht.tick(now, &mut self.out);
         }
@@ -420,6 +462,7 @@ impl Session {
         [
             Some(self.next_tick),
             self.trackers.deadline(),
+            self.scrapes.deadline(),
             self.dht.as_ref().and_then(Dht::deadline),
         ]
         .into_iter()
@@ -451,6 +494,11 @@ impl Session {
 
     fn route_tracker_results(&mut self, now: Time) {
         let memory = self.memory_share();
+        for result in self.trackers.take_scrapes() {
+            if let Some((id, counts)) = self.scrapes.add(result) {
+                self.out.emit(Event::Scraped { id, counts });
+            }
+        }
         for result in self.trackers.take_results() {
             if let Some(t) = self.torrents.get_mut(&result.torrent) {
                 t.announced(&result.url, result.reply, &mut ctx!(self, now, memory));

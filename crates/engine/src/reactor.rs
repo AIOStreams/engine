@@ -1,6 +1,7 @@
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
-    Action, ConnId, Event, Failure, Read, ReaderId, Session, StreamFile, StreamId, Time,
+    Action, ConnId, Counts, Event, Failure, InfoHash, Read, ReaderId, Session, Source, StreamFile,
+    StreamId, Time,
 };
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
@@ -32,8 +33,15 @@ pub(crate) enum Command {
         stream: StreamId,
         reply: SyncSender<Option<StreamFile>>,
     },
+    Scrape {
+        sources: Vec<Source>,
+        within: Duration,
+        reply: SyncSender<Scraped>,
+    },
     Stop,
 }
+
+pub(crate) type Scraped = Vec<(InfoHash, Option<Counts>)>;
 
 struct Conn {
     id: ConnId,
@@ -62,6 +70,7 @@ pub(crate) struct Reactor {
     next_token: usize,
     reads: HashMap<ReaderId, PendingRead>,
     file_waits: HashMap<StreamId, Vec<SyncSender<Option<StreamFile>>>>,
+    scrapes: HashMap<u64, SyncSender<Scraped>>,
     again: Vec<Token>,
     datagram: Vec<u8>,
 }
@@ -90,6 +99,7 @@ impl Reactor {
             next_token: FIRST_CONN,
             reads: HashMap::new(),
             file_waits: HashMap::new(),
+            scrapes: HashMap::new(),
             again: Vec::new(),
             datagram: vec![0; 65536],
         }
@@ -178,6 +188,14 @@ impl Reactor {
                         let _ = reply.send(other);
                     }
                 },
+                Ok(Command::Scrape {
+                    sources,
+                    within,
+                    reply,
+                }) => {
+                    let id = self.session.scrape(sources, within, now);
+                    self.scrapes.insert(id, reply);
+                }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
             }
@@ -254,6 +272,12 @@ impl Reactor {
                 for reply in waits {
                     let _ = reply.send(file.clone());
                 }
+            }
+            if let Event::Scraped { id, counts } = &event
+                && let Some(reply) = self.scrapes.remove(id)
+            {
+                let _ = reply.send(counts.clone());
+                continue;
             }
             let _ = self.events.send(event);
         }

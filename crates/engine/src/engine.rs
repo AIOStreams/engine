@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::reactor::{Command, Reactor, UDP, WAKER};
+use crate::reactor::{Command, Reactor, Scraped, UDP, WAKER};
 use crate::stream::Stream;
 use crate::workers::Workers;
 use aiostreams_torrent::{
@@ -14,6 +14,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub(crate) struct Shared {
     commands: Sender<Command>,
@@ -105,6 +106,20 @@ impl Engine {
 
     pub fn metainfo(&self, hash: InfoHash) -> Result<Option<Arc<Metainfo>>, Error> {
         self.shared.call(move |session, _| session.metainfo(hash))
+    }
+
+    /// Seeders and leechers of each torrent from its trackers, without joining any swarm.
+    /// `None` for torrents no tracker answered for within `within`.
+    pub fn scrape(&self, sources: Vec<Source>, within: Duration) -> Result<Scraped, Error> {
+        let (reply, rx) = sync_channel(1);
+        if !self.shared.send(Command::Scrape {
+            sources,
+            within,
+            reply,
+        }) {
+            return Err(Error::Stopped);
+        }
+        rx.recv().map_err(|_| Error::Stopped)
     }
 
     pub fn events(&self) -> &Receiver<Event> {

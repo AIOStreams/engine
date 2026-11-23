@@ -1,4 +1,5 @@
 use crate::InfoHash;
+use crate::discovery::tracker::Counts;
 use crate::id::{ConnId, ReaderId, StreamId};
 use crate::store::Chunk;
 use crate::swarm::status::Verdict;
@@ -54,6 +55,11 @@ pub enum Event {
     Verdict {
         stream: StreamId,
         verdict: Verdict,
+    },
+    /// What trackers said of each torrent a scrape asked about; `None` where none answered.
+    Scraped {
+        id: u64,
+        counts: Vec<(InfoHash, Option<Counts>)>,
     },
 }
 

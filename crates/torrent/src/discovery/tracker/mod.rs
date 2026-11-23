@@ -1,5 +1,8 @@
 mod http;
+mod scrape;
 mod udp;
+
+pub(crate) use scrape::Scrapes;
 
 use crate::action::{Action, Outbox};
 use crate::rand::Rng;
@@ -34,22 +37,42 @@ pub(crate) struct AnnounceReply {
     pub leechers: Option<u32>,
 }
 
+/// What a tracker says a swarm holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub seeders: u32,
+    pub leechers: u32,
+}
+
 pub(crate) struct TrackerResult {
     pub torrent: InfoHash,
     pub url: String,
     pub reply: Result<AnnounceReply, String>,
 }
 
+pub(crate) struct ScrapeResult {
+    pub id: u64,
+    pub counts: Result<Vec<(InfoHash, Counts)>, String>,
+}
+
 /// Retries of a UDP request, each after twice the wait before.
 const UDP_TRIES: u8 = 3;
 const UDP_WAIT: Duration = Duration::from_millis(1500);
 const CONNECTION_LIFE: Duration = Duration::from_secs(60);
-const RESOLVE_RETRY: Duration = Duration::from_secs(300);
+/// A tracker that didn't resolve or answer is left alone this long.
+const DOWN_FOR: Duration = Duration::from_secs(300);
+/// Hashes in one scrape; a UDP scrape of more would not fit a packet.
+pub(crate) const SCRAPE_HASHES: usize = 70;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Udp,
     Http,
+}
+
+enum Job {
+    Announce(AnnounceRequest),
+    Scrape { id: u64, hashes: Vec<InfoHash> },
 }
 
 struct Tracker {
@@ -58,15 +81,15 @@ struct Tracker {
     port: u16,
     addr: Option<SocketAddr>,
     resolving: bool,
-    unresolvable_until: Time,
+    down_until: Time,
     connection: Option<(u64, Time)>,
     connecting: bool,
-    waiting: Vec<AnnounceRequest>,
+    waiting: Vec<Job>,
 }
 
 enum TxKind {
     Connect,
-    Announce(InfoHash),
+    Job(Job),
 }
 
 struct Tx {
@@ -82,11 +105,12 @@ struct Tx {
 pub(crate) struct Trackers {
     trackers: HashMap<String, Tracker>,
     resolves: HashMap<u64, String>,
-    gets: HashMap<u64, (String, InfoHash)>,
+    gets: HashMap<u64, (String, Job)>,
     txs: HashMap<u32, Tx>,
     addrs: HashSet<SocketAddr>,
     key: u32,
     results: Vec<TrackerResult>,
+    scrapes: Vec<ScrapeResult>,
 }
 
 impl Trackers {
@@ -99,11 +123,16 @@ impl Trackers {
             addrs: HashSet::new(),
             key,
             results: Vec::new(),
+            scrapes: Vec::new(),
         }
     }
 
     pub fn take_results(&mut self) -> Vec<TrackerResult> {
         std::mem::take(&mut self.results)
+    }
+
+    pub fn take_scrapes(&mut self) -> Vec<ScrapeResult> {
+        std::mem::take(&mut self.scrapes)
     }
 
     pub fn is_tracker(&self, from: &SocketAddr) -> bool {
@@ -119,13 +148,38 @@ impl Trackers {
         now: Time,
         out: &mut Outbox,
     ) {
+        self.submit(url, Job::Announce(req), peer_id, rng, now, out);
+    }
+
+    /// Asks for the counts of up to `SCRAPE_HASHES` torrents; one `ScrapeResult` with `id` follows.
+    pub fn scrape(
+        &mut self,
+        url: &str,
+        id: u64,
+        hashes: Vec<InfoHash>,
+        rng: &mut Rng,
+        now: Time,
+        out: &mut Outbox,
+    ) {
+        self.submit(url, Job::Scrape { id, hashes }, &[0; 20], rng, now, out);
+    }
+
+    fn submit(
+        &mut self,
+        url: &str,
+        job: Job,
+        peer_id: &[u8; 20],
+        rng: &mut Rng,
+        now: Time,
+        out: &mut Outbox,
+    ) {
         if !self.trackers.contains_key(url) {
             match parse(url) {
                 Some(t) => {
                     self.trackers.insert(url.to_string(), t);
                 }
                 None => {
-                    self.fail(url, req.info_hash, "unsupported tracker");
+                    self.fail(url, job, "unsupported tracker");
                     return;
                 }
             }
@@ -133,21 +187,25 @@ impl Trackers {
         let t = self.trackers.get_mut(url).unwrap();
         match t.kind {
             Kind::Http => {
+                let target = match &job {
+                    Job::Announce(req) => Some(http::announce_url(url, req, peer_id, self.key)),
+                    Job::Scrape { hashes, .. } => http::scrape_url(url, hashes),
+                };
+                let Some(target) = target else {
+                    self.fail(url, job, "tracker has no scrape address");
+                    return;
+                };
                 let id = out.id();
-                self.gets.insert(id, (url.to_string(), req.info_hash));
-                out.act(Action::Get {
-                    id,
-                    url: http::announce_url(url, &req, peer_id, self.key),
-                });
+                self.gets.insert(id, (url.to_string(), job));
+                out.act(Action::Get { id, url: target });
             }
             Kind::Udp => {
+                if now < t.down_until {
+                    self.fail(url, job, "tracker is down");
+                    return;
+                }
                 if t.addr.is_none() {
-                    if now < t.unresolvable_until {
-                        let hash = req.info_hash;
-                        self.fail(url, hash, "tracker host did not resolve");
-                        return;
-                    }
-                    t.waiting.push(req);
+                    t.waiting.push(job);
                     if !t.resolving {
                         t.resolving = true;
                         let id = out.id();
@@ -163,13 +221,18 @@ impl Trackers {
                 match t.connection {
                     Some((connection, until)) if until > now => {
                         let tid = rng.next_u32();
-                        let data = udp::announce(connection, tid, &req, peer_id, self.key);
+                        let data = match &job {
+                            Job::Announce(req) => {
+                                udp::announce(connection, tid, req, peer_id, self.key)
+                            }
+                            Job::Scrape { hashes, .. } => udp::scrape(connection, tid, hashes),
+                        };
                         let to = t.addr.unwrap();
                         self.send(
                             tid,
                             Tx {
                                 url: url.to_string(),
-                                kind: TxKind::Announce(req.info_hash),
+                                kind: TxKind::Job(job),
                                 to,
                                 data,
                                 due: now,
@@ -180,7 +243,7 @@ impl Trackers {
                         );
                     }
                     _ => {
-                        t.waiting.push(req);
+                        t.waiting.push(job);
                         self.connect(url, rng, now, out);
                     }
                 }
@@ -244,10 +307,8 @@ impl Trackers {
                 self.connect(&url, rng, now, out);
             }
             None => {
-                t.unresolvable_until = now + RESOLVE_RETRY;
-                for req in std::mem::take(&mut t.waiting) {
-                    self.fail(&url, req.info_hash, "tracker host did not resolve");
-                }
+                t.down_until = now + DOWN_FOR;
+                self.fail_waiting(&url, "tracker host did not resolve");
             }
         }
         true
@@ -280,26 +341,28 @@ impl Trackers {
                 };
                 t.connecting = false;
                 t.connection = Some((connection, now + CONNECTION_LIFE));
-                for req in std::mem::take(&mut t.waiting) {
-                    self.announce(&tx.url, req, peer_id, rng, now, out);
+                for job in std::mem::take(&mut t.waiting) {
+                    self.submit(&tx.url, job, peer_id, rng, now, out);
                 }
             }
-            (udp::Response::Announce { reply, .. }, TxKind::Announce(torrent)) => {
+            (udp::Response::Error { message, .. }, TxKind::Connect) => {
+                self.fail_waiting(&tx.url, &message)
+            }
+            (udp::Response::Announce { reply, .. }, TxKind::Job(Job::Announce(req))) => {
                 self.results.push(TrackerResult {
-                    torrent,
+                    torrent: req.info_hash,
                     url: tx.url,
                     reply: Ok(reply),
                 });
             }
-            (udp::Response::Error { message, .. }, TxKind::Announce(torrent)) => {
-                self.results.push(TrackerResult {
-                    torrent,
-                    url: tx.url,
-                    reply: Err(message),
+            (udp::Response::Scrape { counts, .. }, TxKind::Job(Job::Scrape { id, hashes })) => {
+                self.scrapes.push(ScrapeResult {
+                    id,
+                    counts: Ok(hashes.into_iter().zip(counts).collect()),
                 });
             }
-            (udp::Response::Error { message, .. }, TxKind::Connect) => {
-                self.fail_waiting(&tx.url, &message)
+            (udp::Response::Error { message, .. }, TxKind::Job(job)) => {
+                self.fail(&tx.url, job, &message)
             }
             _ => {}
         }
@@ -307,15 +370,20 @@ impl Trackers {
     }
 
     pub fn fetched(&mut self, id: u64, result: Result<Vec<u8>, String>) -> bool {
-        let Some((url, torrent)) = self.gets.remove(&id) else {
+        let Some((url, job)) = self.gets.remove(&id) else {
             return false;
         };
-        let reply = result.and_then(|body| http::parse_announce(&body));
-        self.results.push(TrackerResult {
-            torrent,
-            url,
-            reply,
-        });
+        match job {
+            Job::Announce(req) => self.results.push(TrackerResult {
+                torrent: req.info_hash,
+                url,
+                reply: result.and_then(|body| http::parse_announce(&body)),
+            }),
+            Job::Scrape { id, .. } => self.scrapes.push(ScrapeResult {
+                id,
+                counts: result.and_then(|body| http::parse_scrape(&body)),
+            }),
+        }
         true
     }
 
@@ -334,12 +402,17 @@ impl Trackers {
                 continue;
             }
             match tx.kind {
-                TxKind::Connect => self.fail_waiting(&tx.url, "tracker did not answer"),
-                TxKind::Announce(torrent) => {
+                TxKind::Connect => {
+                    if let Some(t) = self.trackers.get_mut(&tx.url) {
+                        t.down_until = now + DOWN_FOR;
+                    }
+                    self.fail_waiting(&tx.url, "tracker did not answer")
+                }
+                TxKind::Job(job) => {
                     if let Some(t) = self.trackers.get_mut(&tx.url) {
                         t.connection = None;
                     }
-                    self.fail(&tx.url, torrent, "tracker did not answer");
+                    self.fail(&tx.url, job, "tracker did not answer");
                 }
             }
         }
@@ -355,21 +428,23 @@ impl Trackers {
             return;
         };
         t.connecting = false;
-        for req in std::mem::take(&mut t.waiting) {
-            self.results.push(TrackerResult {
-                torrent: req.info_hash,
-                url: url.to_string(),
-                reply: Err(why.to_string()),
-            });
+        for job in std::mem::take(&mut t.waiting) {
+            self.fail(url, job, why);
         }
     }
 
-    fn fail(&mut self, url: &str, torrent: InfoHash, why: &str) {
-        self.results.push(TrackerResult {
-            torrent,
-            url: url.to_string(),
-            reply: Err(why.to_string()),
-        });
+    fn fail(&mut self, url: &str, job: Job, why: &str) {
+        match job {
+            Job::Announce(req) => self.results.push(TrackerResult {
+                torrent: req.info_hash,
+                url: url.to_string(),
+                reply: Err(why.to_string()),
+            }),
+            Job::Scrape { id, .. } => self.scrapes.push(ScrapeResult {
+                id,
+                counts: Err(why.to_string()),
+            }),
+        }
     }
 }
 
@@ -409,7 +484,7 @@ fn parse(url: &str) -> Option<Tracker> {
         port,
         addr: None,
         resolving: false,
-        unresolvable_until: Time::ZERO,
+        down_until: Time::ZERO,
         connection: None,
         connecting: false,
         waiting: Vec::new(),
