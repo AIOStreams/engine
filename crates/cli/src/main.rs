@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
-/// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
+/// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_MEMORY`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
 /// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_SEED_CACHED=1`,
 /// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND`
 /// and `TORRENT_PROXY`.
@@ -34,6 +34,12 @@ fn start_engine(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result
         .ok()
         .and_then(|s| parse_size(&s))
         .unwrap_or(0);
+    if let Some(memory) = std::env::var("TORRENT_MEMORY")
+        .ok()
+        .and_then(|s| parse_size(&s))
+    {
+        config.memory = memory;
+    }
     if let Ok(rate) = std::env::var("TORRENT_UPLOAD") {
         config.upload_rate = match rate.as_str() {
             "unlimited" => u64::MAX,
