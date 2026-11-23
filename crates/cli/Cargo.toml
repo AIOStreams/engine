@@ -12,5 +12,6 @@ name = "torrent"
 path = "src/main.rs"
 
 [dependencies]
+aiostreams-stream.workspace = true
 aiostreams-torrent-engine.workspace = true
 log.workspace = true

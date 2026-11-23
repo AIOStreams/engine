@@ -1,5 +1,6 @@
 mod fetch;
 mod logger;
+mod stream;
 mod usage;
 
 use std::process::ExitCode;
@@ -9,9 +10,10 @@ fn main() -> ExitCode {
     logger::init();
     let result = match args.first().map(String::as_str) {
         Some("fetch") => fetch::run(&args[1..]),
+        Some("stream") => stream::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: torrent fetch <info hash | magnet | file.torrent> [--file N | --name NAME] [--mib N] [--source S]..."
+                "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status]; stream: [--listen ADDR])"
             );
             return ExitCode::from(2);
         }
