@@ -17,8 +17,8 @@ use crate::wire::{
 use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
 use metadata::MetadataFetch;
-use pieces::{Delivery, Pieces, Write};
-use std::collections::HashSet;
+use pieces::{Delivery, Pieces, Sent, Write};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,8 +46,6 @@ const ANNOUNCE_RETRY: Duration = Duration::from_secs(60);
 const NUMWANT: u32 = 200;
 /// What we tell trackers is left before the size is known, so they don't treat us as a seed.
 const UNKNOWN_LEFT: u64 = 1 << 34;
-/// Pieces a peer may fail before it is banned; one when it sent the whole piece.
-const BAD_PIECES: u32 = 2;
 
 pub(crate) struct Announce {
     url: String,
@@ -63,6 +61,12 @@ pub(crate) struct Counters {
     pub wasted: u64,
     pub verified: u64,
     pub hash_fails: u32,
+}
+
+/// A block of a failed piece, and its sender's address to ban it by.
+struct Doubt {
+    sent: Sent,
+    addr: Option<SocketAddr>,
 }
 
 struct Waiter {
@@ -92,6 +96,8 @@ pub(crate) struct Torrent {
     wants_dirty: bool,
     assign_due: bool,
     waiters: Vec<Waiter>,
+    /// Blocks of pieces that failed their hash, checked against each once it verifies.
+    doubts: HashMap<u32, Vec<Doubt>>,
     scratch: Vec<u8>,
     rates_at: Time,
     trimmed: Time,
@@ -122,6 +128,7 @@ impl Torrent {
             wants_dirty: true,
             assign_due: false,
             waiters: Vec::new(),
+            doubts: HashMap::new(),
             scratch: vec![0; SCRATCH],
             rates_at: now,
             trimmed: now,
@@ -929,40 +936,91 @@ impl Torrent {
                 return;
             };
             self.stats.verified += buf.len() as u64;
-            self.store.insert(piece, buf);
             for s in senders {
                 if let Some(p) = self.peers.get_mut(&s) {
                     p.good_pieces += 1;
                 }
             }
+            if let Some(doubts) = self.doubts.remove(&piece) {
+                self.settle(piece, &buf, doubts, ctx);
+            }
+            self.store.insert(piece, buf);
             self.on_verified(piece, ctx);
         } else {
-            let (senders, served) = pieces.failed(piece);
+            let sent = pieces.failed(piece);
             self.stats.hash_fails += 1;
+            self.stats.wasted += pieces.meta.piece_size(piece) as u64;
+            let mut senders: Vec<ConnId> = sent.iter().map(|s| s.from).collect();
+            senders.sort();
+            senders.dedup();
             log::debug!(
-                "{}: piece {piece} failed its hash ({} senders, read early: {served})",
+                "{}: piece {piece} failed its hash ({} senders)",
                 self.hash,
                 senders.len()
             );
-            if served {
-                self.corrupt(piece, ctx);
+            if let [only] = senders[..] {
+                self.ban(only, ctx);
             }
-            for s in &senders {
-                let Some(p) = self.peers.get_mut(s) else {
-                    continue;
-                };
-                p.bad_pieces += 1;
-                if senders.len() == 1 || p.bad_pieces >= BAD_PIECES {
-                    let addr = p.addr;
-                    self.book.ban(addr);
-                    self.remove_peer(*s, true, ctx);
+            for conn in &senders {
+                if let Some(p) = self.peers.get_mut(conn) {
+                    p.doubted += 1;
                 }
             }
+            let doubts = sent.into_iter().map(|sent| Doubt {
+                addr: self.peers.get(&sent.from).map(|p| p.addr),
+                sent,
+            });
+            self.doubts.entry(piece).or_default().extend(doubts);
+            self.wants_dirty = true;
         }
         self.assign_due = true;
     }
 
-    /// A piece some reader already had bytes of failed its hash: those readers' next reads fail.
+    /// A piece that failed before has verified: whoever sent blocks that differ
+    /// from it is banned, and readers given such blocks are told.
+    fn settle(&mut self, piece: u32, verified: &[u8], doubts: Vec<Doubt>, ctx: &mut Ctx) {
+        let mut cleared: Vec<ConnId> = doubts.iter().map(|d| d.sent.from).collect();
+        cleared.sort();
+        cleared.dedup();
+        for conn in &cleared {
+            if let Some(p) = self.peers.get_mut(conn) {
+                p.doubted = p.doubted.saturating_sub(1);
+            }
+        }
+        let wrong: Vec<&Doubt> = doubts
+            .iter()
+            .filter(|d| Sent::digest(verified, d.sent.block) != d.sent.digest)
+            .collect();
+        log::debug!(
+            "{}: piece {piece} verified after failing; {} of {} blocks had been wrong",
+            self.hash,
+            wrong.len(),
+            doubts.len()
+        );
+        for d in &wrong {
+            if let Some(addr) = d.addr {
+                self.book.ban(addr);
+            }
+            if let Some(p) = self.peers.get_mut(&d.sent.from) {
+                p.bad_pieces += 1;
+                self.remove_peer(d.sent.from, true, ctx);
+            }
+        }
+        if wrong.iter().any(|d| d.sent.served) {
+            self.corrupt(piece, ctx);
+        }
+    }
+
+    fn ban(&mut self, conn: ConnId, ctx: &mut Ctx) {
+        if let Some(p) = self.peers.get_mut(&conn) {
+            p.bad_pieces += 1;
+            let addr = p.addr;
+            self.book.ban(addr);
+            self.remove_peer(conn, true, ctx);
+        }
+    }
+
+    /// Readers were given wrong bytes of a piece: their next reads fail.
     fn corrupt(&mut self, piece: u32, ctx: &mut Ctx) {
         let Some(meta) = self.meta.as_ref() else {
             return;
@@ -1204,6 +1262,16 @@ impl Torrent {
         let mut streams: Vec<&Stream> = self.streams.iter().filter(|s| s.file.is_some()).collect();
         streams.sort_by(|a, b| b.last_read.cmp(&a.last_read));
         self.wants = demand::wanted(&streams, meta, |p| pieces.needs(p), memory / 10 * 6);
+        for &piece in self.doubts.keys() {
+            if pieces.needs(piece) && !self.wants.iter().any(|w| w.piece == piece) {
+                self.wants.push(Want {
+                    piece,
+                    urgent: false,
+                    reverse: false,
+                    due: Duration::MAX,
+                });
+            }
+        }
         self.urgent = self
             .wants
             .iter()
@@ -1374,7 +1442,7 @@ impl Torrent {
                                 .map(|c| describe_asker(&self.peers, *c, piece, i as u32, now))
                                 .collect();
                             let busy = [b.asked[0], b.asked[1], b.writer];
-                            let racer = schedule::racer(&self.peers, piece, &busy, now)
+                            let racer = schedule::racer(&self.peers, piece, &busy, &p.avoid, now)
                                 .map_or("none".into(), |(c, eta)| format!("{} in {eta:.2}s", c.0));
                             format!(
                                 "#{i} {}ms {askers:?} racer {racer}",

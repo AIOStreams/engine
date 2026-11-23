@@ -82,11 +82,16 @@ pub(crate) fn assign(
         if pieces.free_blocks(want.piece) == 0 {
             continue;
         }
-        let owner = pieces.partial(want.piece).and_then(|p| p.owner);
+        let (owner, avoid) = pieces
+            .partial(want.piece)
+            .map(|p| (p.owner, p.avoid.clone()))
+            .unwrap_or_default();
         loop {
-            let Some(i) = soonest(&cands, peers, want, owner, proven) else {
-                break;
-            };
+            let mut pick = soonest(&cands, peers, want, owner, proven, &avoid);
+            if pick.is_none() && !avoid.is_empty() {
+                pick = soonest(&cands, peers, want, owner, proven, &[]);
+            }
+            let Some(i) = pick else { break };
             let c = &mut cands[i];
             let Some(block) = pieces.ask(want.piece, c.conn, want.reverse, now) else {
                 break;
@@ -131,12 +136,13 @@ fn soonest(
     want: &Want,
     owner: Option<ConnId>,
     proven: usize,
+    avoid: &[ConnId],
 ) -> Option<usize> {
     let mut pick = None;
     let mut pick_eta = f64::MAX;
     for (i, c) in cands.iter().enumerate() {
         let room = if want.urgent { c.room } else { c.ahead };
-        if room == 0 || (want.urgent && proven >= 2 && !c.proven) {
+        if room == 0 || (want.urgent && proven >= 2 && !c.proven) || avoid.contains(&c.conn) {
             continue;
         }
         if !c.seed && !peers[&c.conn].has(want.piece) {
@@ -207,6 +213,7 @@ pub(crate) fn race(
             continue;
         }
         let due = want.due.as_secs_f64();
+        let avoid = partial.avoid.clone();
         let mut asks: Vec<(Late, bool)> = Vec::new();
         for (i, b) in partial.blocks.iter().enumerate() {
             if b.received() {
@@ -262,7 +269,7 @@ pub(crate) fn race(
             ));
         }
         for (late, second_copy) in asks {
-            let other = racer(peers, want.piece, &late.busy, now)
+            let other = racer(peers, want.piece, &late.busy, &avoid, now)
                 .filter(|(_, eta)| eta + RACE_GAIN < late.eta)
                 .map(|(conn, _)| conn);
             let Some(other) = other else { continue };
@@ -324,19 +331,20 @@ fn slowest(
         .map(|(c, _)| c)
 }
 
-/// The peer, other than `busy`, that would deliver a new request for
+/// The peer, other than `busy` and `avoid`, that would deliver a new request for
 /// a block of `piece` first, and in how many seconds. Proven peers only, when any are.
 pub(super) fn racer(
     peers: &IdMap<ConnId, Peer>,
     piece: u32,
     busy: &[Option<ConnId>],
+    avoid: &[ConnId],
     now: Time,
 ) -> Option<(ConnId, f64)> {
     let best = best_rate(peers);
     let any_proven = peers.values().any(|p| p.can_request() && p.proven(best));
     peers
         .values()
-        .filter(|p| !busy.contains(&Some(p.conn)))
+        .filter(|p| !busy.contains(&Some(p.conn)) && !avoid.contains(&p.conn))
         .filter(|p| p.can_request() && p.has(piece))
         .filter(|p| p.inflight.len() < p.reqq() as usize)
         .filter(|p| !any_proven || p.proven(best))

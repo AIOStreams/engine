@@ -1,6 +1,7 @@
 use crate::id::ConnId;
 use crate::wire::BLOCK;
 use crate::{Bitfield, Metainfo, Time};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +51,8 @@ pub(crate) struct Partial {
     pub reverse: bool,
     pub hashing: bool,
     pub owner: Option<ConnId>,
+    /// Peers that sent a copy of it that failed, asked again only when no one else can be.
+    pub avoid: Vec<ConnId>,
     /// Second copies that arrived before the first finished.
     copies: Vec<(u32, Vec<u8>)>,
 }
@@ -169,6 +172,7 @@ impl Pieces {
                     reverse,
                     hashing: false,
                     owner: None,
+                    avoid: Vec::new(),
                     copies: Vec::new(),
                 },
             );
@@ -417,14 +421,24 @@ impl Pieces {
         Some((p.buf, from))
     }
 
-    /// The hash failed: the piece starts over. Returns who sent what, and
-    /// whether any of it had already been read.
-    pub fn failed(&mut self, piece: u32) -> (Vec<ConnId>, bool) {
+    /// The hash failed: the piece starts over. Returns each block as its sender sent it.
+    pub fn failed(&mut self, piece: u32) -> Vec<Sent> {
         let Some(p) = self.partial.get_mut(&piece) else {
-            return (Vec::new(), false);
+            return Vec::new();
         };
-        let blamed = senders(p);
-        let served = p.blocks.iter().any(|b| b.served);
+        let sent: Vec<Sent> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                Some(Sent {
+                    block: i as u32,
+                    from: b.from?,
+                    digest: Sent::digest(&p.buf, i as u32),
+                    served: b.served,
+                })
+            })
+            .collect();
         if Arc::get_mut(&mut p.buf).is_none() {
             p.buf = Arc::new(vec![0; p.buf.len()]);
         }
@@ -435,7 +449,10 @@ impl Pieces {
         p.cursor = 0;
         p.hashing = false;
         p.owner = None;
-        (blamed, served)
+        p.avoid.extend(sent.iter().map(|s| s.from));
+        p.avoid.sort();
+        p.avoid.dedup();
+        sent
     }
 
     /// Forgets a held piece, as when the store evicts it.
@@ -495,6 +512,23 @@ impl Pieces {
         if let Some(a) = self.availability.get_mut(piece as usize) {
             *a = a.saturating_sub(1);
         }
+    }
+}
+
+/// A block of a piece that failed its hash, as one peer sent it.
+pub(crate) struct Sent {
+    pub block: u32,
+    pub from: ConnId,
+    pub digest: [u8; 20],
+    /// A reader was given it.
+    pub served: bool,
+}
+
+impl Sent {
+    pub fn digest(piece: &[u8], block: u32) -> [u8; 20] {
+        let start = block as usize * BLOCK as usize;
+        let end = (start + BLOCK as usize).min(piece.len());
+        Sha1::digest(&piece[start..end]).into()
     }
 }
 
@@ -580,7 +614,11 @@ mod tests {
             assert_eq!(done, b == 3);
         }
         assert!(!p.needs(0));
-        assert_eq!(p.failed(0), (vec![A], false));
+        let sent = p.failed(0);
+        let blocks: Vec<(u32, ConnId)> = sent.iter().map(|s| (s.block, s.from)).collect();
+        assert_eq!(blocks, [(0, A), (1, A), (2, A), (3, A)]);
+        assert_eq!(sent[2].digest, Sent::digest(&[2; 65536], 2));
+        assert_eq!(p.partial(0).unwrap().avoid, [A]);
         assert_eq!(p.free_blocks(0), 4);
         assert!(p.needs(0));
         for b in 0..4 {
@@ -613,7 +651,13 @@ mod tests {
         assert_eq!(p.readable_run(0, 0, |_| false), 1);
         assert_eq!(p.readable_run(0, 0, |c| c == A), 1);
         assert_eq!(p.serve(0, 100, 200).len(), 100);
-        assert_eq!(p.failed(0), (vec![A], true));
+        let served: Vec<u32> = p
+            .failed(0)
+            .iter()
+            .filter(|s| s.served)
+            .map(|s| s.block)
+            .collect();
+        assert_eq!(served, [0]);
     }
 
     #[test]

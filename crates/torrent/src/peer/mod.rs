@@ -75,6 +75,8 @@ pub(crate) struct Peer {
     pub metadata_inflight: u32,
     pub good_pieces: u32,
     pub bad_pieces: u32,
+    /// Failed pieces it sent part of that haven't been settled yet.
+    pub doubted: u32,
     pub wasted: u64,
 }
 
@@ -110,6 +112,7 @@ impl Peer {
             metadata_inflight: 0,
             good_pieces: 0,
             bad_pieces: 0,
+            doubted: 0,
             wasted: 0,
         }
     }
@@ -151,9 +154,9 @@ impl Peer {
         self.holdings.has(piece)
     }
 
-    /// Has supplied a piece that verified and none that failed.
+    /// Has supplied a piece that verified and nothing yet found or suspected wrong.
     pub fn trusted(&self) -> bool {
-        self.good_pieces > 0 && self.bad_pieces == 0
+        self.good_pieces > 0 && self.bad_pieces == 0 && self.doubted == 0
     }
 
     pub fn reqq(&self) -> u32 {
