@@ -49,6 +49,8 @@ const TRIM_EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(20);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+/// Connections a peer on the local network may take beyond the usual count.
+const LOCAL_EXTRA: usize = 8;
 /// Pieces of kept files read back and hashed at once after an unclean stop.
 const RECHECKS: usize = 2;
 /// Pieces of kept files fetched at once in the background.
@@ -474,7 +476,8 @@ impl Torrent {
         first: &[u8],
         ctx: &mut Ctx,
     ) -> bool {
-        if self.parked || self.peers.len() >= ctx.config.start_peers || self.book.is_banned(addr) {
+        let room = ctx.config.start_peers + if is_local(addr) { LOCAL_EXTRA } else { 0 };
+        if self.parked || self.peers.len() >= room || self.book.is_banned(addr) {
             return false;
         }
         let mut p = Peer::new(conn, addr, ctx.now);
@@ -2366,6 +2369,17 @@ fn describe_asker(
             ""
         },
     )
+}
+
+/// On a private, link-local or loopback address.
+fn is_local(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
 }
 
 fn wait(waiters: &mut Vec<Waiter>, reader: ReaderId, at: Option<u64>, now: Time) {

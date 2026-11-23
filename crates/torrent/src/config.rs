@@ -31,6 +31,9 @@ pub struct Config {
     /// Answer other DHT nodes and announce ourselves to them, rather than only look peers up.
     pub dht_node: bool,
     pub dht_bootstrap: Vec<String>,
+    /// Announce torrents to the local network and take peers it announces; the host
+    /// passes on what arrives at `LSD_GROUP`.
+    pub lsd: bool,
     /// Requests we accept in flight from one peer.
     pub reqq: u32,
     /// Reach peers over IPv6 too. The engine turns it off on hosts without a global IPv6
@@ -115,6 +118,7 @@ impl Config {
             trackers: DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect(),
             dht: true,
             dht_node: matches!(profile, Profile::Desktop | Profile::Server),
+            lsd: true,
             dht_bootstrap: DEFAULT_DHT_BOOTSTRAP
                 .iter()
                 .map(|s| s.to_string())

@@ -9,6 +9,8 @@ pub(crate) enum Origin {
     Dht,
     Pex,
     Hint,
+    /// On the local network.
+    Local,
 }
 
 const MAX_ATTEMPTS: u8 = 3;
@@ -67,7 +69,7 @@ impl PeerBook {
                 utp: false,
             },
         );
-        if seed || origin == Origin::Hint {
+        if seed || matches!(origin, Origin::Hint | Origin::Local) {
             self.queue.push_front(addr);
         } else {
             self.queue.push_back(addr);

@@ -126,6 +126,31 @@ impl Net {
         Ok(mio::net::TcpListener::from_std(socket.into()))
     }
 
+    /// Listens to the local network's announces at `group`, beside any other program
+    /// doing the same.
+    pub fn multicast(&self, group: SocketAddr) -> io::Result<mio::net::UdpSocket> {
+        let SocketAddr::V4(group) = group else {
+            return Err(io::Error::new(ErrorKind::Unsupported, "IPv4 groups only"));
+        };
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_nonblocking(true)?;
+        socket.set_reuse_address(true)?;
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        socket.set_reuse_port(true)?;
+        socket.bind(&SockAddr::from(SocketAddr::from((
+            Ipv4Addr::UNSPECIFIED,
+            group.port(),
+        ))))?;
+        let joined = local_v4()
+            .iter()
+            .filter(|ip| socket.join_multicast_v4(group.ip(), ip).is_ok())
+            .count();
+        if joined == 0 {
+            socket.join_multicast_v4(group.ip(), &Ipv4Addr::UNSPECIFIED)?;
+        }
+        Ok(mio::net::UdpSocket::from_std(socket.into()))
+    }
+
     pub fn listener(&self, port: u16) -> io::Result<mio::net::TcpListener> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
@@ -183,6 +208,17 @@ fn in_progress(_: &io::Error) -> bool {
 
 fn interfaces() -> Vec<if_addrs::Interface> {
     if_addrs::get_if_addrs().unwrap_or_default()
+}
+
+/// The host's IPv4 addresses on its networks, loopback aside.
+pub(crate) fn local_v4() -> Vec<Ipv4Addr> {
+    interfaces()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(v4.ip),
+            _ => None,
+        })
+        .collect()
 }
 
 fn interface_v4(name: &str) -> Option<Ipv4Addr> {

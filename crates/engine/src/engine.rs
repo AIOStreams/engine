@@ -1,14 +1,14 @@
 use crate::Error;
 use crate::disk::{Disk, Folders};
 use crate::net::{Bind, Net};
-use crate::reactor::{Command, LISTEN, LISTEN6, Reactor, WAKER};
+use crate::reactor::{Command, LISTEN, LISTEN6, LSD, Reactor, WAKER};
 use crate::socks::{self, Proxy, Route};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
 use aiostreams_torrent::{
-    Config, Counts, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions,
-    Time, TorrentStats,
+    Config, Counts, Event, FileChoice, InfoHash, LSD_GROUP, Metainfo, Profile, Session, Source,
+    StreamOptions, Time, TorrentStats,
 };
 use mio::{Interest, Poll, Waker};
 use std::collections::hash_map::RandomState;
@@ -148,6 +148,21 @@ impl Engine {
                 }
             }
         }
+        let lsd = if config.lsd && route.is_none() && net.bind().is_none() {
+            match net.multicast(LSD_GROUP) {
+                Ok(mut socket) => {
+                    poll.registry()
+                        .register(&mut socket, LSD, Interest::READABLE)?;
+                    Some(socket)
+                }
+                Err(e) => {
+                    log::debug!("not listening for local peers: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut session = Session::new(config, random_seed(), Time::ZERO);
         if let Some(state) = &state {
             session.add_dht_nodes(state.dht_nodes());
@@ -164,6 +179,7 @@ impl Engine {
             disk,
             state.clone(),
             listeners,
+            lsd,
         );
         let thread = thread::Builder::new()
             .name("torrent-reactor".into())

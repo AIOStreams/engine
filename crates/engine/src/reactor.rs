@@ -1,12 +1,12 @@
 use crate::disk::{Disk, DiskJob};
 use crate::dns;
-use crate::net::Net;
+use crate::net::{self, Net};
 use crate::socks::{self, Route};
 use crate::state::{self, Outcome, PEERS_KEPT, State};
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
-    Action, ConnId, Counts, Event, Failure, InfoHash, Phase, Read, ReaderId, Session, Source,
-    StreamFile, StreamId, Time, Verdict,
+    Action, ConnId, Counts, Event, Failure, InfoHash, LSD_GROUP, Phase, Read, ReaderId, Session,
+    Source, StreamFile, StreamId, Time, Verdict,
 };
 use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
@@ -22,7 +22,8 @@ pub(crate) const UDP: Token = Token(1);
 pub(crate) const LISTEN: Token = Token(2);
 const UDP6: Token = Token(3);
 pub(crate) const LISTEN6: Token = Token(4);
-const FIRST_CONN: usize = 5;
+pub(crate) const LSD: Token = Token(5);
+const FIRST_CONN: usize = 6;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
 const NET_CHECK: Duration = Duration::from_secs(2);
@@ -77,6 +78,8 @@ pub(crate) struct Reactor {
     /// None while the bound network is gone.
     udp: Option<UdpSocket>,
     udp6: Option<UdpSocket>,
+    /// The local network's announces.
+    lsd: Option<UdpSocket>,
     net: Net,
     net_checked: Option<Instant>,
     proxy: Option<Route>,
@@ -116,6 +119,7 @@ impl Reactor {
         disk: Option<Disk>,
         state: Option<Arc<State>>,
         listeners: [Option<TcpListener>; 2],
+        lsd: Option<UdpSocket>,
     ) -> Reactor {
         Reactor {
             poll,
@@ -123,6 +127,7 @@ impl Reactor {
             clock: Instant::now(),
             udp: None,
             udp6: None,
+            lsd,
             net,
             net_checked: None,
             proxy,
@@ -176,6 +181,7 @@ impl Reactor {
                     UDP6 => self.receive_datagrams(true, now),
                     LISTEN => self.accept(0, now),
                     LISTEN6 => self.accept(1, now),
+                    LSD => self.receive_local(now),
                     token => {
                         let readable =
                             event.is_readable() || event.is_read_closed() || event.is_error();
@@ -311,6 +317,7 @@ impl Reactor {
                     }
                 }
                 Action::Close(conn) => self.drop_conn(conn, false, now),
+                Action::Send { to, data } if to == LSD_GROUP => self.send_local(to, &data),
                 Action::Send { to, data } => {
                     let socket = if to.is_ipv6() { &self.udp6 } else { &self.udp };
                     let Some(udp) = socket else { continue };
@@ -531,6 +538,32 @@ impl Reactor {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Out of each of the host's networks, since a group has no route of its own.
+    fn send_local(&self, group: SocketAddr, data: &[u8]) {
+        let Some(lsd) = self.lsd.as_ref() else {
+            return;
+        };
+        let socket = socket2::SockRef::from(lsd);
+        for ip in net::local_v4() {
+            if socket.set_multicast_if_v4(&ip).is_ok() {
+                let _ = lsd.send_to(data, group);
+            }
+        }
+    }
+
+    fn receive_local(&mut self, now: Time) {
+        let Some(lsd) = self.lsd.as_ref() else {
+            return;
+        };
+        loop {
+            match lsd.recv_from(&mut self.datagram) {
+                Ok((n, from)) => self.session.datagram(from, &self.datagram[..n], now),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
         }
     }
 

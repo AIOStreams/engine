@@ -1,6 +1,7 @@
 use crate::action::{Action, Event, Failure, Outbox, Read};
 use crate::config::Config;
 use crate::discovery::dht::Dht;
+use crate::discovery::lsd;
 use crate::discovery::tracker::{SCRAPE_HASHES, Scrapes, Trackers};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::Origin;
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 const ACTIVE_TICK: Duration = Duration::from_millis(50);
 const IDLE_TICK: Duration = Duration::from_secs(1);
+const LSD_SOON: Duration = Duration::from_secs(60);
+const LSD_EVERY: Duration = Duration::from_secs(300);
 
 /// Every torrent, with no I/O of its own. The driver feeds it what happened
 /// (bytes, datagrams, resolved names, hashes, the time) and carries out the
@@ -45,6 +48,11 @@ pub struct Session {
     /// Each torrent's share of the disk cache.
     disk_share: u64,
     upload: Bucket,
+    /// Tells our own local announces from others'.
+    lsd_cookie: String,
+    lsd_at: Option<Time>,
+    /// A torrent started since the last local announce.
+    lsd_due: bool,
 }
 
 macro_rules! ctx {
@@ -110,6 +118,9 @@ impl Session {
             loads: IdMap::default(),
             disk_share: 0,
             upload,
+            lsd_cookie: format!("{:016x}", secret.rotate_left(17)),
+            lsd_at: None,
+            lsd_due: false,
         }
     }
 
@@ -159,6 +170,7 @@ impl Session {
                 self.torrents
                     .insert(hash, Torrent::new(source, &self.config, now));
                 self.admit(hash, now);
+                self.lsd_due = true;
                 false
             }
         };
@@ -262,6 +274,63 @@ impl Session {
             }
         }
         self.share_disk(now);
+    }
+
+    /// Tells the local network which torrents we take connections for: soon after one
+    /// starts, at most once a minute, and every five minutes.
+    fn announce_locally(&mut self, now: Time) {
+        let due = match self.lsd_at {
+            None => self.lsd_due,
+            Some(at) => {
+                let since = now.since(at);
+                (self.lsd_due && since >= LSD_SOON) || since >= LSD_EVERY
+            }
+        };
+        let Some(port) = self
+            .config
+            .listen
+            .filter(|_| self.config.lsd && self.online && due)
+        else {
+            return;
+        };
+        self.lsd_at = Some(now);
+        self.lsd_due = false;
+        let hashes: Vec<InfoHash> = self
+            .torrents
+            .iter()
+            .filter(|(_, t)| !t.is_parked() && !t.is_private())
+            .map(|(h, _)| *h)
+            .collect();
+        log::debug!("announcing {} torrents to the local network", hashes.len());
+        for batch in hashes.chunks(lsd::HASHES) {
+            let data = lsd::announce(port, batch, &self.lsd_cookie);
+            self.out.act(Action::Send {
+                to: lsd::GROUP,
+                data,
+            });
+        }
+    }
+
+    /// A peer on the local network announced torrents; those we have get it as a peer.
+    fn local_announce(&mut self, from: SocketAddr, data: &[u8], now: Time) {
+        let Some((port, hashes, cookie)) = lsd::parse(data) else {
+            return;
+        };
+        if !self.config.lsd || cookie == Some(self.lsd_cookie.as_str()) {
+            return;
+        }
+        log::debug!("{from} announced {} torrents locally", hashes.len());
+        let memory = self.memory_share();
+        let peer = SocketAddr::new(from.ip(), port);
+        for hash in hashes {
+            if let Some(t) = self
+                .torrents
+                .get_mut(&hash)
+                .filter(|t| !t.is_parked() && !t.is_private())
+            {
+                t.add_peers([peer], Origin::Local, &mut ctx!(self, now, memory));
+            }
+        }
     }
 
     /// Asks trackers how many seeders and leechers each torrent has, without joining any
@@ -424,6 +493,7 @@ impl Session {
         let t = self.torrents.get_mut(&hash).unwrap();
         t.open(id, choice, opts, &mut ctx!(self, now, memory));
         self.admit(hash, now);
+        self.lsd_due = true;
         self.next_tick = now;
         Ok(id)
     }
@@ -590,7 +660,9 @@ impl Session {
     }
 
     pub fn datagram(&mut self, from: SocketAddr, data: &[u8], now: Time) {
-        if self.trackers.is_tracker(&from) {
+        if data.starts_with(b"BT-SEARCH") {
+            self.local_announce(from, data, now);
+        } else if self.trackers.is_tracker(&from) {
             self.trackers
                 .datagram(from, data, &self.peer_id, &mut self.rng, now, &mut self.out);
             self.route_tracker_results(now);
@@ -667,6 +739,7 @@ impl Session {
             self.share_disk(now);
         }
         self.resume_fills(now);
+        self.announce_locally(now);
         let memory = self.memory_share();
         let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
         for hash in hashes {
