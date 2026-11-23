@@ -34,6 +34,10 @@ pub struct Config {
     pub encrypt_first: bool,
     /// The port peers can connect to us on, when the host listens.
     pub listen: Option<u16>,
+    /// Try peers TCP could not reach over uTP.
+    pub utp: bool,
+    /// Open every connection over uTP, to measure it.
+    pub utp_only: bool,
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -89,6 +93,8 @@ impl Config {
             ipv6: false,
             encrypt_first: false,
             listen: None,
+            utp: true,
+            utp_only: false,
         }
     }
 }

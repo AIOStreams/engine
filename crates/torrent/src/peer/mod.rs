@@ -53,6 +53,8 @@ pub(crate) struct Peer {
     pub encrypted: bool,
     /// The peer opened the connection, so our handshake answers its own.
     pub incoming: bool,
+    /// Dialled over uTP.
+    pub utp: bool,
     /// The encryption handshake while it runs.
     pub mse: Option<Box<Initiator>>,
     /// Set when the peer chose RC4 for everything after the handshake.
@@ -102,6 +104,7 @@ impl Peer {
             flush_queued: false,
             encrypted: false,
             incoming: false,
+            utp: false,
             mse: None,
             cipher: None,
             peer_id: [0; 20],

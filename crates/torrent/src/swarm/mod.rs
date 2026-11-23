@@ -320,12 +320,14 @@ impl Torrent {
         }
         let target = self.peer_target(ctx.config, ctx.now);
         while self.peers.len() < target && *ctx.half_open < ctx.config.half_open {
-            let Some((addr, encrypt)) = self.book.next() else {
+            let Some(dial) = self.book.next() else {
                 break;
             };
+            let addr = dial.addr;
             let conn = ConnId(ctx.out.id());
             let mut peer = Peer::new(conn, addr, ctx.now);
-            peer.encrypted = encrypt || ctx.config.encrypt_first;
+            peer.encrypted = dial.encrypt || ctx.config.encrypt_first;
+            peer.utp = dial.utp || ctx.config.utp_only;
             self.peers.insert(conn, peer);
             ctx.routes.insert(conn, self.hash);
             *ctx.half_open += 1;
@@ -424,6 +426,9 @@ impl Torrent {
         if !close && p.state == State::Handshaking && !p.encrypted {
             self.book.retry_encrypted(p.addr);
         }
+        if p.state == State::Connecting && !p.utp && ctx.config.utp {
+            self.book.retry_utp(p.addr);
+        }
         if p.good_pieces > 0 && p.bad_pieces == 0 {
             self.book.mark_good(p.addr);
         }
@@ -452,6 +457,12 @@ impl Torrent {
         }
         out.truncate(max);
         out
+    }
+
+    pub fn dials_utp(&self, conn: ConnId) -> bool {
+        self.peers
+            .get(&conn)
+            .is_some_and(|p| p.utp && p.state == State::Connecting)
     }
 
     pub fn remove_all(&mut self, ctx: &mut Ctx) {

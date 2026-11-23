@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
-/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_BIND` and `TORRENT_PROXY`.
+/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`, `TORRENT_BIND` and `TORRENT_PROXY`.
 fn start_engine() -> std::io::Result<Engine> {
     let options = Options {
         state: std::env::var_os("TORRENT_STATE").map(PathBuf::from),
@@ -24,6 +24,7 @@ fn start_engine() -> std::io::Result<Engine> {
     config.listen = std::env::var("TORRENT_LISTEN")
         .ok()
         .and_then(|p| p.parse().ok());
+    config.utp_only = std::env::var("TORRENT_UTP").is_ok_and(|v| v == "only");
     Engine::start_with(config, options)
 }
 

@@ -36,7 +36,7 @@ enum Sniffed {
 }
 
 impl Incoming {
-    fn new(addr: SocketAddr, now: Time) -> Incoming {
+    pub(super) fn new(addr: SocketAddr, now: Time) -> Incoming {
         Incoming {
             addr,
             since: now,

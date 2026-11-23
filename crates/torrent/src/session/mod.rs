@@ -30,6 +30,7 @@ pub struct Session {
     streams: IdMap<StreamId, InfoHash>,
     readers: IdMap<ReaderId, StreamId>,
     incoming: IdMap<ConnId, incoming::Incoming>,
+    utp: crate::utp::Utp,
     trackers: Trackers,
     scrapes: Scrapes,
     dht: Option<Dht>,
@@ -61,6 +62,7 @@ macro_rules! ctx {
 }
 
 mod incoming;
+mod utp;
 
 impl Session {
     /// `seed` should come from a real source of randomness: it makes the peer id.
@@ -85,6 +87,7 @@ impl Session {
             streams: IdMap::default(),
             readers: IdMap::default(),
             incoming: IdMap::default(),
+            utp: crate::utp::Utp::default(),
             trackers: Trackers::new(key),
             scrapes: Scrapes::default(),
             dht,
@@ -420,6 +423,8 @@ impl Session {
             self.trackers
                 .datagram(from, data, &self.peer_id, &mut self.rng, now, &mut self.out);
             self.route_tracker_results(now);
+        } else if crate::utp::is_utp(data) {
+            self.utp_datagram(from, data, now);
         } else if let Some(dht) = self.dht.as_mut() {
             dht.datagram(from, data, now, &mut self.out);
             self.route_dht_peers(now);
@@ -501,6 +506,8 @@ impl Session {
             }
         }
         self.trackers.tick(now, &mut self.out);
+        self.utp.tick(now, &mut self.out);
+        self.route_utp(now);
         for (id, counts) in self.scrapes.overdue(now) {
             self.out.emit(Event::Scraped { id, counts });
         }
@@ -520,6 +527,7 @@ impl Session {
             Some(self.next_tick),
             self.trackers.deadline(),
             self.scrapes.deadline(),
+            self.utp.deadline(),
             self.dht.as_ref().and_then(Dht::deadline),
         ]
         .into_iter()
@@ -531,10 +539,24 @@ impl Session {
     /// The next thing for the driver to do. Work input left pending, such as
     /// handing out blocks for what arrived, runs once the queue is empty.
     pub fn poll_action(&mut self) -> Option<Action> {
-        if self.out.actions.is_empty() {
-            self.run_due();
+        loop {
+            if self.out.actions.is_empty() {
+                self.run_due();
+            }
+            let action = self.out.actions.pop_front()?;
+            let now = self.now;
+            match action {
+                Action::Flush(conn) if self.utp.owns(conn) => self.flush_utp(conn, now),
+                Action::Close(conn) if self.utp.owns(conn) => {
+                    self.utp.close(conn, now, &mut self.out)
+                }
+                Action::Connect { conn, addr } if self.dials_utp(conn) => {
+                    self.utp
+                        .connect(conn, addr, &mut self.rng, now, &mut self.out)
+                }
+                action => return Some(action),
+            }
         }
-        self.out.actions.pop_front()
     }
 
     fn run_due(&mut self) {
@@ -543,6 +565,7 @@ impl Session {
         for t in self.torrents.values_mut().filter(|t| t.assign_due()) {
             t.assign(&mut ctx!(self, now, memory));
         }
+        self.utp.send_acks(now, &mut self.out);
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {

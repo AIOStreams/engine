@@ -14,6 +14,7 @@ mod store;
 mod swarm;
 mod time;
 pub mod url;
+mod utp;
 pub mod wire;
 
 pub use action::{Action, Event, Failure, Read};
