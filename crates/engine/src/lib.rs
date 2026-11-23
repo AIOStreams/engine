@@ -1,0 +1,33 @@
+mod engine;
+mod reactor;
+mod stream;
+mod workers;
+
+pub use aiostreams_torrent as torrent;
+pub use engine::Engine;
+pub use stream::{Reader, Stream};
+
+use std::fmt;
+
+#[derive(Debug)]
+pub enum Error {
+    Torrent(aiostreams_torrent::Error),
+    Stopped,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Torrent(e) => e.fmt(f),
+            Error::Stopped => f.write_str("the torrent engine has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<aiostreams_torrent::Error> for Error {
+    fn from(e: aiostreams_torrent::Error) -> Error {
+        Error::Torrent(e)
+    }
+}

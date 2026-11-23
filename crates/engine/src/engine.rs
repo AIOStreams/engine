@@ -1,0 +1,132 @@
+use crate::Error;
+use crate::reactor::{Command, Reactor, UDP, WAKER};
+use crate::stream::Stream;
+use crate::workers::Workers;
+use aiostreams_torrent::{
+    Config, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions, Time,
+    TorrentStats,
+};
+use mio::net::UdpSocket;
+use mio::{Interest, Poll, Waker};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::thread::{self, JoinHandle};
+
+pub(crate) struct Shared {
+    commands: Sender<Command>,
+    waker: Arc<Waker>,
+}
+
+impl Shared {
+    pub fn send(&self, command: Command) -> bool {
+        self.commands.send(command).is_ok() && self.waker.wake().is_ok()
+    }
+
+    pub fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session, Time) -> R + Send + 'static,
+    ) -> Result<R, Error> {
+        let (tx, rx) = sync_channel(1);
+        let call = Box::new(move |session: &mut Session, now: Time| {
+            let _ = tx.send(f(session, now));
+        });
+        if !self.send(Command::Call(call)) {
+            return Err(Error::Stopped);
+        }
+        rx.recv().map_err(|_| Error::Stopped)
+    }
+}
+
+/// Torrents streamed on native sockets: one reactor thread, plus workers for
+/// hashing, name lookups and HTTP trackers.
+pub struct Engine {
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start(config: Config) -> io::Result<Engine> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
+        let mut udp = UdpSocket::bind("0.0.0.0:0".parse().unwrap())?;
+        poll.registry()
+            .register(&mut udp, UDP, Interest::READABLE)?;
+        let (commands, command_rx) = channel();
+        let (events_tx, events) = channel();
+        let (done_tx, done_rx) = channel();
+        let hashers = match config.profile {
+            Profile::Desktop | Profile::Server => 2,
+            _ => 1,
+        };
+        let workers = Workers::start(hashers, 2, config.client.clone(), done_tx, waker.clone());
+        let session = Session::new(config, random_seed(), Time::ZERO);
+        let reactor = Reactor::new(poll, session, udp, command_rx, done_rx, events_tx, workers);
+        let thread = thread::Builder::new()
+            .name("torrent-reactor".into())
+            .spawn(move || reactor.run())?;
+        Ok(Engine {
+            shared: Arc::new(Shared { commands, waker }),
+            events,
+            thread: Some(thread),
+        })
+    }
+
+    /// Adds a torrent, or merges what `source` brings into one already added.
+    pub fn add(&self, source: Source) -> Result<InfoHash, Error> {
+        self.shared
+            .call(move |session, now| session.add(source, now))
+    }
+
+    pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {
+        self.shared
+            .call(move |session, now| session.remove(hash, now))
+    }
+
+    /// Starts streaming one file of a torrent already added.
+    pub fn open(
+        &self,
+        hash: InfoHash,
+        choice: FileChoice,
+        opts: StreamOptions,
+    ) -> Result<Stream, Error> {
+        let id = self
+            .shared
+            .call(move |session, now| session.open(hash, choice, opts, now))??;
+        Ok(Stream::new(self.shared.clone(), id))
+    }
+
+    pub fn stats(&self, hash: InfoHash) -> Result<Option<TorrentStats>, Error> {
+        self.shared.call(move |session, _| session.stats(hash))
+    }
+
+    pub fn metainfo(&self, hash: InfoHash) -> Result<Option<Arc<Metainfo>>, Error> {
+        self.shared.call(move |session, _| session.metainfo(hash))
+    }
+
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.send(Command::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn random_seed() -> u64 {
+    let mut h = RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish()
+}
