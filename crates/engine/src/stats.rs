@@ -41,6 +41,7 @@ pub(crate) fn from_status(s: &StreamStatus) -> Stats {
     put("pieceSize", json!(s.piece_length));
     put("held", json!(share(s.held as f64, s.pieces as f64)));
     put("downloaded", json!(s.downloaded));
+    put("uploaded", json!(s.uploaded));
     put("wasted", json!(share(s.wasted as f64, s.downloaded as f64)));
     put("hashFailures", json!(s.hash_fails));
     Stats {
@@ -55,7 +56,7 @@ pub(crate) fn from_status(s: &StreamStatus) -> Stats {
         },
         rate: Rate {
             down: s.down_rate as u64,
-            up: 0,
+            up: s.up_rate as u64,
         },
         sources: Sources {
             known: s.known_peers,

@@ -57,6 +57,7 @@ pub struct StreamStatus {
     pub bitrate: Option<u64>,
     /// Bytes a second, all peers.
     pub down_rate: f64,
+    pub up_rate: f64,
     pub known_peers: usize,
     pub connected: usize,
     pub unchoked: usize,
@@ -66,6 +67,7 @@ pub struct StreamStatus {
     pub pieces: u32,
     pub held: u32,
     pub downloaded: u64,
+    pub uploaded: u64,
     pub wasted: u64,
     pub hash_fails: u32,
 }
@@ -85,6 +87,7 @@ impl Torrent {
             runway: s.opts.bitrate.map(|b| buffered as f64 / b as f64),
             bitrate: s.opts.bitrate,
             down_rate: stats.down_rate,
+            up_rate: stats.up_rate,
             known_peers: stats.known_peers,
             connected: stats.connected,
             unchoked: stats.unchoked,
@@ -94,6 +97,7 @@ impl Torrent {
             pieces: stats.pieces,
             held: stats.held,
             downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
             wasted: stats.wasted,
             hash_fails: stats.hash_fails,
         })
