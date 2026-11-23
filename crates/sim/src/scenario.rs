@@ -1,6 +1,7 @@
 use crate::peer::Behaviour;
 use crate::player::Buffering;
 use crate::rng::Rng;
+use aiostreams_torrent::Profile;
 use std::time::Duration;
 
 const KIB: f64 = 1024.0;
@@ -20,6 +21,7 @@ pub struct Scenario {
     pub buffering: Buffering,
     pub seek: Option<(u64, u64)>,
     pub disk: u64,
+    pub profile: Profile,
     pub peers: fn(&mut Rng) -> Vec<Behaviour>,
 }
 
@@ -34,6 +36,7 @@ pub fn all() -> Vec<Scenario> {
         buffering: Buffering::default(),
         seek: None,
         disk: 0,
+        profile: Profile::Desktop,
         peers,
     };
     vec![
@@ -92,6 +95,26 @@ pub fn all() -> Vec<Scenario> {
                 "rewatch",
                 "healthy, seeking back from 160 MiB to 16 MiB, long out of memory",
                 1 << 20,
+                healthy,
+            )
+        },
+        Scenario {
+            profile: Profile::Lite,
+            ..base(
+                "lite",
+                "healthy, on a TV's memory budget with 16 MiB pieces",
+                16 << 20,
+                healthy,
+            )
+        },
+        Scenario {
+            profile: Profile::Lite,
+            play: 128 << 20,
+            seek: Some((96 << 20, 0)),
+            ..base(
+                "lite-back",
+                "lite, going back to the start from 96 MiB",
+                16 << 20,
                 healthy,
             )
         },

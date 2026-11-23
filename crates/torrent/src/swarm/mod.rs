@@ -21,6 +21,7 @@ use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Sent, Write};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ const TRIM_EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(20);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+/// Smallest saving worth copying a held piece's remaining bytes for.
+const MIN_TRIM: u64 = 1 << 20;
 /// Long enough without a stream that a re-open or the next file of a pack finds
 /// its peers still connected.
 const PARK_AFTER: Duration = Duration::from_secs(90);
@@ -1321,7 +1324,8 @@ impl Torrent {
         self.evict(ctx.memory);
     }
 
-    /// Drops held pieces farthest from every reader until memory fits the budget.
+    /// Drops held pieces farthest from every reader until memory fits the budget,
+    /// then cuts the pieces readers keep down to the bytes they need.
     fn evict(&mut self, budget: u64) {
         let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
             return;
@@ -1331,17 +1335,25 @@ impl Torrent {
             return;
         }
         let mut marks: Vec<(u32, u32, u32)> = Vec::new();
+        let mut zones: Vec<(u64, u64)> = Vec::new();
         for s in &self.streams {
             let Some(f) = s.file else { continue };
             let urgent = s.urgent_bytes();
             for pos in s.positions() {
                 let at = f.offset + pos.min(f.length.saturating_sub(1));
-                let keep_to = meta.piece_at((at + urgent).min(f.offset + f.length - 1));
-                marks.push((meta.piece_at(at), keep_to, meta.piece_at(f.offset)));
+                let to = (at + urgent).min(f.offset + f.length);
+                marks.push((
+                    meta.piece_at(at),
+                    meta.piece_at(to - 1),
+                    meta.piece_at(f.offset),
+                ));
+                zones.push((at, to));
             }
-            if let Some((start, _)) = s.tail_range() {
+            zones.extend(s.head_range());
+            if let Some((start, end)) = s.tail_range() {
                 let tail = meta.piece_at(start);
-                marks.push((tail, meta.piece_count() - 1, tail));
+                marks.push((tail, meta.piece_at(end - 1), tail));
+                zones.push((start, end));
             }
         }
         let score = |piece: u32| -> Option<u64> {
@@ -1369,9 +1381,49 @@ impl Torrent {
             if used <= budget {
                 break;
             }
-            used -= meta.piece_size(piece) as u64;
             if let Some(buf) = self.store.remove(piece) {
+                used -= buf.len() as u64;
                 pieces.recycle(buf);
+            }
+            if !self.cached.contains(piece) {
+                pieces.evicted(piece);
+            }
+        }
+        if used <= budget {
+            return;
+        }
+        let mut cuts: Vec<(u64, u32, Range<u32>)> = Vec::new();
+        for piece in self.store.pieces() {
+            let Some(h) = self.store.get(piece) else {
+                continue;
+            };
+            let base = meta.piece_offset(piece);
+            let end = base + meta.piece_size(piece) as u64;
+            let mut keep: Option<(u64, u64)> = None;
+            for &(from, to) in &zones {
+                let (from, to) = (from.max(base), to.min(end));
+                if from < to {
+                    keep = Some(keep.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+                }
+            }
+            let (from, to) = keep.map_or((0, 0), |(a, b)| ((a - base) as u32, (b - base) as u32));
+            let kept = to.min(h.end()).saturating_sub(from.max(h.start)) as u64;
+            let saving = h.buf.len() as u64 - kept;
+            if kept == 0 || saving >= MIN_TRIM {
+                cuts.push((saving, piece, from..to));
+            }
+        }
+        cuts.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (saving, piece, keep) in cuts {
+            if used <= budget {
+                break;
+            }
+            let whole = self.store.has_whole(piece);
+            if let Some(buf) = self.store.trim(piece, keep) {
+                used -= saving;
+                if whole {
+                    pieces.recycle(buf);
+                }
             }
             if !self.cached.contains(piece) {
                 pieces.evicted(piece);
@@ -1497,7 +1549,7 @@ impl Torrent {
             self.cached.remove(piece);
             used -= piece_length;
             dropped.push(piece);
-            if !self.store.contains(piece) {
+            if !self.store.has_whole(piece) {
                 pieces.evicted(piece);
             }
         }
@@ -1575,7 +1627,7 @@ impl Torrent {
             torrent: self.hash,
             pieces: vec![piece],
         });
-        if !self.store.contains(piece)
+        if !self.store.has_whole(piece)
             && let Some(pieces) = self.pieces.as_mut()
         {
             pieces.evicted(piece);
@@ -1592,7 +1644,7 @@ impl Torrent {
         if ok || !self.cached.remove(piece) {
             return;
         }
-        if !self.store.contains(piece)
+        if !self.store.has_whole(piece)
             && let Some(pieces) = self.pieces.as_mut()
         {
             pieces.evicted(piece);
@@ -1648,7 +1700,7 @@ impl Torrent {
 
     /// Whether a verified piece is held in memory or the disk cache.
     fn holds(&self, piece: u32) -> bool {
-        self.store.contains(piece) || self.cached.contains(piece)
+        self.store.has_whole(piece) || self.cached.contains(piece)
     }
 
     /// Whether a read at the start of the stream's file would get bytes now.
@@ -1657,7 +1709,8 @@ impl Torrent {
             return false;
         };
         let piece = meta.piece_at(f.offset);
-        if self.holds(piece) {
+        let within = (f.offset - meta.piece_offset(piece)) as u32;
+        if self.holds(piece) || self.store.get(piece).is_some_and(|h| h.contains(within)) {
             return true;
         }
         let block = ((f.offset - meta.piece_offset(piece)) / BLOCK as u64) as u32;
@@ -1755,9 +1808,15 @@ impl Torrent {
             let piece = meta.piece_at(pos);
             let base = meta.piece_offset(piece);
             let within = (pos - base) as usize;
-            if let Some(buf) = self.store.get(piece) {
-                let stop = (base + buf.len() as u64).min(end);
-                chunks.push(Chunk::new(buf.clone(), within..(stop - base) as usize));
+            if let Some(h) = self.store.get(piece)
+                && h.contains(within as u32)
+            {
+                let stop = (base + h.end() as u64).min(end);
+                let from = within - h.start as usize;
+                chunks.push(Chunk::new(
+                    h.buf.clone(),
+                    from..from + (stop - pos) as usize,
+                ));
                 pos = stop;
                 continue;
             }
@@ -1812,7 +1871,12 @@ impl Torrent {
         };
         let mut streams: Vec<&Stream> = self.streams.iter().filter(|s| s.file.is_some()).collect();
         streams.sort_by(|a, b| b.last_read.cmp(&a.last_read));
-        self.wants = demand::wanted(&streams, meta, |p| pieces.needs(p), memory / 10 * 6);
+        let store = &self.store;
+        let needs = |piece: u32, from: u64, to: u64| {
+            let base = meta.piece_offset(piece);
+            pieces.needs(piece) && !store.covers(piece, (from - base) as u32, (to - base) as u32)
+        };
+        self.wants = demand::wanted(&streams, meta, needs, memory);
         for &piece in self.doubts.keys() {
             if pieces.needs(piece) && !self.wants.iter().any(|w| w.piece == piece) {
                 self.wants.push(Want {
@@ -1847,8 +1911,13 @@ impl Torrent {
         let Some(pieces) = self.pieces.as_mut() else {
             return;
         };
-        if !self.wants.is_empty() {
-            schedule::assign(&mut self.peers, pieces, &self.wants, ctx.now, ctx.out);
+        if self.wants.is_empty() {
+            return;
+        }
+        let started = pieces.partial_bytes();
+        schedule::assign(&mut self.peers, pieces, &self.wants, ctx.now, ctx.out);
+        if pieces.partial_bytes() > started {
+            self.evict(ctx.memory);
         }
     }
 
@@ -1969,7 +2038,7 @@ impl Torrent {
             w.reported = now;
             let piece = meta.piece_at(at);
             let state = match pieces.partial(piece) {
-                _ if pieces.have.get(piece) => format!("held: {}", self.store.contains(piece)),
+                _ if pieces.have.get(piece) => format!("held: {}", self.store.has_whole(piece)),
                 None => "not started".to_string(),
                 Some(p) => {
                     let index = ((at - meta.piece_offset(piece)) / BLOCK as u64) as usize;
@@ -2082,8 +2151,19 @@ impl Torrent {
         let pos = s.positions()[0].min(f.length);
         let mut at = f.offset + pos;
         let end = f.offset + f.length;
-        while at < end && self.holds(meta.piece_at(at)) {
-            at = meta.piece_offset(meta.piece_at(at)) + meta.piece_size(meta.piece_at(at)) as u64;
+        while at < end {
+            let piece = meta.piece_at(at);
+            let base = meta.piece_offset(piece);
+            if self.holds(piece) {
+                at = base + meta.piece_size(piece) as u64;
+                continue;
+            }
+            if let Some(h) = self.store.get(piece)
+                && h.contains((at - base) as u32)
+            {
+                at = base + h.end() as u64;
+            }
+            break;
         }
         Some((pos, at.min(end) - (f.offset + pos)))
     }

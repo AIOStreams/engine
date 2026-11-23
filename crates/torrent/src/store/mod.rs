@@ -49,33 +49,78 @@ impl fmt::Debug for Chunk {
     }
 }
 
+/// Bytes of a verified piece held in memory: all of it, or the part readers still need.
+pub(crate) struct Held {
+    pub buf: Arc<Vec<u8>>,
+    /// Where `buf` starts in the piece.
+    pub start: u32,
+    pub whole: bool,
+}
+
+impl Held {
+    pub fn contains(&self, at: u32) -> bool {
+        at >= self.start && ((at - self.start) as usize) < self.buf.len()
+    }
+
+    pub fn end(&self) -> u32 {
+        self.start + self.buf.len() as u32
+    }
+}
+
 /// Verified pieces held in memory.
 #[derive(Default)]
 pub(crate) struct MemoryStore {
-    pieces: HashMap<u32, Arc<Vec<u8>>>,
+    pieces: HashMap<u32, Held>,
     bytes: u64,
 }
 
 impl MemoryStore {
-    pub fn get(&self, piece: u32) -> Option<&Arc<Vec<u8>>> {
+    pub fn get(&self, piece: u32) -> Option<&Held> {
         self.pieces.get(&piece)
     }
 
-    pub fn contains(&self, piece: u32) -> bool {
-        self.pieces.contains_key(&piece)
+    pub fn has_whole(&self, piece: u32) -> bool {
+        self.pieces.get(&piece).is_some_and(|h| h.whole)
+    }
+
+    /// Whether the bytes `from..to` of the piece are held.
+    pub fn covers(&self, piece: u32, from: u32, to: u32) -> bool {
+        self.pieces
+            .get(&piece)
+            .is_some_and(|h| from >= h.start && to <= h.end())
     }
 
     pub fn insert(&mut self, piece: u32, buf: Arc<Vec<u8>>) {
         self.bytes += buf.len() as u64;
-        if let Some(old) = self.pieces.insert(piece, buf) {
-            self.bytes -= old.len() as u64;
+        let held = Held {
+            buf,
+            start: 0,
+            whole: true,
+        };
+        if let Some(old) = self.pieces.insert(piece, held) {
+            self.bytes -= old.buf.len() as u64;
         }
     }
 
+    /// Keeps only `keep` of a piece, copying it out; returns the buffer let go.
+    pub fn trim(&mut self, piece: u32, keep: Range<u32>) -> Option<Arc<Vec<u8>>> {
+        let h = self.pieces.get_mut(&piece)?;
+        let (from, to) = (keep.start.max(h.start), keep.end.min(h.end()));
+        if from >= to {
+            return self.remove(piece);
+        }
+        let range = (from - h.start) as usize..(to - h.start) as usize;
+        let kept = Arc::new(h.buf[range].to_vec());
+        self.bytes -= (h.buf.len() - kept.len()) as u64;
+        h.start = from;
+        h.whole = false;
+        Some(std::mem::replace(&mut h.buf, kept))
+    }
+
     pub fn remove(&mut self, piece: u32) -> Option<Arc<Vec<u8>>> {
-        let buf = self.pieces.remove(&piece)?;
-        self.bytes -= buf.len() as u64;
-        Some(buf)
+        let held = self.pieces.remove(&piece)?;
+        self.bytes -= held.buf.len() as u64;
+        Some(held.buf)
     }
 
     pub fn bytes(&self) -> u64 {

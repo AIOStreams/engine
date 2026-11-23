@@ -4,8 +4,8 @@ use crate::player::Player;
 use crate::rng::Rng;
 use crate::scenario::Scenario;
 use aiostreams_torrent::{
-    Action, Config, ConnId, Event, Failure, FileChoice, InfoHash, Metainfo, Profile, Read, Session,
-    Source, StreamId, StreamOptions, Time,
+    Action, Config, ConnId, Event, Failure, FileChoice, InfoHash, Metainfo, Read, Session, Source,
+    StreamId, StreamOptions, Time,
 };
 use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
@@ -157,7 +157,7 @@ impl World {
                 Peer::new(addr, how, info_hash, rng.next_u64())
             })
             .collect();
-        let mut config = Config::new(Profile::Desktop);
+        let mut config = Config::new(scenario.profile);
         config.trackers.clear();
         config.dht = false;
         config.disk = scenario.disk;

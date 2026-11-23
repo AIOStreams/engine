@@ -9,6 +9,7 @@ const DEFAULT_BITRATE: u64 = 2_500_000;
 const URGENT_SECS: u64 = 3;
 const MIN_URGENT: u64 = 2 << 20;
 const READ_AHEAD_SECS: u64 = 60;
+const HEAD: u64 = 2 << 20;
 const TAIL: u64 = 2 << 20;
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +118,12 @@ impl Stream {
         out
     }
 
+    /// The opening bytes kept for a player that opens the file again.
+    pub fn head_range(&self) -> Option<(u64, u64)> {
+        let f = self.file?;
+        Some((f.offset, f.offset + HEAD.min(f.length)))
+    }
+
     pub fn tail_range(&self) -> Option<(u64, u64)> {
         let f = self.file?;
         let start = f.length.saturating_sub(TAIL);
@@ -126,12 +133,16 @@ impl Stream {
 
 /// The pieces streams want, most pressing first: the newest reader's next seconds,
 /// the file's end until fetched once, other readers' next seconds, then read-ahead.
+/// `needs` is asked with the torrent bytes of the piece a zone covers. Read-ahead takes
+/// up to 60% of `memory`, and no more whole pieces from the playhead's than fit in it
+/// beside the head and tail kept.
 pub(crate) fn wanted(
     streams: &[&Stream],
     meta: &Metainfo,
-    needs: impl Fn(u32) -> bool,
-    budget: u64,
+    needs: impl Fn(u32, u64, u64) -> bool,
+    memory: u64,
 ) -> Vec<Want> {
+    let share = memory / streams.len().max(1) as u64;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |range: Range, from: u64, rate: u64, urgent: bool, reverse: bool| {
@@ -142,8 +153,10 @@ pub(crate) fn wanted(
             Box::new(pieces)
         };
         for piece in pieces {
-            if needs(piece) && seen.insert(piece) {
-                let ahead = meta.piece_offset(piece).saturating_sub(from);
+            let start = meta.piece_offset(piece);
+            let end = start + meta.piece_size(piece) as u64;
+            if needs(piece, start.max(range.0), end.min(range.1)) && seen.insert(piece) {
+                let ahead = start.saturating_sub(from);
                 let due = Duration::from_secs_f64(ahead as f64 / rate as f64);
                 out.push(Want {
                     piece,
@@ -169,8 +182,11 @@ pub(crate) fn wanted(
                 {
                     push((start, end), start, rate, true, true);
                 }
-                let window = s.read_ahead_bytes(budget / streams.len().max(1) as u64);
-                ahead.push(((end, f.offset + (pos + window).min(f.length)), at, rate));
+                let window = s.read_ahead_bytes(share / 10 * 6);
+                let span = meta.piece_offset(meta.piece_at(at)) + share.saturating_sub(HEAD + TAIL);
+                let stop = (f.offset + (pos + window).min(f.length))
+                    .min(meta.piece_offset(meta.piece_at(span)));
+                ahead.push(((end, stop.max(end)), at, rate));
             }
         }
     }
@@ -219,7 +235,7 @@ mod tests {
     fn head_then_tail_then_read_ahead() {
         let meta = meta();
         let s = stream(&meta);
-        let w = wanted(&[&s], &meta, |_| true, 64 << 20);
+        let w = wanted(&[&s], &meta, |_, _, _| true, 100 << 20);
         let urgent: Vec<u32> = w.iter().filter(|w| w.urgent).map(|w| w.piece).collect();
         assert_eq!(urgent, vec![1, 2, 3, 200, 199]);
         assert!(w.iter().filter(|w| w.reverse).all(|w| w.piece >= 199));
@@ -243,10 +259,22 @@ mod tests {
             pos: 100 << 20,
             last: Time::from_millis(2),
         });
-        let w = wanted(&[&s], &meta, |p| p != 102, 8 << 20);
+        let w = wanted(&[&s], &meta, |p, _, _| p != 102, 14 << 20);
         let urgent: Vec<u32> = w.iter().filter(|w| w.urgent).map(|w| w.piece).collect();
         assert_eq!(urgent, vec![101, 103, 1, 2, 3]);
         let ahead: Vec<u32> = w.iter().filter(|w| !w.urgent).map(|w| w.piece).collect();
-        assert_eq!(ahead, vec![104, 105, 106, 107, 108]);
+        assert_eq!(ahead, vec![104, 105, 106, 107, 108, 109]);
+    }
+
+    #[test]
+    fn read_ahead_takes_only_whole_pieces_memory_holds() {
+        let meta = Metainfo::from_torrent(&torrent(&[("a.mkv", 64 << 20)], 4 << 20)).unwrap();
+        let s = stream(&meta);
+        let ahead = |memory: u64| -> Vec<u32> {
+            let w = wanted(&[&s], &meta, |_, _, _| true, memory);
+            w.iter().filter(|w| !w.urgent).map(|w| w.piece).collect()
+        };
+        assert_eq!(ahead(12 << 20), vec![1]);
+        assert!(ahead(10 << 20).is_empty());
     }
 }
