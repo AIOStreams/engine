@@ -1,0 +1,16 @@
+[package]
+name = "aiostreams-torrent-cli"
+description = "The torrent program: fetch, stream and serve torrents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "torrent"
+path = "src/main.rs"
+
+[dependencies]
+aiostreams-torrent-engine.workspace = true
+log.workspace = true

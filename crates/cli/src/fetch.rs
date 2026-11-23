@@ -1,0 +1,184 @@
+use crate::usage;
+use aiostreams_torrent_engine::Engine;
+use aiostreams_torrent_engine::torrent::{
+    Config, Event, FileChoice, Profile, Source, StreamFile, StreamOptions,
+};
+use std::error::Error;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const READ_SIZE: usize = 4 << 20;
+const MARKS: [u64; 10] = [
+    1,
+    1 << 20,
+    8 << 20,
+    32 << 20,
+    64 << 20,
+    128 << 20,
+    256 << 20,
+    512 << 20,
+    1 << 30,
+    2 << 30,
+];
+
+/// Reads a file of a torrent from its start the way a player would, and
+/// prints when each step lands. `--status` adds a line a second.
+pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut target = None;
+    let mut choice = FileChoice::Largest;
+    let mut mib: u64 = 64;
+    let mut sources = Vec::new();
+    let mut status = false;
+    let mut rate: Option<f64> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--file" => choice = FileChoice::Index(value()?.parse()?),
+            "--name" => choice = FileChoice::Name(value()?.clone()),
+            "--mib" => mib = value()?.parse()?,
+            "--source" => sources.push(value()?.clone()),
+            "--status" => status = true,
+            "--rate" => rate = Some(value()?.parse::<f64>()? * 1048576.0),
+            other => target = Some(other.to_string()),
+        }
+    }
+    let target = target.ok_or("which torrent?")?;
+    let source = if std::path::Path::new(&target).is_file() {
+        Source::torrent(&std::fs::read(&target)?)?
+    } else {
+        Source::parse(&target)?
+    };
+    let source = source.sources(sources);
+
+    let start = Instant::now();
+    let at = move || format!("[{:>6} ms]", start.elapsed().as_millis());
+    let engine = Engine::start(Config::new(Profile::Desktop))?;
+    let hash = engine.add(source)?;
+    let stream = engine.open(
+        hash,
+        choice,
+        StreamOptions {
+            bitrate: rate.map(|r| r as u64),
+        },
+    )?;
+    println!("{} added {hash}", at());
+    let (name, length) = match stream.file(Duration::from_secs(60))? {
+        StreamFile::Ready { name, length, .. } => (name, length),
+        StreamFile::Failed(why) => return Err(why.to_string().into()),
+        StreamFile::Pending => return Err("no metadata after 60 s".into()),
+    };
+    for event in engine.events().try_iter() {
+        if let Event::Metadata {
+            name,
+            files,
+            piece_length,
+            ..
+        } = event
+        {
+            println!(
+                "{} metadata: {name}, {files} files, {} KiB pieces",
+                at(),
+                piece_length / 1024
+            );
+        }
+    }
+    println!(
+        "{} file: {name} ({:.2} GiB)",
+        at(),
+        length as f64 / (1u64 << 30) as f64
+    );
+
+    let want = (mib << 20).min(length);
+    let mut reader = stream.reader()?;
+    let (progress, offsets) = channel();
+    let read_start = Instant::now();
+    let reading = thread::spawn(move || -> std::io::Result<u64> {
+        let mut offset = 0u64;
+        let mut first = None;
+        while offset < want {
+            let max = if rate.is_some() {
+                READ_SIZE / 8
+            } else {
+                READ_SIZE
+            };
+            let chunks = reader.read(offset, max)?;
+            if chunks.is_empty() {
+                break;
+            }
+            offset += chunks.iter().map(|c| c.len() as u64).sum::<u64>();
+            let _ = progress.send(offset);
+            if let Some(rate) = rate {
+                let since: &Instant = first.get_or_insert_with(Instant::now);
+                let due = Duration::from_secs_f64(offset as f64 / rate);
+                if let Some(wait) = due.checked_sub(since.elapsed()) {
+                    thread::sleep(wait);
+                }
+            }
+        }
+        Ok(offset)
+    });
+
+    let mut marks = MARKS.into_iter().filter(|m| *m <= want).peekable();
+    let mut offset = 0;
+    let mut last_status = Instant::now();
+    let mut last_offset = 0;
+    loop {
+        match offsets.recv_timeout(Duration::from_millis(200)) {
+            Ok(o) => offset = o,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while marks.peek().is_some_and(|m| offset >= *m) {
+            let mark = marks.next().unwrap();
+            let label = if mark == 1 {
+                "first byte".to_string()
+            } else {
+                format!("{} MiB", mark >> 20)
+            };
+            println!("{} {label}", at());
+        }
+        if status && last_status.elapsed() >= Duration::from_secs(1) {
+            let s = engine.stats(hash)?.unwrap_or_default();
+            let ahead = stream.buffered()?.map_or(0, |b| b.1);
+            println!(
+                "{}   .. read {:.0} MiB ({:.1} MiB/s) | ahead {:.1} MiB | peers {}/{} unchoked {} sending {} | {:.1} MiB/s down | memory {:.0} MiB",
+                at(),
+                offset as f64 / 1048576.0,
+                (offset - last_offset) as f64 / 1048576.0 / last_status.elapsed().as_secs_f64(),
+                ahead as f64 / 1048576.0,
+                s.connected,
+                s.connected + s.connecting,
+                s.unchoked,
+                s.sending,
+                s.down_rate / 1048576.0,
+                s.memory as f64 / 1048576.0,
+            );
+            last_status = Instant::now();
+            last_offset = offset;
+        }
+    }
+    let read = reading.join().map_err(|_| "reader panicked")??;
+    let secs = read_start.elapsed().as_secs_f64();
+    let stats = engine.stats(hash)?.unwrap_or_default();
+    println!(
+        "\nread {:.1} MiB in {:.2} s ({:.1} MiB/s after the request) | peers known {} connected {} unchoked {} seeds {} | downloaded {:.1} MiB wasted {:.2} MiB verified {:.1} MiB hash fails {} | memory {:.1} MiB",
+        read as f64 / 1048576.0,
+        start.elapsed().as_secs_f64(),
+        read as f64 / 1048576.0 / secs,
+        stats.known_peers,
+        stats.connected,
+        stats.unchoked,
+        stats.seeds,
+        stats.downloaded as f64 / 1048576.0,
+        stats.wasted as f64 / 1048576.0,
+        stats.verified as f64 / 1048576.0,
+        stats.hash_fails,
+        stats.memory as f64 / 1048576.0,
+    );
+    if let Some(u) = usage::now() {
+        println!("{u}");
+    }
+    Ok(())
+}
