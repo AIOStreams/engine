@@ -1,0 +1,11 @@
+[package]
+name = "aiostreams-stream"
+description = "Serves files that are still arriving over HTTP with range requests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true

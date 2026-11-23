@@ -1,0 +1,28 @@
+use std::io;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub name: String,
+    pub length: u64,
+}
+
+/// A file that may still be arriving.
+pub trait Source: Send + Sync {
+    /// Waits up to `timeout` for the file's name and length.
+    fn info(&self, timeout: Duration) -> io::Result<FileInfo>;
+
+    /// A cursor for one consumer, such as one request.
+    fn open(&self) -> io::Result<Box<dyn Reader>>;
+}
+
+pub trait Reader: Send {
+    /// Waits for bytes at `offset` and hands up to `max` of them to `sink`, in
+    /// order. Returns how many; zero at the end of the file.
+    fn read(
+        &mut self,
+        offset: u64,
+        max: usize,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<usize>;
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/engine", "crates/torrent"]
+members = ["crates/cli", "crates/engine", "crates/stream", "crates/torrent"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ repository = "https://github.com/AIOStreams/torrent"
 publish = false
 
 [workspace.dependencies]
+aiostreams-stream = { path = "crates/stream" }
 aiostreams-torrent = { path = "crates/torrent" }
 aiostreams-torrent-engine = { path = "crates/engine" }
 log = "0.4"

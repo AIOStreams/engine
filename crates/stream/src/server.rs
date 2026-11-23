@@ -1,0 +1,421 @@
+use crate::range::Range;
+use crate::source::Source;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::Duration;
+
+const INFO_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a kept-alive connection may sit without a request.
+const IDLE: Duration = Duration::from_secs(60);
+const CHUNK: usize = 1 << 20;
+const MAX_HEAD: usize = 16 * 1024;
+
+type Routes = Arc<RwLock<HashMap<String, Arc<dyn Source>>>>;
+
+/// A loopback HTTP server for sources: GET and HEAD with ranges, keep-alive, CORS.
+pub struct Server {
+    addr: SocketAddr,
+    routes: Routes,
+    stopping: Arc<AtomicBool>,
+    serial: AtomicU64,
+}
+
+/// A source's address on the server. Dropping it withdraws the source.
+pub struct Route {
+    routes: Routes,
+    token: String,
+    url: String,
+}
+
+impl Server {
+    pub fn bind(addr: SocketAddr) -> io::Result<Server> {
+        let listener = TcpListener::bind(addr)?;
+        let addr = listener.local_addr()?;
+        let routes: Routes = Arc::default();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (accept_routes, accept_stopping) = (routes.clone(), stopping.clone());
+        thread::Builder::new()
+            .name("stream-accept".into())
+            .spawn(move || accept(listener, accept_routes, accept_stopping))?;
+        Ok(Server {
+            addr,
+            routes,
+            stopping,
+            serial: AtomicU64::new(0),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Serves `source` at a new unguessable path ending in `name`.
+    pub fn publish(&self, source: Arc<dyn Source>, name: &str) -> Route {
+        let token = self.token();
+        self.routes.write().unwrap().insert(token.clone(), source);
+        let url = format!("http://{}/s/{token}/{}", self.addr, encode(name));
+        Route {
+            routes: self.routes.clone(),
+            token,
+            url,
+        }
+    }
+
+    fn token(&self) -> String {
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let part = || {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(serial);
+            h.finish()
+        };
+        format!("{:016x}{:016x}", part(), part())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+    }
+}
+
+impl Route {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.routes.write().unwrap().remove(&self.token);
+    }
+}
+
+fn accept(listener: TcpListener, routes: Routes, stopping: Arc<AtomicBool>) {
+    for conn in listener.incoming() {
+        if stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(conn) = conn else { continue };
+        let routes = routes.clone();
+        let spawned = thread::Builder::new()
+            .name("stream-conn".into())
+            .spawn(move || {
+                if let Err(e) = serve(conn, &routes) {
+                    log::debug!("stream connection ended: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("no thread for a stream connection: {e}");
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    keep_alive: bool,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn serve(mut conn: TcpStream, routes: &Routes) -> io::Result<()> {
+    conn.set_nodelay(true)?;
+    conn.set_read_timeout(Some(IDLE))?;
+    let mut input = BufReader::new(conn.try_clone()?);
+    while let Some(request) = read_request(&mut input)? {
+        if !respond(&mut conn, &request, routes)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn read_request(input: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
+    let mut line = String::new();
+    let mut read = 0;
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(path), version) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad request line",
+        ));
+    };
+    let mut request = Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: Vec::new(),
+        keep_alive: version != Some("HTTP/1.0"),
+    };
+    loop {
+        line.clear();
+        let n = input.read_line(&mut line)?;
+        read += n;
+        if n == 0 || read > MAX_HEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request head",
+            ));
+        }
+        let header = line.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            request
+                .headers
+                .push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    if let Some(connection) = request.header("connection") {
+        request.keep_alive = !connection.eq_ignore_ascii_case("close");
+    }
+    Ok(Some(request))
+}
+
+/// Returns whether the connection stays open for another request.
+fn respond(conn: &mut TcpStream, request: &Request, routes: &Routes) -> io::Result<bool> {
+    let keep = request.keep_alive;
+    match request.method.as_str() {
+        "OPTIONS" => {
+            return status(
+                conn,
+                204,
+                keep,
+                &[("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())],
+            );
+        }
+        "GET" | "HEAD" => {}
+        _ => return status(conn, 405, keep, &[]),
+    }
+    let token = request
+        .path
+        .strip_prefix("/s/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    let Some(source) = routes.read().unwrap().get(token).cloned() else {
+        return status(conn, 404, keep, &[]);
+    };
+    let info = match source.info(INFO_TIMEOUT) {
+        Ok(info) => info,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return status(conn, 504, keep, &[]),
+        Err(_) => return status(conn, 502, keep, &[]),
+    };
+    let length = info.length;
+    let (code, start, end) = match Range::parse(request.header("range"), length) {
+        Range::Unsatisfiable => {
+            return status(
+                conn,
+                416,
+                keep,
+                &[("Content-Range", format!("bytes */{length}"))],
+            );
+        }
+        Range::Whole => (200, 0, length.saturating_sub(1)),
+        Range::Part { start, end } => (206, start, end),
+    };
+    let body = if length == 0 { 0 } else { end - start + 1 };
+    let mut extra = vec![
+        ("Content-Type", content_type(&info.name).to_string()),
+        ("Content-Length", body.to_string()),
+        ("Accept-Ranges", "bytes".into()),
+    ];
+    if code == 206 {
+        extra.push(("Content-Range", format!("bytes {start}-{end}/{length}")));
+    }
+    head(conn, code, keep, &extra)?;
+    if request.method == "HEAD" || body == 0 {
+        return Ok(keep);
+    }
+    let mut reader = source.open()?;
+    let mut offset = start;
+    while offset <= end {
+        let max = (end + 1 - offset).min(CHUNK as u64) as usize;
+        let sent = reader.read(offset, max, &mut |bytes| conn.write_all(bytes))?;
+        if sent == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the source ended early",
+            ));
+        }
+        offset += sent as u64;
+    }
+    Ok(keep)
+}
+
+fn status(
+    conn: &mut TcpStream,
+    code: u16,
+    keep: bool,
+    extra: &[(&str, String)],
+) -> io::Result<bool> {
+    let mut headers = extra.to_vec();
+    headers.push(("Content-Length", "0".into()));
+    head(conn, code, keep, &headers)?;
+    Ok(keep)
+}
+
+fn head(conn: &mut TcpStream, code: u16, keep: bool, extra: &[(&str, String)]) -> io::Result<()> {
+    let mut out = format!("HTTP/1.1 {code} {}\r\n", reason(code));
+    for (name, value) in extra {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("Access-Control-Allow-Origin: *\r\n");
+    out.push_str("Access-Control-Allow-Headers: Range\r\n");
+    out.push_str("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n");
+    out.push_str("Cache-Control: no-store\r\n");
+    out.push_str(if keep {
+        "Connection: keep-alive\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    });
+    conn.write_all(out.as_bytes())
+}
+
+fn reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+fn content_type(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "srt" => "application/x-subrip",
+        "ass" | "ssa" => "text/x-ssa",
+        _ => "application/octet-stream",
+    }
+}
+
+fn encode(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{FileInfo, Reader};
+    use std::io::Read;
+
+    struct Bytes(Vec<u8>);
+
+    impl Source for Bytes {
+        fn info(&self, _: Duration) -> io::Result<FileInfo> {
+            Ok(FileInfo {
+                name: "a b.mkv".into(),
+                length: self.0.len() as u64,
+            })
+        }
+
+        fn open(&self) -> io::Result<Box<dyn Reader>> {
+            Ok(Box::new(BytesReader(self.0.clone())))
+        }
+    }
+
+    struct BytesReader(Vec<u8>);
+
+    impl Reader for BytesReader {
+        fn read(
+            &mut self,
+            offset: u64,
+            max: usize,
+            sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        ) -> io::Result<usize> {
+            let start = offset as usize;
+            let end = (start + max.min(7)).min(self.0.len());
+            sink(&self.0[start..end])?;
+            Ok(end - start)
+        }
+    }
+
+    fn exchange(addr: SocketAddr, raw: &str) -> String {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn serves_ranges_over_one_connection() {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let data: Vec<u8> = (b'a'..=b'z').collect();
+        let route = server.publish(Arc::new(Bytes(data)), "a b.mkv");
+        assert!(route.url().ends_with("/a%20b.mkv"));
+        let path = route
+            .url()
+            .split_once(&server.addr().to_string())
+            .unwrap()
+            .1
+            .to_string();
+        let both = exchange(
+            server.addr(),
+            &format!(
+                "GET {path} HTTP/1.1\r\nRange: bytes=2-11\r\n\r\nHEAD {path} HTTP/1.1\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        let (first, second) = both.split_once("cdefghijkl").unwrap();
+        assert!(first.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(first.contains("Content-Range: bytes 2-11/26\r\n"));
+        assert!(first.contains("Content-Type: video/x-matroska\r\n"));
+        assert!(
+            second.starts_with("HTTP/1.1 200 OK\r\n") && second.contains("Content-Length: 26\r\n")
+        );
+
+        let past = exchange(
+            server.addr(),
+            &format!("GET {path} HTTP/1.1\r\nRange: bytes=26-\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(past.starts_with("HTTP/1.1 416") && past.contains("Content-Range: bytes */26"));
+        drop(route);
+        let gone = exchange(server.addr(), &format!("GET {path} HTTP/1.0\r\n\r\n"));
+        assert!(gone.starts_with("HTTP/1.1 404"));
+    }
+}
