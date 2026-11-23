@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// Our ids for the extensions we speak; peers address us with these.
 pub(crate) const UT_METADATA: u8 = 1;
 pub(crate) const UT_PEX: u8 = 2;
+pub(crate) const LT_DONTHAVE: u8 = 3;
 
 /// A peer's BEP 10 handshake: its ids for each extension (0 = not spoken) and the rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,20 +63,36 @@ impl ExtHandshake {
         })
     }
 
-    pub fn ours(client: &str, reqq: u32, metadata_size: Option<u32>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
+    /// A private torrent's leaves out peer exchange.
+    pub fn ours(ours: Ours<'_>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(112);
         bencode::write_dict(&mut out, |d| {
             d.dict("m", |m| {
-                m.int("ut_metadata", UT_METADATA as i64)
-                    .int("ut_pex", UT_PEX as i64);
+                m.int("lt_donthave", LT_DONTHAVE as i64)
+                    .int("ut_metadata", UT_METADATA as i64);
+                if !ours.private {
+                    m.int("ut_pex", UT_PEX as i64);
+                }
             });
-            if let Some(size) = metadata_size {
+            if let Some(size) = ours.metadata_size {
                 d.int("metadata_size", size as i64);
             }
-            d.int("reqq", reqq as i64).bytes("v", client.as_bytes());
+            if let Some(port) = ours.listen {
+                d.int("p", port as i64);
+            }
+            d.int("reqq", ours.reqq as i64)
+                .bytes("v", ours.client.as_bytes());
         });
         out
     }
+}
+
+pub(crate) struct Ours<'a> {
+    pub client: &'a str,
+    pub reqq: u32,
+    pub metadata_size: Option<u32>,
+    pub listen: Option<u16>,
+    pub private: bool,
 }
 
 #[cfg(test)]
@@ -84,13 +101,23 @@ mod tests {
 
     #[test]
     fn reads_what_peers_send() {
-        let ours = ExtHandshake::ours("test 1.0", 500, Some(31_000));
+        let ours = ExtHandshake::ours(Ours {
+            client: "test 1.0",
+            reqq: 500,
+            metadata_size: Some(31_000),
+            listen: Some(6881),
+            private: false,
+        });
         let parsed = ExtHandshake::parse(&ours).unwrap();
         assert_eq!(parsed.ut_metadata, UT_METADATA);
         assert_eq!(parsed.ut_pex, UT_PEX);
         assert_eq!(parsed.metadata_size, Some(31_000));
         assert_eq!(parsed.reqq, Some(500));
         assert_eq!(parsed.client.as_deref(), Some("test 1.0"));
+        assert_eq!(
+            (parsed.lt_donthave, parsed.listen_port),
+            (LT_DONTHAVE, Some(6881))
+        );
 
         let theirs = b"d1:md11:lt_donthavei7e12:ut_holepunchi4e11:ut_metadatai0e6:ut_pexi999ee1:pi51413e11:upload_onlyi1e6:yourip4:\x01\x02\x03\x04e";
         let parsed = ExtHandshake::parse(theirs).unwrap();

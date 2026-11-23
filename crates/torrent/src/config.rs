@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 /// The kind of device the engine runs on; sets every default below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -46,6 +48,17 @@ pub struct Config {
     /// Torrents holding connections at once. Opening one more parks the least
     /// recently used torrent without a stream.
     pub max_active: usize,
+    /// Bytes a second sent to peers across all torrents: 0 sends nothing, `u64::MAX` has no cap.
+    pub upload_rate: u64,
+    /// Peers unchoked at once per torrent, besides one picked at random.
+    pub upload_slots: usize,
+    /// A kept torrent seeds once complete until it has sent this many times what it
+    /// received or for `seed_time`, whichever comes first; with neither it stops when idle.
+    pub seed_ratio: f64,
+    pub seed_time: Duration,
+    /// Torrents not kept with pieces in the disk cache keep seeding without a stream,
+    /// rather than parking, while `max_active` allows.
+    pub seed_cached: bool,
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -83,6 +96,12 @@ impl Config {
             Profile::Desktop => (100, 40, 64, 128 << 20, 6),
             Profile::Server => (120, 50, 96, 512 << 20, 32),
         };
+        let upload_rate = match profile {
+            Profile::Tv | Profile::Lite => 0,
+            Profile::Phone => 256 << 10,
+            Profile::Desktop => 2 << 20,
+            Profile::Server => u64::MAX,
+        };
         Config {
             profile,
             client: format!("torrent {}", env!("CARGO_PKG_VERSION")),
@@ -106,6 +125,11 @@ impl Config {
             utp_only: false,
             disk: 0,
             max_active,
+            upload_rate,
+            upload_slots: 4,
+            seed_ratio: 0.0,
+            seed_time: Duration::ZERO,
+            seed_cached: false,
         }
     }
 }

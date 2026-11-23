@@ -185,7 +185,12 @@ impl World {
             .expect("the torrent was just added");
         if scenario.keep {
             session
-                .keep(hash, None, Time::ZERO)
+                .keep(
+                    hash,
+                    None,
+                    aiostreams_torrent::Totals::default(),
+                    Time::ZERO,
+                )
                 .expect("the torrent was just added");
         }
         let reader = session

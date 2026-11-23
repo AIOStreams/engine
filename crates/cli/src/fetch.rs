@@ -145,6 +145,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        if crate::signals::stopping() {
+            return Ok(());
+        }
         while marks.peek().is_some_and(|m| offset >= *m) {
             let mark = marks.next().unwrap();
             let label = if mark == 1 {

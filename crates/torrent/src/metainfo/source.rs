@@ -66,6 +66,12 @@ impl Source {
             if source.starts_with("dht:") {
                 continue;
             }
+            if let Some(addr) = source.strip_prefix("peer:") {
+                if let Ok(addr) = addr.parse() {
+                    self = self.peer(addr);
+                }
+                continue;
+            }
             let url = source.strip_prefix("tracker:").unwrap_or(source);
             if url.contains("://") {
                 self = self.tracker(url);

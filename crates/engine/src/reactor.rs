@@ -25,6 +25,7 @@ const FIRST_CONN: usize = 3;
 const READS_PER_EVENT: usize = 64;
 const NET_CHECK: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const TOTALS_EVERY: Duration = Duration::from_secs(60);
 
 type Call = Box<dyn FnOnce(&mut Session, Time) + Send>;
 
@@ -94,6 +95,7 @@ pub(crate) struct Reactor {
     scrapes: HashMap<u64, SyncSender<ScrapeCounts>>,
     again: Vec<Token>,
     datagram: Vec<u8>,
+    totals_at: Instant,
 }
 
 impl Reactor {
@@ -136,6 +138,7 @@ impl Reactor {
             scrapes: HashMap::new(),
             again: Vec::new(),
             datagram: vec![0; 65536],
+            totals_at: Instant::now(),
         }
     }
 
@@ -180,6 +183,9 @@ impl Reactor {
                 return;
             }
             self.handle_done(now);
+            if self.totals_at.elapsed() >= TOTALS_EVERY {
+                self.keep_totals(false);
+            }
             if now >= self.session.deadline() {
                 self.session.tick(now);
             }
@@ -238,6 +244,7 @@ impl Reactor {
                     if let Some(state) = self.state.clone() {
                         self.keep_dht_nodes(&state, true);
                     }
+                    self.keep_totals(true);
                     return false;
                 }
                 Err(TryRecvError::Empty) => return true,
@@ -425,6 +432,26 @@ impl Reactor {
             let _ = state::write_file(&path, &bytes);
         } else {
             self.workers.run(Job::Write { path, bytes });
+        }
+    }
+
+    /// Saves kept torrents' totals; `now` writes them on this thread, as on the way out.
+    fn keep_totals(&mut self, now: bool) {
+        self.totals_at = Instant::now();
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let kept: Vec<InfoHash> = self.session.kept().collect();
+        for hash in kept {
+            let Some(totals) = self.session.totals(hash) else {
+                continue;
+            };
+            let (path, bytes) = state.totals_file(hash, totals);
+            if now {
+                let _ = state::write_file(&path, &bytes);
+            } else {
+                self.workers.run(Job::Write { path, bytes });
+            }
         }
     }
 

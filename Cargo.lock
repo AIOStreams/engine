@@ -32,8 +32,10 @@ version = "0.1.0"
 dependencies = [
  "aiostreams-stream",
  "aiostreams-torrent-engine",
+ "libc",
  "log",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

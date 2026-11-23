@@ -7,7 +7,7 @@ use crate::peer::Origin;
 use crate::rand::Rng;
 use crate::swarm::demand::StreamOptions;
 use crate::swarm::status::StreamStatus;
-use crate::swarm::{StreamFile, Torrent, TorrentStats};
+use crate::swarm::{Bucket, StreamFile, Torrent, TorrentStats, Totals};
 use crate::{Error, FileChoice, InfoHash, Metainfo, Source, Time};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -44,6 +44,7 @@ pub struct Session {
     loads: IdMap<u64, (InfoHash, u32)>,
     /// Each torrent's share of the disk cache.
     disk_share: u64,
+    upload: Bucket,
 }
 
 macro_rules! ctx {
@@ -62,6 +63,7 @@ macro_rules! ctx {
             online: $self.online,
             disk: $self.disk_share,
             loads: &mut $self.loads,
+            upload: &mut $self.upload,
         }
     };
 }
@@ -84,6 +86,7 @@ impl Session {
             Dht::new(node_id, bootstrap, !config.dht_node, secret)
         });
         let key = rng.next_u32();
+        let upload = Bucket::new(config.upload_rate, now);
         Session {
             config,
             rng,
@@ -106,6 +109,7 @@ impl Session {
             online: true,
             loads: IdMap::default(),
             disk_share: 0,
+            upload,
         }
     }
 
@@ -297,6 +301,18 @@ impl Session {
         id
     }
 
+    /// The totals of a kept torrent, this run's included.
+    pub fn totals(&self, hash: InfoHash) -> Option<Totals> {
+        self.torrents.get(&hash)?.totals(self.now)
+    }
+
+    pub fn kept(&self) -> impl Iterator<Item = InfoHash> + '_ {
+        self.torrents
+            .iter()
+            .filter(|(_, t)| t.is_kept())
+            .map(|(h, _)| *h)
+    }
+
     /// Up to `max` peers that sent the torrent pieces that verified, the fastest first.
     pub fn good_peers(&self, hash: InfoHash, max: usize) -> Vec<SocketAddr> {
         self.torrents
@@ -359,7 +375,10 @@ impl Session {
     }
 
     pub fn stats(&self, hash: InfoHash) -> Option<TorrentStats> {
-        Some(self.torrents.get(&hash)?.stats())
+        let t = self.torrents.get(&hash)?;
+        let mut stats = t.stats();
+        stats.seeding = t.is_seeding(&self.config, self.now);
+        Some(stats)
     }
 
     /// Where the stream is being read, and how many bytes from there are held in order.
@@ -370,17 +389,19 @@ impl Session {
     }
 
     /// Keeps the torrent's files, all of them or those listed, in the host's download
-    /// folder. `Event::Completed` follows once every piece of them is written.
+    /// folder, carrying on from the `prior` totals of earlier runs. `Event::Completed`
+    /// follows once every piece of them is written.
     pub fn keep(
         &mut self,
         hash: InfoHash,
         files: Option<Vec<usize>>,
+        prior: Totals,
         now: Time,
     ) -> Result<(), Error> {
         let memory = self.memory_share();
         let t = self.torrents.get_mut(&hash).ok_or(Error::UnknownTorrent)?;
         t.unpark(&mut ctx!(self, now, memory));
-        t.keep(files, &mut ctx!(self, now, memory));
+        t.keep(files, prior, &mut ctx!(self, now, memory));
         self.admit(hash, now);
         self.next_tick = now;
         Ok(())
@@ -636,7 +657,7 @@ impl Session {
         let idle: Vec<InfoHash> = self
             .torrents
             .iter()
-            .filter(|(_, t)| t.should_park(now))
+            .filter(|(_, t)| t.should_park(&self.config, now))
             .map(|(h, _)| *h)
             .collect();
         for &hash in &idle {
@@ -664,7 +685,10 @@ impl Session {
                     t.lookup_done(now);
                 }
                 if t.wants_lookup(now) {
-                    let announce = self.config.listen.filter(|_| self.config.dht_node);
+                    let announce = self
+                        .config
+                        .listen
+                        .filter(|_| self.config.dht_node && self.config.upload_rate > 0);
                     t.lookup = Some(dht.lookup(hash, announce, now, &mut self.out));
                 }
             }
@@ -693,6 +717,7 @@ impl Session {
             self.scrapes.deadline(),
             self.utp.deadline(),
             self.dht.as_ref().and_then(Dht::deadline),
+            self.upload.ready_at(),
         ]
         .into_iter()
         .flatten()
@@ -726,8 +751,13 @@ impl Session {
     fn run_due(&mut self) {
         let memory = self.memory_share();
         let now = self.now;
-        for t in self.torrents.values_mut().filter(|t| t.assign_due()) {
-            t.assign(&mut ctx!(self, now, memory));
+        for t in self.torrents.values_mut() {
+            if t.assign_due() {
+                t.assign(&mut ctx!(self, now, memory));
+            }
+            if t.serve_due() {
+                t.serve_all(&mut ctx!(self, now, memory));
+            }
         }
         self.utp.send_acks(now, &mut self.out);
     }

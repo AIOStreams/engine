@@ -42,7 +42,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let route = server.publish(stream.clone(), &name);
     println!("{}", route.url());
     loop {
-        thread::sleep(Duration::from_secs(5));
+        for _ in 0..5 {
+            thread::sleep(Duration::from_secs(1));
+            if crate::signals::stopping() {
+                return Ok(());
+            }
+        }
         let s = engine.stats(hash)?.unwrap_or_default();
         let (at, ahead) = stream.buffered()?.unwrap_or((0, 0));
         eprintln!(

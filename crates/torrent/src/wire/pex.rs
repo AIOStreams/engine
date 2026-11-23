@@ -42,6 +42,28 @@ pub(crate) fn compact(b: &[u8]) -> Option<SocketAddr> {
     (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
 }
 
+pub(crate) fn message(added: &[SocketAddr], dropped: &[SocketAddr]) -> Vec<u8> {
+    let pack = |addrs: &[SocketAddr], v6: bool| {
+        let mut out = Vec::new();
+        for a in addrs.iter().filter(|a| a.is_ipv6() == v6) {
+            write_compact(&mut out, a);
+        }
+        out
+    };
+    let (added4, added6) = (pack(added, false), pack(added, true));
+    let flags = |packed: &[u8], width: usize| vec![0u8; packed.len() / width];
+    let mut out = Vec::new();
+    bencode::write_dict(&mut out, |d| {
+        d.bytes("added", &added4)
+            .bytes("added.f", &flags(&added4, 6))
+            .bytes("added6", &added6)
+            .bytes("added6.f", &flags(&added6, 18))
+            .bytes("dropped", &pack(dropped, false))
+            .bytes("dropped6", &pack(dropped, true));
+    });
+    out
+}
+
 pub(crate) fn write_compact(out: &mut Vec<u8>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),

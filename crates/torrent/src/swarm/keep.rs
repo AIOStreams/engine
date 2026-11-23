@@ -1,6 +1,15 @@
 use crate::Metainfo;
 use crate::bitfield::Bitfield;
 use crate::store::DiskCache;
+use std::time::Duration;
+
+/// What a kept torrent has done across runs, for its seeding goal and for hosts to show.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Totals {
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub seeding: Duration,
+}
 
 /// A torrent whose files are kept: every verified piece of them is written, and the
 /// rest is fetched in order once streams have what they need.
@@ -14,16 +23,19 @@ pub(crate) struct Keep {
     pub completed: bool,
     /// How many pieces were written at the last completion check.
     checked: usize,
+    /// Earlier runs' totals.
+    pub prior: Totals,
 }
 
 impl Keep {
-    pub fn new(files: Option<Vec<usize>>) -> Keep {
+    pub fn new(files: Option<Vec<usize>>, prior: Totals) -> Keep {
         Keep {
             files,
             pieces: None,
             cursor: 0,
             completed: false,
             checked: usize::MAX,
+            prior,
         }
     }
 

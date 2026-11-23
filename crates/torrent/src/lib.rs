@@ -28,5 +28,5 @@ pub use session::Session;
 pub use store::Chunk;
 pub use swarm::demand::StreamOptions;
 pub use swarm::status::{Phase, StreamStatus, Verdict};
-pub use swarm::{StreamFile, TorrentStats};
+pub use swarm::{StreamFile, TorrentStats, Totals};
 pub use time::Time;

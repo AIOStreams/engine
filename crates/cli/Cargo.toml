@@ -16,3 +16,9 @@ aiostreams-stream.workspace = true
 aiostreams-torrent-engine.workspace = true
 log.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

@@ -114,6 +114,14 @@ impl Message {
     }
 }
 
+pub(crate) fn write_piece(out: &mut Vec<u8>, piece: u32, offset: u32, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32 + 9).to_be_bytes());
+    out.push(PIECE);
+    out.extend_from_slice(&piece.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.extend_from_slice(data);
+}
+
 fn write_block(out: &mut Vec<u8>, id: u8, b: &BlockRef) {
     out.extend_from_slice(&13u32.to_be_bytes());
     out.push(id);

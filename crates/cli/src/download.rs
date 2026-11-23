@@ -5,7 +5,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// Writes a torrent's files, all of them or those chosen, into a folder, with a line a
-/// second until every piece of them is there. Run again, it carries on from what it has.
+/// second until every piece of them is there, then while it seeds toward a goal. Run again,
+/// it carries on from what it has.
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut target = None;
     let mut files = Vec::new();
@@ -32,6 +33,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     loop {
         match engine.events().recv_timeout(Duration::from_secs(1)) {
             Ok(Event::Completed { torrent }) if torrent == hash => break,
+            _ if crate::signals::stopping() => return Ok(()),
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the engine stopped".into()),
         }
@@ -49,5 +51,20 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         last = verified;
     }
     println!("done in {:.1} s", start.elapsed().as_secs_f64());
-    Ok(())
+    let mut last = 0;
+    loop {
+        let s = engine.stats(hash)?.unwrap_or_default();
+        if !s.seeding || crate::signals::stopping() {
+            return Ok(());
+        }
+        println!(
+            "[{:>5} s] seeding: sent {:.1} MiB | {:.1} MiB/s | peers {}",
+            start.elapsed().as_secs(),
+            s.uploaded as f64 / 1048576.0,
+            (s.uploaded - last) as f64 / 1048576.0,
+            s.connected,
+        );
+        last = s.uploaded;
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }

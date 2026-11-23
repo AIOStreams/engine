@@ -2,6 +2,7 @@ mod download;
 mod fetch;
 mod logger;
 mod scrape;
+mod signals;
 mod stream;
 mod usage;
 
@@ -9,10 +10,12 @@ use aiostreams_torrent_engine::torrent::{Config, Profile, Source};
 use aiostreams_torrent_engine::{Bind, Engine, Options, Proxy};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
-/// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`,
-/// `TORRENT_BIND` and `TORRENT_PROXY`.
+/// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
+/// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_ENCRYPT`, `TORRENT_LISTEN`,
+/// `TORRENT_UTP`, `TORRENT_BIND` and `TORRENT_PROXY`.
 fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
     let options = Options {
         downloads,
@@ -28,6 +31,20 @@ fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
         .ok()
         .and_then(|s| parse_size(&s))
         .unwrap_or(0);
+    if let Ok(rate) = std::env::var("TORRENT_UPLOAD") {
+        config.upload_rate = match rate.as_str() {
+            "unlimited" => u64::MAX,
+            rate => parse_size(rate).unwrap_or(config.upload_rate),
+        };
+    }
+    config.seed_ratio = std::env::var("TORRENT_SEED_RATIO")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0.0);
+    config.seed_time = std::env::var("TORRENT_SEED_TIME")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs);
     config.encrypt_first = std::env::var("TORRENT_ENCRYPT").is_ok_and(|v| v == "first");
     config.listen = std::env::var("TORRENT_LISTEN")
         .ok()
@@ -65,6 +82,7 @@ fn parse_size(text: &str) -> Option<u64> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     logger::init();
+    signals::install();
     let result = match args.first().map(String::as_str) {
         Some("fetch") => fetch::run(&args[1..]),
         Some("stream") => stream::run(&args[1..]),

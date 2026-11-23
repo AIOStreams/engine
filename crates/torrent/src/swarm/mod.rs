@@ -4,6 +4,7 @@ mod metadata;
 pub(crate) mod pieces;
 mod schedule;
 pub(crate) mod status;
+mod upload;
 
 use crate::action::{Action, Event, Failure, Read};
 use crate::ctx::Ctx;
@@ -14,11 +15,13 @@ use crate::store::{Chunk, DiskCache, MemoryStore};
 use crate::wire::metadata::{MetadataMessage, PIECE_SIZE};
 use crate::wire::mse;
 use crate::wire::{
-    BLOCK, BlockRef, ExtHandshake, Frame, Handshake, Message, UT_METADATA, UT_PEX, pex,
+    BLOCK, BlockRef, ExtHandshake, Frame, Handshake, LT_DONTHAVE, Message, Ours, UT_METADATA,
+    UT_PEX, pex,
 };
 use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
 use keep::Keep;
+pub use keep::Totals;
 use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Sent, Write};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +29,8 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
+pub(crate) use upload::Bucket;
+use upload::Upload;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -73,6 +78,7 @@ pub(crate) struct Announce {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Counters {
     pub downloaded: u64,
+    pub uploaded: u64,
     pub wasted: u64,
     pub verified: u64,
     pub hash_fails: u32,
@@ -106,6 +112,7 @@ pub(crate) struct Torrent {
     store: MemoryStore,
     cached: DiskCache,
     cache_open: bool,
+    upload: Upload,
     keep: Option<Keep>,
     parked: bool,
     last_used: Time,
@@ -148,6 +155,7 @@ impl Torrent {
             store: MemoryStore::default(),
             cached: DiskCache::default(),
             cache_open: false,
+            upload: Upload::default(),
             keep: None,
             parked: false,
             last_used: now,
@@ -226,10 +234,11 @@ impl Torrent {
         self.last_used
     }
 
-    pub fn should_park(&self, now: Time) -> bool {
+    pub fn should_park(&self, config: &Config, now: Time) -> bool {
         !self.parked
             && self.streams.is_empty()
             && !self.is_filling()
+            && !self.is_seeding(config, now)
             && now.since(self.last_used) >= PARK_AFTER
     }
 
@@ -278,7 +287,7 @@ impl Torrent {
         AnnounceRequest {
             info_hash: self.hash,
             downloaded: self.stats.downloaded,
-            uploaded: 0,
+            uploaded: self.stats.uploaded,
             left,
             event,
             numwant: NUMWANT,
@@ -569,7 +578,12 @@ impl Torrent {
     pub fn sent(&mut self, conn: ConnId, n: usize, now: Time) {
         if let Some(p) = self.peers.get_mut(&conn) {
             p.sent(n, now);
+            self.upload.serve_due |= p.send_buf().is_empty() && !p.asked.is_empty();
         }
+    }
+
+    pub fn serve_due(&self) -> bool {
+        self.upload.serve_due
     }
 
     /// Where the next bytes from the connection go, in order: the rest of a
@@ -763,12 +777,19 @@ impl Torrent {
         p.peer_id = h.peer_id;
         p.fast = h.fast();
         p.state = State::Active;
+        self.send_holdings(conn, ctx);
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return Ok(());
+        };
         if h.extensions() {
-            let payload = ExtHandshake::ours(&ctx.config.client, ctx.config.reqq, metadata_size);
+            let payload = ExtHandshake::ours(Ours {
+                client: &ctx.config.client,
+                reqq: ctx.config.reqq,
+                metadata_size,
+                listen: ctx.config.listen,
+                private: self.private,
+            });
             p.send(&Message::Extended(0, payload), ctx.out);
-        }
-        if p.fast {
-            p.send(&Message::HaveNone, ctx.out);
         }
         p.am_interested = true;
         p.send(&Message::Interested, ctx.out);
@@ -776,8 +797,18 @@ impl Torrent {
     }
 
     fn on_message(&mut self, conn: ConnId, m: Message, ctx: &mut Ctx) -> Result<(), &'static str> {
+        match m {
+            Message::Request(b) => return Ok(self.on_request(conn, b, ctx)),
+            Message::Cancel(b) => return Ok(self.on_cancel(conn, b)),
+            _ => {}
+        }
         let count = self.pieces.as_ref().map(|p| p.count());
-        let Torrent { peers, pieces, .. } = self;
+        let Torrent {
+            peers,
+            pieces,
+            upload,
+            ..
+        } = self;
         let Some(p) = peers.get_mut(&conn) else {
             return Ok(());
         };
@@ -824,10 +855,14 @@ impl Torrent {
                     }
                 }
             }
-            Message::Request(b) => {
-                if p.fast {
-                    p.send(&Message::Reject(b), ctx.out);
-                }
+            Message::Interested => {
+                p.interested = true;
+                upload.rechoke_due |= !p.unchoked;
+                upload.serve_due |= !p.unchoked;
+            }
+            Message::NotInterested => {
+                p.interested = false;
+                upload.rechoke_due |= p.unchoked;
             }
             Message::Reject(b) => {
                 let index = b.offset / BLOCK;
@@ -844,8 +879,7 @@ impl Torrent {
             }
             Message::Extended(id, payload) => return self.on_extended(conn, id, &payload, ctx),
             Message::KeepAlive
-            | Message::Interested
-            | Message::NotInterested
+            | Message::Request(_)
             | Message::Cancel(_)
             | Message::Suggest(_)
             | Message::HaveNone
@@ -863,6 +897,16 @@ impl Torrent {
         ctx: &mut Ctx,
     ) -> Result<(), &'static str> {
         match id {
+            LT_DONTHAVE => {
+                let piece = <[u8; 4]>::try_from(payload).map_err(|_| "bad donthave message")?;
+                let piece = u32::from_be_bytes(piece);
+                if let (Some(p), Some(pieces)) = (self.peers.get_mut(&conn), self.pieces.as_mut())
+                    && piece < pieces.count()
+                    && p.holdings.lost(piece, pieces.count())
+                {
+                    pieces.remove_availability(piece);
+                }
+            }
             0 => {
                 let ext = ExtHandshake::parse(payload).map_err(|_| "bad extension handshake")?;
                 let size = ext.metadata_size;
@@ -906,7 +950,7 @@ impl Torrent {
                     }
                 }
             }
-            UT_PEX => {
+            UT_PEX if !self.private => {
                 if let Ok(added) = pex::added(payload) {
                     for (addr, flags) in added {
                         if addr.is_ipv4() || ctx.config.ipv6 {
@@ -1223,6 +1267,7 @@ impl Torrent {
             self.store.insert(piece, buf);
             self.on_verified(piece, ctx);
             self.report_readable(ctx);
+            self.announce_holdings(ctx);
         } else {
             let sent = pieces.failed(piece);
             self.stats.hash_fails += 1;
@@ -1505,8 +1550,8 @@ impl Torrent {
     }
 
     /// Keeps the torrent's files from now on: its store reopens as those files.
-    pub fn keep(&mut self, files: Option<Vec<usize>>, ctx: &mut Ctx) {
-        let mut keep = Keep::new(files);
+    pub fn keep(&mut self, files: Option<Vec<usize>>, prior: Totals, ctx: &mut Ctx) {
+        let mut keep = Keep::new(files, prior);
         if let Some(meta) = &self.meta {
             keep.resolve(meta);
         }
@@ -1660,6 +1705,7 @@ impl Torrent {
         }
         self.store.insert(piece, buf);
         self.on_verified(piece, ctx);
+        self.serve_all(ctx);
     }
 
     fn rechecked(&mut self, piece: u32, buf: Arc<Vec<u8>>, digest: [u8; 20], ctx: &mut Ctx) {
@@ -1681,6 +1727,7 @@ impl Torrent {
         self.cached.doubted.remove(&piece);
         self.store.insert(piece, buf);
         self.on_verified(piece, ctx);
+        self.serve_all(ctx);
         self.recheck_kept(ctx);
     }
 
@@ -2065,6 +2112,7 @@ impl Torrent {
             self.rates_at = now;
             for p in self.peers.values_mut() {
                 p.rate.sample(elapsed);
+                p.up.sample(elapsed);
                 p.resize_pipeline();
             }
             if self.check_runway(now) {
@@ -2113,8 +2161,14 @@ impl Torrent {
             && k.check(&self.cached)
         {
             log::debug!("{}: every kept piece written", self.hash);
+            self.upload.seeding_since = Some(now);
             ctx.out.emit(Event::Completed { torrent: self.hash });
         }
+        self.announce_holdings(ctx);
+        self.rechoke(ctx);
+        self.serve_all(ctx);
+        self.exchange_peers(ctx);
+        self.drop_seeds(ctx);
         self.report_readable(ctx);
     }
 
@@ -2240,6 +2294,9 @@ impl Torrent {
             held: pieces.map_or(0, |p| p.have.count()),
             piece_length: self.meta.as_ref().map_or(0, |m| m.piece_length()),
             memory: self.store.bytes() + pieces.map_or(0, |p| p.partial_bytes() + p.pool_bytes()),
+            uploaded: self.stats.uploaded,
+            up_rate: self.peers.values().map(|p| p.up.get()).sum(),
+            seeding: false,
             parked: self.parked,
         }
     }
@@ -2359,6 +2416,11 @@ pub struct TorrentStats {
     pub held: u32,
     pub piece_length: u32,
     pub memory: u64,
+    pub uploaded: u64,
+    /// Bytes a second, all peers.
+    pub up_rate: f64,
+    /// Staying connected to send to peers: see `Config::seed_ratio` and `Config::seed_cached`.
+    pub seeding: bool,
     /// Holding no connections and nothing in memory until a stream is opened.
     pub parked: bool,
 }

@@ -2,6 +2,7 @@ use crate::action::Outbox;
 use crate::config::Config;
 use crate::id::{ConnId, IdMap};
 use crate::rand::Rng;
+use crate::swarm::Bucket;
 use crate::{InfoHash, Time};
 use std::net::SocketAddr;
 
@@ -25,4 +26,5 @@ pub(crate) struct Ctx<'a> {
     /// This torrent's share of the disk cache.
     pub disk: u64,
     pub loads: &'a mut IdMap<u64, (InfoHash, u32)>,
+    pub upload: &'a mut Bucket,
 }

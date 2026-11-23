@@ -1,4 +1,4 @@
-use aiostreams_torrent::InfoHash;
+use aiostreams_torrent::{InfoHash, Totals};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -80,6 +80,7 @@ impl State {
     pub fn open(dir: PathBuf) -> io::Result<State> {
         fs::create_dir_all(dir.join("metainfo"))?;
         fs::create_dir_all(dir.join("peers"))?;
+        fs::create_dir_all(dir.join("kept"))?;
         let outcomes = fs::read_to_string(dir.join("outcomes"))
             .map(|text| text.lines().filter_map(parse_outcome).collect())
             .unwrap_or_default();
@@ -109,6 +110,29 @@ impl State {
         fs::read_to_string(self.peers_path(hash))
             .map(|text| text.lines().filter_map(|l| l.parse().ok()).collect())
             .unwrap_or_default()
+    }
+
+    fn totals_path(&self, hash: InfoHash) -> PathBuf {
+        self.dir.join("kept").join(format!("{hash}.totals"))
+    }
+
+    /// A kept torrent's totals from earlier runs.
+    pub fn totals(&self, hash: InfoHash) -> Totals {
+        let text = fs::read_to_string(self.totals_path(hash)).unwrap_or_default();
+        let mut n = text
+            .split_whitespace()
+            .map(|v| v.parse::<u64>().unwrap_or(0));
+        let mut next = || n.next().unwrap_or(0);
+        Totals {
+            downloaded: next(),
+            uploaded: next(),
+            seeding: Duration::from_secs(next()),
+        }
+    }
+
+    pub fn totals_file(&self, hash: InfoHash, t: Totals) -> (PathBuf, Vec<u8>) {
+        let text = format!("{} {} {}\n", t.downloaded, t.uploaded, t.seeding.as_secs());
+        (self.totals_path(hash), text.into_bytes())
     }
 
     /// DHT nodes that answered last run.

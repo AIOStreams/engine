@@ -7,9 +7,9 @@ pub(crate) use rate::Rate;
 use crate::action::Outbox;
 use crate::id::ConnId;
 use crate::wire::mse::{Cipher, Initiator};
-use crate::wire::{BLOCK, ExtHandshake, Framer, Message};
+use crate::wire::{BLOCK, BlockRef, ExtHandshake, Framer, Message};
 use crate::{Bitfield, Time};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -89,6 +89,16 @@ pub(crate) struct Peer {
     /// Failed pieces it sent part of that haven't been settled yet.
     pub doubted: u32,
     pub wasted: u64,
+
+    /// We let it ask us for blocks.
+    pub unchoked: bool,
+    /// It wants something we have.
+    pub interested: bool,
+    /// Blocks it asked us for, oldest first.
+    pub asked: VecDeque<BlockRef>,
+    pub up: Rate,
+    /// Addresses sent to it by peer exchange.
+    pub pex_sent: HashSet<SocketAddr>,
 }
 
 impl Peer {
@@ -130,6 +140,11 @@ impl Peer {
             bad_pieces: 0,
             doubted: 0,
             wasted: 0,
+            unchoked: false,
+            interested: false,
+            asked: VecDeque::new(),
+            up: Rate::default(),
+            pex_sent: HashSet::new(),
         }
     }
 
@@ -174,6 +189,15 @@ impl Peer {
     /// Unchoked and not written off: may be asked for blocks.
     pub fn can_request(&self) -> bool {
         self.state == State::Active && !self.choking_us && !self.snubbed
+    }
+
+    /// Where others can reach it: where we reached it, or the port it named if it came to us.
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        if !self.incoming {
+            return Some(self.addr);
+        }
+        let port = self.ext.as_ref()?.listen_port?;
+        Some(SocketAddr::new(self.addr.ip(), port))
     }
 
     pub fn has(&self, piece: u32) -> bool {
@@ -376,6 +400,16 @@ impl Holdings {
                 new
             }
         }
+    }
+
+    /// From a `lt_donthave` message. Returns whether it had the piece.
+    pub fn lost(&mut self, piece: u32, pieces: u32) -> bool {
+        if self.all {
+            self.all = false;
+            self.bits = Bitfield::full(pieces);
+            self.known = true;
+        }
+        self.bits.clear(piece)
     }
 
     /// Applies what arrived before the piece count was known.

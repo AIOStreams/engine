@@ -195,9 +195,14 @@ impl Engine {
         if !self.can_keep {
             return Err(Error::NoDownloadFolder);
         }
+        let prior = self
+            .state
+            .as_ref()
+            .map(|s| s.totals(hash))
+            .unwrap_or_default();
         Ok(self
             .shared
-            .call(move |session, now| session.keep(hash, files, now))??)
+            .call(move |session, now| session.keep(hash, files, prior, now))??)
     }
 
     pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {
