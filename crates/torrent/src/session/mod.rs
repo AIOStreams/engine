@@ -10,6 +10,7 @@ use crate::swarm::demand::StreamOptions;
 use crate::swarm::status::StreamStatus;
 use crate::swarm::{Bucket, StreamFile, Torrent, TorrentStats, Totals};
 use crate::{Error, FileChoice, InfoHash, Metainfo, Source, Time};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -354,6 +355,10 @@ impl Session {
                 }
             }
         }
+        // Name lookups and HTTP requests share the driver's few workers, so the UDP
+        // trackers that cover the most torrents go first.
+        let mut by_tracker: Vec<_> = by_tracker.into_iter().collect();
+        by_tracker.sort_by_key(|(url, list)| (!url.starts_with("udp:"), Reverse(list.len())));
         let mut jobs = 0;
         for (url, list) in by_tracker {
             for chunk in list.chunks(SCRAPE_HASHES) {
