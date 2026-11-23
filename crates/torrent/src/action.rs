@@ -1,6 +1,7 @@
 use crate::InfoHash;
 use crate::id::{ConnId, ReaderId, StreamId};
 use crate::store::Chunk;
+use crate::swarm::status::Verdict;
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
@@ -48,6 +49,11 @@ pub enum Event {
     /// Bytes read before their piece was verified were wrong; whatever played them should load again.
     Corrupt {
         stream: StreamId,
+    },
+    /// The stream looks unable to start; a host may move on to another source.
+    Verdict {
+        stream: StreamId,
+        verdict: Verdict,
     },
 }
 

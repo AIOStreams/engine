@@ -7,6 +7,7 @@ use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::Origin;
 use crate::rand::Rng;
 use crate::swarm::demand::StreamOptions;
+use crate::swarm::status::StreamStatus;
 use crate::swarm::{StreamFile, Torrent, TorrentStats};
 use crate::{Error, FileChoice, InfoHash, Metainfo, Source, Time};
 use std::collections::HashMap;
@@ -215,6 +216,12 @@ impl Session {
     /// Which file the stream reads, once known.
     pub fn file(&self, stream: StreamId) -> Option<StreamFile> {
         self.torrents.get(self.streams.get(&stream)?)?.file(stream)
+    }
+
+    pub fn status(&self, stream: StreamId, now: Time) -> Option<StreamStatus> {
+        self.torrents
+            .get(self.streams.get(&stream)?)?
+            .status(stream, now)
     }
 
     pub fn has_reader(&self, reader: ReaderId) -> bool {

@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::engine::Shared;
 use crate::reactor::Command;
-use aiostreams_torrent::{Chunk, Read, ReaderId, StreamFile, StreamId};
+use aiostreams_torrent::{Chunk, Read, ReaderId, StreamFile, StreamId, StreamStatus};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
@@ -52,6 +52,12 @@ impl Stream {
             id,
             timeout: READ_TIMEOUT,
         })
+    }
+
+    pub fn status(&self) -> Result<Option<StreamStatus>, Error> {
+        let stream = self.id;
+        self.shared
+            .call(move |session, now| session.status(stream, now))
     }
 
     /// Where it is being read, and how many bytes from there are held in order.

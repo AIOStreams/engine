@@ -1,3 +1,4 @@
+use super::status::Verdict;
 use crate::id::{ReaderId, StreamId};
 use crate::{FileChoice, Metainfo, Time};
 use std::collections::HashSet;
@@ -43,6 +44,7 @@ pub(crate) struct Stream {
     pub delivered: u64,
     /// Readers whose next read fails because bytes they were given turned out wrong.
     pub corrupted: Vec<ReaderId>,
+    pub verdict: Option<Verdict>,
     /// The file's end has been fetched once.
     pub tail_done: bool,
 }
@@ -68,6 +70,7 @@ impl Stream {
             last_read: now,
             delivered: 0,
             corrupted: Vec::new(),
+            verdict: None,
             tail_done: false,
         }
     }

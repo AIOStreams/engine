@@ -65,10 +65,23 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         },
     )?;
     println!("{} added {hash}", at());
-    let (name, length) = match stream.file(Duration::from_secs(60))? {
-        StreamFile::Ready { name, length, .. } => (name, length),
-        StreamFile::Failed(why) => return Err(why.to_string().into()),
-        StreamFile::Pending => return Err("no metadata after 60 s".into()),
+    let (name, length) = loop {
+        match stream.file(Duration::from_secs(1))? {
+            StreamFile::Ready { name, length, .. } => break (name, length),
+            StreamFile::Failed(why) => return Err(why.to_string().into()),
+            StreamFile::Pending => {}
+        }
+        let status = stream.status()?.unwrap_or_default();
+        println!(
+            "{} {:?}, {} peers known, {} connected",
+            at(),
+            status.phase,
+            status.known_peers,
+            status.connected
+        );
+        if let Some(verdict) = status.verdict {
+            return Err(format!("gave up: {verdict:?}").into());
+        }
     };
     for event in engine.events().try_iter() {
         if let Event::Metadata {

@@ -2,6 +2,7 @@ pub(crate) mod demand;
 mod metadata;
 pub(crate) mod pieces;
 mod schedule;
+pub(crate) mod status;
 
 use crate::action::{Action, Event, Failure, Read};
 use crate::ctx::Ctx;
@@ -95,6 +96,8 @@ pub(crate) struct Torrent {
     rates_at: Time,
     trimmed: Time,
     pub lookup: Option<u64>,
+    added: Time,
+    first_handshake: Option<Time>,
     lookup_next: Time,
     pub stats: Counters,
 }
@@ -123,6 +126,8 @@ impl Torrent {
             rates_at: now,
             trimmed: now,
             lookup: None,
+            added: now,
+            first_handshake: None,
             lookup_next: now,
             stats: Counters::default(),
         };
@@ -479,6 +484,7 @@ impl Torrent {
         let Some(p) = self.peers.get_mut(&conn) else {
             return Ok(());
         };
+        self.first_handshake.get_or_insert(ctx.now);
         p.peer_id = h.peer_id;
         p.fast = h.fast();
         p.state = State::Active;
@@ -1313,6 +1319,7 @@ impl Torrent {
         self.dial(ctx);
         self.assign(ctx);
         self.report_waits(now);
+        self.report_verdicts(now, ctx.out);
     }
 
     /// Drops the slowest peers that have had time to prove themselves, down to the target.
