@@ -20,4 +20,6 @@ pub(crate) struct Ctx<'a> {
     pub dht_nodes: &'a mut Vec<SocketAddr>,
     /// This torrent's share of piece memory.
     pub memory: u64,
+    /// False while the host has no network to send on.
+    pub online: bool,
 }

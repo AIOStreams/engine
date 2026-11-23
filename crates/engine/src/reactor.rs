@@ -1,3 +1,4 @@
+use crate::net::Net;
 use crate::state::{Outcome, PEERS_KEPT, State};
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
@@ -19,6 +20,7 @@ pub(crate) const LISTEN: Token = Token(2);
 const FIRST_CONN: usize = 3;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
+const NET_CHECK: Duration = Duration::from_secs(2);
 
 type Call = Box<dyn FnOnce(&mut Session, Time) + Send>;
 
@@ -63,7 +65,10 @@ pub(crate) struct Reactor {
     pub poll: Poll,
     pub session: Session,
     pub clock: Instant,
-    pub udp: UdpSocket,
+    /// None while the bound network is gone.
+    udp: Option<UdpSocket>,
+    net: Net,
+    net_checked: Option<Instant>,
     pub commands: Receiver<Command>,
     pub done: Receiver<Done>,
     pub events: Sender<Event>,
@@ -85,7 +90,7 @@ impl Reactor {
     pub fn new(
         poll: Poll,
         session: Session,
-        udp: UdpSocket,
+        net: Net,
         commands: Receiver<Command>,
         done: Receiver<Done>,
         events: Sender<Event>,
@@ -97,7 +102,9 @@ impl Reactor {
             poll,
             session,
             clock: Instant::now(),
-            udp,
+            udp: None,
+            net,
+            net_checked: None,
             commands,
             done,
             events,
@@ -135,6 +142,7 @@ impl Reactor {
                 return;
             }
             let now = self.now();
+            self.check_network(now);
             for event in events.iter() {
                 match event.token() {
                     WAKER => {}
@@ -249,6 +257,9 @@ impl Reactor {
     fn perform(&mut self, now: Time) {
         while let Some(action) = self.session.poll_action() {
             match action {
+                Action::Connect { conn, .. } if self.udp.is_none() => {
+                    self.session.closed(conn, now)
+                }
                 Action::Connect { conn, addr } => self.connect(conn, addr, now),
                 Action::Flush(conn) => {
                     if let Some(&token) = self.tokens.get(&conn) {
@@ -257,7 +268,9 @@ impl Reactor {
                 }
                 Action::Close(conn) => self.drop_conn(conn, false, now),
                 Action::Send { to, data } => {
-                    if let Err(e) = self.udp.send_to(&data, to) {
+                    if let Some(udp) = &self.udp
+                        && let Err(e) = udp.send_to(&data, to)
+                    {
                         log::trace!("datagram to {to} not sent: {e}");
                     }
                 }
@@ -356,6 +369,51 @@ impl Reactor {
         }
     }
 
+    /// Drops every connection when the bound network goes, and reopens UDP when it returns.
+    fn check_network(&mut self, now: Time) {
+        let due = self.net_checked.is_none_or(|at| at.elapsed() >= NET_CHECK);
+        if !due || (self.net.bind().is_none() && self.udp.is_some()) {
+            return;
+        }
+        self.net_checked = Some(Instant::now());
+        match (self.net.available(), self.udp.is_some()) {
+            (true, false) => match self.net.udp() {
+                Ok(mut udp) => {
+                    if let Err(e) = self
+                        .poll
+                        .registry()
+                        .register(&mut udp, UDP, Interest::READABLE)
+                    {
+                        log::warn!("could not watch the UDP socket: {e}");
+                        return;
+                    }
+                    if self.net.bind().is_some() {
+                        log::info!("{:?} is up", self.net.bind().unwrap());
+                    }
+                    self.udp = Some(udp);
+                    self.session.set_online(true, now);
+                }
+                Err(e) => log::warn!("could not open the UDP socket: {e}"),
+            },
+            (false, true) => {
+                log::warn!(
+                    "{:?} is gone; holding all traffic",
+                    self.net.bind().unwrap()
+                );
+                self.session.set_online(false, now);
+                if let Some(mut udp) = self.udp.take() {
+                    let _ = self.poll.registry().deregister(&mut udp);
+                }
+                for (_, mut conn) in self.conns.drain() {
+                    let _ = self.poll.registry().deregister(&mut conn.stream);
+                    self.tokens.remove(&conn.id);
+                    self.session.closed(conn.id, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Takes every connection waiting on the listen socket.
     fn accept(&mut self, now: Time) {
         let Some(listener) = self.listener.as_ref() else {
@@ -397,7 +455,7 @@ impl Reactor {
     }
 
     fn connect(&mut self, conn: ConnId, addr: SocketAddr, now: Time) {
-        let mut stream = match TcpStream::connect(addr) {
+        let mut stream = match self.net.connect(addr) {
             Ok(stream) => stream,
             Err(_) => return self.session.closed(conn, now),
         };
@@ -514,8 +572,11 @@ impl Reactor {
     }
 
     fn receive_datagrams(&mut self, now: Time) {
+        let Some(udp) = self.udp.as_ref() else {
+            return;
+        };
         loop {
-            match self.udp.recv_from(&mut self.datagram) {
+            match udp.recv_from(&mut self.datagram) {
                 Ok((n, from)) => self.session.datagram(from, &self.datagram[..n], now),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}

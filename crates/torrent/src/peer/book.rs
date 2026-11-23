@@ -137,6 +137,18 @@ impl PeerBook {
         }
     }
 
+    /// Moves every address waiting to be retried back into the queue.
+    pub fn wake_all(&mut self) {
+        for addr in self.retries.drain(..) {
+            if let Some(e) = self.entries.get_mut(&addr)
+                && matches!(e.slot, Slot::Retry(_))
+            {
+                e.slot = Slot::Queued;
+                self.queue.push_back(addr);
+            }
+        }
+    }
+
     /// Moves addresses whose wait is over back into the queue.
     pub fn tick(&mut self, now: Time) {
         let entries = &mut self.entries;

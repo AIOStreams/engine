@@ -1,14 +1,21 @@
+use crate::net::Net;
 use crate::state;
 use aiostreams_torrent::Chunk;
 use mio::Waker;
 use sha1::{Digest, Sha1};
-use std::io::Read as _;
+use std::io::{self, Read as _, Write as _};
+use std::net::TcpStream;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector,
+    Transport,
+};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY: u64 = 4 << 20;
@@ -47,14 +54,21 @@ impl Workers {
         hashers: usize,
         io: usize,
         user_agent: String,
+        net: &Net,
         done: Sender<Done>,
         waker: Arc<Waker>,
     ) -> Workers {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .user_agent(user_agent)
-            .build()
-            .into();
+            .build();
+        let agent = match net.bind() {
+            None => config.into(),
+            Some(_) => {
+                let connector = ().chain(BoundTcp(net.clone())).chain(RustlsConnector::default());
+                ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+            }
+        };
         Workers {
             hash: pool("hash", hashers, done.clone(), waker.clone(), agent.clone()),
             io: pool("io", io, done, waker, agent),
@@ -135,4 +149,80 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut body)
         .map_err(|e| e.to_string())?;
     Ok(body)
+}
+
+/// Connects HTTP trackers through sockets bound like the engine's others.
+#[derive(Debug)]
+struct BoundTcp(Net);
+
+impl<In: Transport> Connector<In> for BoundTcp {
+    type Out = Either<In, BoundStream>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(chained) = chained {
+            return Ok(Some(Either::A(chained)));
+        }
+        let timeout = details.timeout.not_zero().map_or(HTTP_TIMEOUT, |t| *t);
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+        for addr in details.addrs.iter() {
+            match self.0.connect_blocking(*addr, timeout) {
+                Ok(stream) => {
+                    let c = details.config;
+                    let buffers = LazyBuffers::new(c.input_buffer_size(), c.output_buffer_size());
+                    return Ok(Some(Either::B(BoundStream { stream, buffers })));
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(ureq::Error::Io(last))
+    }
+}
+
+#[derive(Debug)]
+struct BoundStream {
+    stream: TcpStream,
+    buffers: LazyBuffers,
+}
+
+impl Transport for BoundStream {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let timeout = timeout.for_write();
+        self.stream
+            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        let output = &self.buffers.output()[..amount];
+        self.stream
+            .write_all(output)
+            .map_err(|e| timed_out(e, timeout))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = timeout.for_read();
+        self.stream
+            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let n = self
+            .stream
+            .read(self.buffers.input_append_buf())
+            .map_err(|e| timed_out(e, timeout))?;
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        false
+    }
+}
+
+fn timed_out(e: io::Error, timeout: NextTimeout) -> ureq::Error {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(timeout.reason),
+        _ => ureq::Error::Io(e),
+    }
 }

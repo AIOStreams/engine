@@ -268,6 +268,12 @@ impl Torrent {
         self.lookup_next = now + LOOKUP_EVERY;
     }
 
+    /// The network is back: every peer waiting out a retry is tried again now.
+    pub fn network_back(&mut self, ctx: &mut Ctx) {
+        self.book.wake_all();
+        self.widen(ctx);
+    }
+
     /// Dials up to the starting count, asks trackers again and repeats the DHT lookup.
     fn widen(&mut self, ctx: &mut Ctx) {
         let now = ctx.now;
@@ -309,6 +315,9 @@ impl Torrent {
     }
 
     fn dial(&mut self, ctx: &mut Ctx) {
+        if !ctx.online {
+            return;
+        }
         let target = self.peer_target(ctx.config, ctx.now);
         while self.peers.len() < target && *ctx.half_open < ctx.config.half_open {
             let Some((addr, encrypt)) = self.book.next() else {

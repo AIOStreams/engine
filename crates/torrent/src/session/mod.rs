@@ -39,6 +39,7 @@ pub struct Session {
     next_tick: Time,
     /// The latest time any input brought.
     now: Time,
+    online: bool,
 }
 
 macro_rules! ctx {
@@ -54,6 +55,7 @@ macro_rules! ctx {
             jobs: &mut $self.jobs,
             dht_nodes: &mut $self.dht_nodes,
             memory: $memory,
+            online: $self.online,
         }
     };
 }
@@ -91,6 +93,7 @@ impl Session {
             dht_nodes: Vec::new(),
             next_tick: now,
             now,
+            online: true,
         }
     }
 
@@ -452,6 +455,25 @@ impl Session {
         }
     }
 
+    /// Whether there is a network to send on. Nothing is dialled or announced while
+    /// there isn't; when it returns, every peer and tracker is tried again at once.
+    pub fn set_online(&mut self, online: bool, now: Time) {
+        if online == self.online {
+            return;
+        }
+        self.online = online;
+        if !online {
+            return;
+        }
+        let memory = self.memory_share();
+        let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
+        for hash in hashes {
+            let t = self.torrents.get_mut(&hash).unwrap();
+            t.network_back(&mut ctx!(self, now, memory));
+        }
+        self.next_tick = now;
+    }
+
     /// Runs timers; call when `deadline` has passed.
     pub fn tick(&mut self, now: Time) {
         self.now = self.now.max(now);
@@ -461,6 +483,9 @@ impl Session {
         for hash in hashes {
             let t = self.torrents.get_mut(&hash).unwrap();
             t.tick(&mut ctx!(self, now, memory));
+            if !self.online {
+                continue;
+            }
             for (url, mut req) in t.due_announces(now) {
                 req.port = self.config.listen.unwrap_or(0);
                 self.trackers

@@ -1,4 +1,5 @@
 mod engine;
+mod net;
 mod reactor;
 mod source;
 mod state;
@@ -8,7 +9,8 @@ mod workers;
 
 pub use aiostreams_stream::Stats;
 pub use aiostreams_torrent as torrent;
-pub use engine::{Engine, Scrape};
+pub use engine::{Engine, Options, Scrape};
+pub use net::Bind;
 pub use state::{LastOutcome, Outcome};
 pub use stream::{Reader, Stream};
 

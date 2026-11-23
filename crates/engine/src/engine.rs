@@ -1,5 +1,6 @@
 use crate::Error;
-use crate::reactor::{Command, LISTEN, Reactor, UDP, WAKER};
+use crate::net::{Bind, Net};
+use crate::reactor::{Command, LISTEN, Reactor, WAKER};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
@@ -7,12 +8,10 @@ use aiostreams_torrent::{
     Config, Counts, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions,
     Time, TorrentStats,
 };
-use mio::net::{TcpListener, UdpSocket};
 use mio::{Interest, Poll, Waker};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
@@ -53,6 +52,15 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
 }
 
+/// What a host sets up around the engine.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Where metainfo, peers that sent good data and how each torrent went are kept
+    /// between runs, so the next run starts warm.
+    pub state: Option<PathBuf>,
+    pub bind: Option<Bind>,
+}
+
 /// What trackers and the engine's memory say of a torrent.
 #[derive(Debug, Clone)]
 pub struct Scrape {
@@ -65,18 +73,14 @@ pub struct Scrape {
 
 impl Engine {
     pub fn start(config: Config) -> io::Result<Engine> {
-        Engine::start_with(config, None)
+        Engine::start_with(config, Options::default())
     }
 
-    /// Keeps metainfo, peers that sent good data and how each torrent went in
-    /// `state`, so the next run starts warm.
-    pub fn start_with(mut config: Config, state: Option<PathBuf>) -> io::Result<Engine> {
-        let state = state.map(State::open).transpose()?.map(Arc::new);
+    pub fn start_with(mut config: Config, options: Options) -> io::Result<Engine> {
+        let state = options.state.map(State::open).transpose()?.map(Arc::new);
+        let net = Net::new(options.bind);
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
-        let mut udp = UdpSocket::bind("0.0.0.0:0".parse().unwrap())?;
-        poll.registry()
-            .register(&mut udp, UDP, Interest::READABLE)?;
         let (commands, command_rx) = channel();
         let (events_tx, events) = channel();
         let (done_tx, done_rx) = channel();
@@ -84,10 +88,11 @@ impl Engine {
             Profile::Desktop | Profile::Server => 2,
             _ => 1,
         };
-        let workers = Workers::start(hashers, 2, config.client.clone(), done_tx, waker.clone());
+        let user_agent = config.client.clone();
+        let workers = Workers::start(hashers, 2, user_agent, &net, done_tx, waker.clone());
         let listener = match config.listen {
             Some(port) => {
-                let mut l = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+                let mut l = net.listener(port)?;
                 poll.registry()
                     .register(&mut l, LISTEN, Interest::READABLE)?;
                 config.listen = Some(l.local_addr()?.port());
@@ -99,7 +104,7 @@ impl Engine {
         let reactor = Reactor::new(
             poll,
             session,
-            udp,
+            net,
             command_rx,
             done_rx,
             events_tx,

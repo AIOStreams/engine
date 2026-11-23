@@ -4,22 +4,24 @@ mod scrape;
 mod stream;
 mod usage;
 
-use aiostreams_torrent_engine::Engine;
 use aiostreams_torrent_engine::torrent::{Config, Profile};
+use aiostreams_torrent_engine::{Bind, Engine, Options};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// The engine every command runs, keeping state in `TORRENT_STATE` when set,
-/// encrypting every connection when `TORRENT_ENCRYPT` is `first` and taking
-/// connections on `TORRENT_LISTEN`'s port.
+/// The engine every command runs, set up from the environment: `TORRENT_STATE`,
+/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN` and `TORRENT_BIND`.
 fn start_engine() -> std::io::Result<Engine> {
-    let state = std::env::var_os("TORRENT_STATE").map(PathBuf::from);
+    let options = Options {
+        state: std::env::var_os("TORRENT_STATE").map(PathBuf::from),
+        bind: std::env::var("TORRENT_BIND").ok().map(|b| Bind::parse(&b)),
+    };
     let mut config = Config::new(Profile::Desktop);
     config.encrypt_first = std::env::var("TORRENT_ENCRYPT").is_ok_and(|v| v == "first");
     config.listen = std::env::var("TORRENT_LISTEN")
         .ok()
         .and_then(|p| p.parse().ok());
-    Engine::start_with(config, state)
+    Engine::start_with(config, options)
 }
 
 fn main() -> ExitCode {
