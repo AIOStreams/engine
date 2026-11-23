@@ -1,4 +1,5 @@
 use crate::Time;
+use crate::id::ConnId;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -34,6 +35,9 @@ struct Entry {
     encrypt: bool,
     /// Try it over uTP: TCP did not reach it.
     utp: bool,
+    /// A peer that told us of it and can introduce us, once.
+    relay: Option<ConnId>,
+    introduced: bool,
 }
 
 /// An address to connect to, and how.
@@ -67,6 +71,8 @@ impl PeerBook {
                 good: false,
                 encrypt: false,
                 utp: false,
+                relay: None,
+                introduced: false,
             },
         );
         if seed || matches!(origin, Origin::Hint | Origin::Local) {
@@ -116,6 +122,35 @@ impl PeerBook {
             *flag = true;
             e.slot = Slot::Queued;
             e.attempts = e.attempts.saturating_sub(1);
+            self.queue.push_front(addr);
+        }
+    }
+
+    pub fn set_relay(&mut self, addr: SocketAddr, relay: ConnId) {
+        if let Some(e) = self.entries.get_mut(&addr) {
+            e.relay.get_or_insert(relay);
+        }
+    }
+
+    /// The peer to ask for an introduction, the first time only.
+    pub fn take_relay(&mut self, addr: SocketAddr) -> Option<ConnId> {
+        let e = self.entries.get_mut(&addr)?;
+        if std::mem::replace(&mut e.introduced, true) {
+            return None;
+        }
+        e.relay
+    }
+
+    /// A relay introduced us: dial it over uTP at once.
+    pub fn punch(&mut self, addr: SocketAddr) {
+        self.add(addr, Origin::Hint, false);
+        if let Some(e) = self.entries.get_mut(&addr)
+            && e.slot != Slot::Banned
+            && e.slot != Slot::InUse
+        {
+            e.utp = true;
+            e.attempts = 0;
+            e.slot = Slot::Queued;
             self.queue.push_front(addr);
         }
     }

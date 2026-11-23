@@ -4,7 +4,7 @@ use crate::ctx::Ctx;
 use crate::id::ConnId;
 use crate::wire::{BLOCK, BlockRef, Message, pex, write_piece};
 use crate::{Bitfield, Time};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -312,11 +312,26 @@ impl Torrent {
             return;
         }
         self.upload.pex_at = ctx.now;
-        let live: HashSet<SocketAddr> = self
+        let count = self.pieces.as_ref().map_or(0, |p| p.count());
+        let live: HashMap<SocketAddr, u8> = self
             .peers
             .values()
             .filter(|p| p.is_active())
-            .filter_map(|p| p.listen_addr())
+            .filter_map(|p| {
+                let addr = p.listen_addr()?;
+                let ext = p.ext.as_ref();
+                let mut flags = 0;
+                if p.holdings.is_seed(count) {
+                    flags |= pex::FLAG_SEED;
+                }
+                if p.utp {
+                    flags |= pex::FLAG_UTP;
+                }
+                if ext.is_some_and(|e| e.ut_holepunch != 0) {
+                    flags |= pex::FLAG_HOLEPUNCH;
+                }
+                Some((addr, flags))
+            })
             .collect();
         for p in self.peers.values_mut().filter(|p| p.is_active()) {
             let id = p.ext.as_ref().map_or(0, |e| e.ut_pex);
@@ -324,23 +339,23 @@ impl Torrent {
                 continue;
             }
             let own = p.listen_addr();
-            let added: Vec<SocketAddr> = live
+            let added: Vec<(SocketAddr, u8)> = live
                 .iter()
-                .filter(|a| Some(**a) != own && !p.pex_sent.contains(*a))
+                .filter(|(a, _)| Some(**a) != own && !p.pex_sent.contains(*a))
                 .take(PEX_MAX)
-                .copied()
+                .map(|(a, f)| (*a, *f))
                 .collect();
             let dropped: Vec<SocketAddr> = p
                 .pex_sent
                 .iter()
-                .filter(|a| !live.contains(*a))
+                .filter(|a| !live.contains_key(*a))
                 .take(PEX_MAX)
                 .copied()
                 .collect();
             if added.is_empty() && dropped.is_empty() {
                 continue;
             }
-            p.pex_sent.extend(added.iter().copied());
+            p.pex_sent.extend(added.iter().map(|a| a.0));
             for a in &dropped {
                 p.pex_sent.remove(a);
             }

@@ -6,10 +6,12 @@ use crate::utp::Event;
 use std::net::SocketAddr;
 
 impl Session {
-    /// A uTP packet arrived. A connection a peer opens is taken only when the host listens.
+    /// A uTP packet arrived. A connection a peer opens is taken only when the host
+    /// listens, or when a relay introduced us to that peer.
     pub(super) fn utp_datagram(&mut self, from: SocketAddr, data: &[u8], now: Time) {
         if let Some(syn) = self.utp.datagram(from, data, now)
-            && self.config.listen.is_some()
+            && (self.config.listen.is_some()
+                || self.torrents.values().any(|t| t.expects(from, now)))
             && self.online
         {
             let conn = ConnId(self.out.id());

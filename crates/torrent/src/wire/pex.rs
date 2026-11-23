@@ -5,6 +5,8 @@ use crate::bencode;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub(crate) const FLAG_SEED: u8 = 0x02;
+pub(crate) const FLAG_UTP: u8 = 0x04;
+pub(crate) const FLAG_HOLEPUNCH: u8 = 0x08;
 
 /// The peers a PEX message adds, with their flags.
 pub(crate) fn added(payload: &[u8]) -> Result<Vec<(SocketAddr, u8)>, Error> {
@@ -42,24 +44,32 @@ pub(crate) fn compact(b: &[u8]) -> Option<SocketAddr> {
     (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
 }
 
-pub(crate) fn message(added: &[SocketAddr], dropped: &[SocketAddr]) -> Vec<u8> {
-    let pack = |addrs: &[SocketAddr], v6: bool| {
+/// `added` with each peer's flags.
+pub(crate) fn message(added: &[(SocketAddr, u8)], dropped: &[SocketAddr]) -> Vec<u8> {
+    let pack = |addrs: &mut dyn Iterator<Item = &SocketAddr>, v6: bool| {
         let mut out = Vec::new();
-        for a in addrs.iter().filter(|a| a.is_ipv6() == v6) {
+        for a in addrs.filter(|a| a.is_ipv6() == v6) {
             write_compact(&mut out, a);
         }
         out
     };
-    let (added4, added6) = (pack(added, false), pack(added, true));
-    let flags = |packed: &[u8], width: usize| vec![0u8; packed.len() / width];
+    let added4 = pack(&mut added.iter().map(|a| &a.0), false);
+    let added6 = pack(&mut added.iter().map(|a| &a.0), true);
+    let flags = |v6: bool| -> Vec<u8> {
+        added
+            .iter()
+            .filter(|a| a.0.is_ipv6() == v6)
+            .map(|a| a.1)
+            .collect()
+    };
     let mut out = Vec::new();
     bencode::write_dict(&mut out, |d| {
         d.bytes("added", &added4)
-            .bytes("added.f", &flags(&added4, 6))
+            .bytes("added.f", &flags(false))
             .bytes("added6", &added6)
-            .bytes("added6.f", &flags(&added6, 18))
-            .bytes("dropped", &pack(dropped, false))
-            .bytes("dropped6", &pack(dropped, true));
+            .bytes("added6.f", &flags(true))
+            .bytes("dropped", &pack(&mut dropped.iter(), false))
+            .bytes("dropped6", &pack(&mut dropped.iter(), true));
     });
     out
 }

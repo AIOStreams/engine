@@ -12,11 +12,12 @@ use crate::discovery::tracker::{AnnounceEvent, AnnounceReply, AnnounceRequest};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::{Origin, Peer, PeerBook, State};
 use crate::store::{Chunk, DiskCache, MemoryStore};
+use crate::wire::holepunch::{Holepunch, Refusal};
 use crate::wire::metadata::{MetadataMessage, PIECE_SIZE};
 use crate::wire::mse;
 use crate::wire::{
-    BLOCK, BlockRef, ExtHandshake, Frame, Handshake, LT_DONTHAVE, Message, Ours, UT_METADATA,
-    UT_PEX, pex,
+    BLOCK, BlockRef, ExtHandshake, Frame, Handshake, LT_DONTHAVE, Message, Ours, UT_HOLEPUNCH,
+    UT_METADATA, UT_PEX, pex,
 };
 use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
@@ -49,6 +50,8 @@ const TRIM_EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(20);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+/// How long an introduction lasts.
+const PUNCH_WINDOW: Duration = Duration::from_secs(30);
 /// Connections a peer on the local network may take beyond the usual count.
 const LOCAL_EXTRA: usize = 8;
 /// Pieces of kept files read back and hashed at once after an unclean stop.
@@ -115,6 +118,8 @@ pub(crate) struct Torrent {
     cached: DiskCache,
     cache_open: bool,
     upload: Upload,
+    /// Peers a relay introduced us to, whose uTP connections we take though we don't listen.
+    punching: HashMap<SocketAddr, Time>,
     keep: Option<Keep>,
     parked: bool,
     last_used: Time,
@@ -158,6 +163,7 @@ impl Torrent {
             cached: DiskCache::default(),
             cache_open: false,
             upload: Upload::default(),
+            punching: HashMap::new(),
             keep: None,
             parked: false,
             last_used: now,
@@ -531,6 +537,9 @@ impl Torrent {
         if p.state == State::Connecting && !p.utp && ctx.config.utp {
             self.book.retry_utp(p.addr);
         }
+        if p.state == State::Connecting && p.utp {
+            self.ask_introduction(p.addr, ctx);
+        }
         if p.good_pieces > 0 && p.bad_pieces == 0 {
             self.book.mark_good(p.addr);
         }
@@ -539,6 +548,65 @@ impl Torrent {
             ctx.out.act(Action::Close(conn));
         }
         self.dial(ctx);
+    }
+
+    /// Neither TCP nor uTP reached it: the peer that told us of it may introduce us.
+    fn ask_introduction(&mut self, addr: SocketAddr, ctx: &mut Ctx) {
+        let Some(relay) = self.book.take_relay(addr) else {
+            return;
+        };
+        let Some(r) = self.peers.get_mut(&relay).filter(|r| r.is_active()) else {
+            return;
+        };
+        let id = r.ext.as_ref().map_or(0, |e| e.ut_holepunch);
+        if id != 0 {
+            log::debug!("{}: asking {} to introduce us to {addr}", self.hash, r.addr);
+            let message = Holepunch::Rendezvous(addr).write();
+            r.send(&Message::Extended(id, message), ctx.out);
+        }
+    }
+
+    /// A peer asks us to introduce it to one we're connected to: both are told to
+    /// connect to the other.
+    fn introduce(&mut self, asker: ConnId, target: SocketAddr, ctx: &mut Ctx) {
+        let Some(a) = self.peers.get(&asker) else {
+            return;
+        };
+        let asker_addr = a.listen_addr().unwrap_or(a.addr);
+        let found = self
+            .peers
+            .values()
+            .find(|p| p.is_active() && p.listen_addr() == Some(target))
+            .map(|p| (p.conn, p.ext.as_ref().map_or(0, |e| e.ut_holepunch)));
+        let refusal = match found {
+            _ if target == asker_addr || target == a.addr => Refusal::NoSelf,
+            None => Refusal::NotConnected,
+            Some((_, 0)) => Refusal::NoSupport,
+            Some((other, id)) => {
+                if let Some(p) = self.peers.get_mut(&other) {
+                    let message = Holepunch::Connect(asker_addr).write();
+                    p.send(&Message::Extended(id, message), ctx.out);
+                }
+                self.reply_holepunch(asker, Holepunch::Connect(target), ctx);
+                return;
+            }
+        };
+        self.reply_holepunch(asker, Holepunch::Error(target, refusal), ctx);
+    }
+
+    fn reply_holepunch(&mut self, conn: ConnId, message: Holepunch, ctx: &mut Ctx) {
+        if let Some(p) = self.peers.get_mut(&conn) {
+            let id = p.ext.as_ref().map_or(0, |e| e.ut_holepunch);
+            if id != 0 {
+                p.send(&Message::Extended(id, message.write()), ctx.out);
+            }
+        }
+    }
+
+    pub fn expects(&self, addr: SocketAddr, now: Time) -> bool {
+        self.punching
+            .get(&addr)
+            .is_some_and(|at| now.since(*at) < PUNCH_WINDOW)
     }
 
     pub fn good_peers(&self, max: usize) -> Vec<SocketAddr> {
@@ -900,6 +968,20 @@ impl Torrent {
         ctx: &mut Ctx,
     ) -> Result<(), &'static str> {
         match id {
+            UT_HOLEPUNCH if !self.private => {
+                match Holepunch::parse(payload).ok_or("bad holepunch message")? {
+                    Holepunch::Rendezvous(target) => self.introduce(conn, target, ctx),
+                    Holepunch::Connect(addr) => {
+                        log::debug!("{}: introduced to {addr}", self.hash);
+                        self.punching.insert(addr, ctx.now);
+                        self.book.punch(addr);
+                        self.dial(ctx);
+                    }
+                    Holepunch::Error(addr, why) => {
+                        log::debug!("{}: no introduction to {addr}: {why:?}", self.hash);
+                    }
+                }
+            }
             LT_DONTHAVE => {
                 let piece = <[u8; 4]>::try_from(payload).map_err(|_| "bad donthave message")?;
                 let piece = u32::from_be_bytes(piece);
@@ -955,10 +1037,18 @@ impl Torrent {
             }
             UT_PEX if !self.private => {
                 if let Ok(added) = pex::added(payload) {
+                    let relay = self
+                        .peers
+                        .get(&conn)
+                        .filter(|p| p.ext.as_ref().is_some_and(|e| e.ut_holepunch != 0))
+                        .map(|p| p.conn);
                     for (addr, flags) in added {
                         if addr.is_ipv4() || ctx.config.ipv6 {
                             self.book
                                 .add(addr, Origin::Pex, flags & pex::FLAG_SEED != 0);
+                            if let Some(relay) = relay {
+                                self.book.set_relay(addr, relay);
+                            }
                         }
                     }
                     self.dial(ctx);
@@ -2159,6 +2249,7 @@ impl Torrent {
         self.assign(ctx);
         self.report_waits(now);
         self.report_verdicts(now, ctx.out);
+        self.punching.retain(|_, at| now.since(*at) < PUNCH_WINDOW);
         self.recheck_kept(ctx);
         if let Some(k) = &mut self.keep
             && k.check(&self.cached)

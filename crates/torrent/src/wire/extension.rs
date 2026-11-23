@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub(crate) const UT_METADATA: u8 = 1;
 pub(crate) const UT_PEX: u8 = 2;
 pub(crate) const LT_DONTHAVE: u8 = 3;
+pub(crate) const UT_HOLEPUNCH: u8 = 4;
 
 /// A peer's BEP 10 handshake: its ids for each extension (0 = not spoken) and the rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,13 +64,16 @@ impl ExtHandshake {
         })
     }
 
-    /// A private torrent's leaves out peer exchange.
+    /// A private torrent's leaves out peer exchange and hole punching.
     pub fn ours(ours: Ours<'_>) -> Vec<u8> {
         let mut out = Vec::with_capacity(112);
         bencode::write_dict(&mut out, |d| {
             d.dict("m", |m| {
-                m.int("lt_donthave", LT_DONTHAVE as i64)
-                    .int("ut_metadata", UT_METADATA as i64);
+                m.int("lt_donthave", LT_DONTHAVE as i64);
+                if !ours.private {
+                    m.int("ut_holepunch", UT_HOLEPUNCH as i64);
+                }
+                m.int("ut_metadata", UT_METADATA as i64);
                 if !ours.private {
                     m.int("ut_pex", UT_PEX as i64);
                 }
