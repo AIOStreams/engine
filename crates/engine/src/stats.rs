@@ -16,6 +16,10 @@ pub(crate) fn from_status(s: &StreamStatus) -> Stats {
         Some(Phase::GettingDetails) => (held, Some(Waiting::Details)),
         Some(Phase::Choked) => (held, Some(Waiting::Sending)),
         Some(Phase::Buffering) => (held, Some(Waiting::Data)),
+        // Nothing waits on a read before the player's first, so the start is still downloading.
+        Some(Phase::Streaming | Phase::Struggling) if !s.started => {
+            (State::Starting, Some(Waiting::Data))
+        }
         Some(Phase::Streaming) => (State::Streaming, None),
         Some(Phase::Struggling) => (State::Struggling, None),
         Some(Phase::Failed(_)) => (State::Failed, None),
