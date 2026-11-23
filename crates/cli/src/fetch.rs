@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const READ_SIZE: usize = 4 << 20;
+/// A paced read blocked longer than this counts as a stall a player would show.
+const STALL: Duration = Duration::from_millis(250);
 const MARKS: [u64; 10] = [
     1,
     1 << 20,
@@ -108,16 +110,21 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut reader = stream.reader()?;
     let (progress, offsets) = channel();
     let read_start = Instant::now();
-    let reading = thread::spawn(move || -> std::io::Result<u64> {
+    let reading = thread::spawn(move || -> std::io::Result<(u64, Stalls)> {
         let mut offset = 0u64;
         let mut first = None;
+        let mut stalls = Stalls::default();
         while offset < want {
             let max = if rate.is_some() {
                 READ_SIZE / 8
             } else {
                 READ_SIZE
             };
+            let asked = Instant::now();
             let chunks = reader.read(offset, max)?;
+            if first.is_some() {
+                stalls.add(asked.elapsed());
+            }
             if chunks.is_empty() {
                 break;
             }
@@ -131,7 +138,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        Ok(offset)
+        Ok((offset, stalls))
     });
 
     let mut marks = MARKS.into_iter().filter(|m| *m <= want).peekable();
@@ -173,8 +180,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             last_offset = offset;
         }
     }
-    let read = reading.join().map_err(|_| "reader panicked")??;
+    let (read, stalls) = reading.join().map_err(|_| "reader panicked")??;
     let secs = read_start.elapsed().as_secs_f64();
+    if rate.is_some() {
+        println!(
+            "\nfell behind {:.1} s, {} stalls (longest {:.1} s)",
+            stalls.total.as_secs_f64(),
+            stalls.count,
+            stalls.longest.as_secs_f64()
+        );
+    }
     let stats = engine.stats(hash)?.unwrap_or_default();
     println!(
         "\nread {:.1} MiB in {:.2} s ({:.1} MiB/s after the request) | peers known {} connected {} unchoked {} seeds {} | downloaded {:.1} MiB wasted {:.2} MiB verified {:.1} MiB hash fails {} | memory {:.1} MiB",
@@ -195,4 +210,23 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("{u}");
     }
     Ok(())
+}
+
+/// Time paced reads spent blocked after the first byte: how far a player
+/// reading at the bitrate with no buffer of its own would fall behind.
+#[derive(Default)]
+struct Stalls {
+    total: Duration,
+    count: u32,
+    longest: Duration,
+}
+
+impl Stalls {
+    fn add(&mut self, waited: Duration) {
+        self.total += waited;
+        if waited >= STALL {
+            self.count += 1;
+            self.longest = self.longest.max(waited);
+        }
+    }
 }
