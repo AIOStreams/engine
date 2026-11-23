@@ -2,6 +2,7 @@ use super::status::Verdict;
 use crate::id::{ReaderId, StreamId};
 use crate::{FileChoice, Metainfo, Time};
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// Bytes a second assumed for a file whose bitrate isn't given.
 const DEFAULT_BITRATE: u64 = 2_500_000;
@@ -55,6 +56,8 @@ pub(crate) struct Want {
     pub piece: u32,
     pub urgent: bool,
     pub reverse: bool,
+    /// How soon a reader reaches it at the stream's bitrate.
+    pub due: Duration,
 }
 
 impl Stream {
@@ -120,19 +123,22 @@ pub(crate) fn wanted(
 ) -> Vec<Want> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |start: u64, end: u64, urgent: bool, reverse: bool| {
-        let range = meta.pieces_in(start, end);
+    let mut push = |range: Range, from: u64, rate: u64, urgent: bool, reverse: bool| {
+        let pieces = meta.pieces_in(range.0, range.1);
         let pieces: Box<dyn Iterator<Item = u32>> = if reverse {
-            Box::new(range.rev())
+            Box::new(pieces.rev())
         } else {
-            Box::new(range)
+            Box::new(pieces)
         };
         for piece in pieces {
             if needs(piece) && seen.insert(piece) {
+                let ahead = meta.piece_offset(piece).saturating_sub(from);
+                let due = Duration::from_secs_f64(ahead as f64 / rate as f64);
                 out.push(Want {
                     piece,
                     urgent,
                     reverse,
+                    due,
                 });
             }
         }
@@ -141,34 +147,29 @@ pub(crate) fn wanted(
     for s in streams {
         let Some(f) = s.file else { continue };
         let urgent = s.urgent_bytes();
-        let positions = s.positions();
-        for (i, pos) in positions.iter().enumerate() {
-            let pos = (*pos).min(f.length);
-            push(
-                f.offset + pos,
-                f.offset + (pos + urgent).min(f.length),
-                true,
-                false,
-            );
+        let rate = s.bitrate();
+        for (i, pos) in s.positions().into_iter().enumerate() {
+            let at = f.offset + pos.min(f.length);
+            let end = f.offset + (pos + urgent).min(f.length);
+            push((at, end), at, rate, true, false);
             if i == 0 {
                 if !s.tail_done
                     && let Some((start, end)) = s.tail_range()
                 {
-                    push(start, end, true, true);
+                    push((start, end), start, rate, true, true);
                 }
                 let window = s.read_ahead_bytes(budget / streams.len().max(1) as u64);
-                ahead.push((
-                    f.offset + pos + urgent,
-                    f.offset + (pos + window).min(f.length),
-                ));
+                ahead.push(((end, f.offset + (pos + window).min(f.length)), at, rate));
             }
         }
     }
-    for (start, end) in ahead {
-        push(start, end, false, false);
+    for (range, from, rate) in ahead {
+        push(range, from, rate, false, false);
     }
     out
 }
+
+type Range = (u64, u64);
 
 #[cfg(test)]
 mod tests {

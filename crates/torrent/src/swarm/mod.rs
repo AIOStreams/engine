@@ -31,7 +31,7 @@ const SILENCE: Duration = Duration::from_secs(180);
 const PAYLOAD_STALL: Duration = Duration::from_secs(20);
 /// A raced peer may take a block over from a writer that started this long ago.
 const TAKE_OVER: Duration = Duration::from_secs(2);
-const WAIT_REPORT: Duration = Duration::from_secs(2);
+const WAIT_REPORT: Duration = Duration::from_secs(1);
 const SCRATCH: usize = 2 * BLOCK as usize;
 /// A reader waiting this long means the swarm needs widening.
 const WAITING: Duration = Duration::from_secs(1);
@@ -556,15 +556,10 @@ impl Torrent {
             }
             Message::Reject(b) => {
                 let index = b.offset / BLOCK;
-                if let Some(i) = p
-                    .inflight
-                    .iter()
-                    .position(|r| r.piece == b.piece && r.block == index)
+                if p.unqueue(b.piece, index).is_some()
+                    && let Some(pieces) = pieces.as_mut()
                 {
-                    p.inflight.remove(i);
-                    if let Some(pieces) = pieces.as_mut() {
-                        pieces.release(b.piece, index, conn);
-                    }
+                    pieces.release(b.piece, index, conn);
                 }
             }
             Message::Port(port) => {
@@ -875,12 +870,7 @@ impl Torrent {
         let writing = p.writing.take();
         let copy = p.copy.take();
         let index = block.offset / BLOCK;
-        let asked_at = p
-            .inflight
-            .iter()
-            .position(|r| r.piece == block.piece && r.block == index)
-            .and_then(|i| p.inflight.remove(i))
-            .map(|r| r.at);
+        let asked_at = p.unqueue(block.piece, index).map(|r| r.at);
         p.block_arrived(block.length, asked_at, ctx.now);
         stats.downloaded += block.length as u64;
         if let (Some((piece, index, copy)), Some(pieces)) = (copy, pieces.as_mut()) {
@@ -903,12 +893,8 @@ impl Torrent {
         };
         for other in cancel {
             if let Some(q) = peers.get_mut(&other)
-                && let Some(i) = q
-                    .inflight
-                    .iter()
-                    .position(|r| r.piece == block.piece && r.block == index)
+                && q.unqueue(block.piece, index).is_some()
             {
-                q.inflight.remove(i);
                 q.send(&Message::Cancel(block), ctx.out);
             }
         }
@@ -1360,27 +1346,46 @@ impl Torrent {
                 _ if pieces.have.get(piece) => format!("held: {}", self.store.contains(piece)),
                 None => "not started".to_string(),
                 Some(p) => {
-                    let asked: Vec<String> = p
+                    let index = ((at - meta.piece_offset(piece)) / BLOCK as u64) as usize;
+                    let here = p.blocks.get(index).map_or("?".into(), |b| {
+                        format!(
+                            "{}{}{}",
+                            if b.received() { "received" } else { "open" },
+                            if b.confirmed { " confirmed" } else { "" },
+                            if b.confirming.is_some() {
+                                " confirming"
+                            } else {
+                                ""
+                            },
+                        )
+                    });
+                    let open: Vec<String> = p
                         .blocks
                         .iter()
-                        .filter(|b| !b.received())
-                        .map(|b| {
+                        .enumerate()
+                        .filter(|(_, b)| !b.received())
+                        .take(4)
+                        .map(|(i, b)| {
+                            let askers: Vec<String> = b
+                                .asked
+                                .iter()
+                                .flatten()
+                                .chain(b.writer.iter())
+                                .map(|c| describe_asker(&self.peers, *c, piece, i as u32, now))
+                                .collect();
+                            let busy = [b.asked[0], b.asked[1], b.writer];
+                            let racer = schedule::racer(&self.peers, piece, &busy, now)
+                                .map_or("none".into(), |(c, eta)| format!("{} in {eta:.2}s", c.0));
                             format!(
-                                "{}{}@{}ms",
-                                b.askers(),
-                                if b.writer.is_some() { "w" } else { "" },
+                                "#{i} {}ms {askers:?} racer {racer}",
                                 now.since(b.at).as_millis()
                             )
                         })
-                        .take(6)
                         .collect();
                     format!(
-                        "hashing {} free {} received {}/{} open {:?}",
-                        p.hashing,
-                        p.free,
+                        "block {index} {here}, received {}/{} open {open:?}",
                         p.received,
                         p.blocks.len(),
-                        asked
                     )
                 }
             };
@@ -1455,6 +1460,33 @@ impl Torrent {
         }
         Some((pos, at.min(end) - (f.offset + pos)))
     }
+}
+
+fn describe_asker(
+    peers: &IdMap<ConnId, Peer>,
+    conn: ConnId,
+    piece: u32,
+    block: u32,
+    now: Time,
+) -> String {
+    let Some(p) = peers.get(&conn) else {
+        return format!("{} gone", conn.0);
+    };
+    let place = p
+        .queued(piece, block)
+        .map_or("unqueued".into(), |q| format!("{q}/{}", p.inflight.len()));
+    let eta = schedule::asked_eta(peers, conn, piece, block, now);
+    format!(
+        "{} {:.0}KiB/s at {place} eta {eta:.2}s quiet {}ms{}",
+        conn.0,
+        p.rate.get() / 1024.0,
+        now.since(p.last_block).as_millis(),
+        if p.writing == Some((piece, block)) {
+            " writing"
+        } else {
+            ""
+        },
+    )
 }
 
 fn wait(waiters: &mut Vec<Waiter>, reader: ReaderId, at: Option<u64>, now: Time) {

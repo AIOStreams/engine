@@ -31,6 +31,12 @@ const PROVEN_SHARE: f64 = 0.25;
 const PROVEN_RATE: f64 = 256.0 * 1024.0;
 const SLOW_START: u32 = 16;
 const MIN_PIPELINE: u32 = 8;
+/// Seconds of its rate read-ahead may keep queued at a peer near us.
+const AHEAD_SECS: f64 = 0.5;
+/// Round trip assumed, in seconds, for a peer that has sent no block yet.
+const QUIET_RTT: f64 = 0.5;
+/// A request this much older than one already served was skipped.
+const SKIPPED: Duration = Duration::from_millis(500);
 
 /// One connection and what we know of the peer behind it.
 pub(crate) struct Peer {
@@ -57,6 +63,8 @@ pub(crate) struct Peer {
     pub rate: Rate,
     pub rtt: Option<Duration>,
     pub last_block: Time,
+    /// When the latest-made request it has served was made.
+    served: Time,
     pub last_recv: Time,
     pub last_send: Time,
     pub snubbed: bool,
@@ -93,6 +101,7 @@ impl Peer {
             rate: Rate::default(),
             rtt: None,
             last_block: now,
+            served: Time::ZERO,
             last_recv: now,
             last_send: now,
             snubbed: false,
@@ -165,23 +174,87 @@ impl Peer {
         rate >= PROVEN_RATE || (rate > 32768.0 && rate >= best * PROVEN_SHARE)
     }
 
-    /// Seconds until a block asked for now would arrive, with `prior` as the rate of an unmeasured peer.
-    pub fn eta(&self, prior: f64) -> f64 {
-        let rate = if self.rate.get() > 1024.0 {
+    /// Seconds until the request `ahead` places back in its queue arrives, `prior` standing
+    /// in for an unmeasured rate. Infinite once it has gone quiet or skipped that request.
+    pub fn eta(&self, ahead: usize, prior: f64, now: Time) -> f64 {
+        if self.quiet(prior, now) {
+            return f64::INFINITY;
+        }
+        if let Some(r) = self.inflight.get(ahead)
+            && r.at + SKIPPED < self.served
+        {
+            return f64::INFINITY;
+        }
+        self.serve_time(ahead, prior)
+    }
+
+    /// Seconds to send `ahead` blocks and then one more, at the rate it has shown.
+    pub fn serve_time(&self, ahead: usize, prior: f64) -> f64 {
+        (ahead + 1) as f64 * BLOCK as f64 / self.rate_or(prior)
+            + self.rtt.map_or(0.1, |r| r.as_secs_f64() / 2.0)
+    }
+
+    /// Has gone silent on the requests it holds.
+    pub fn quiet(&self, prior: f64, now: Time) -> bool {
+        self.inflight
+            .front()
+            .is_some_and(|r| self.silent_since(r.at, prior, now))
+    }
+
+    /// Has sent no block since `at` for well past its usual interval.
+    pub fn silent_since(&self, at: Time, prior: f64, now: Time) -> bool {
+        let silent = now.since(self.last_block.max(at)).as_secs_f64();
+        let rtt = self
+            .rtt
+            .map_or(QUIET_RTT, |r| r.as_secs_f64().min(QUIET_RTT * 4.0));
+        silent > (3.0 * BLOCK as f64 / self.rate_or(prior)).max(1.0) + rtt
+    }
+
+    pub fn rate_or(&self, prior: f64) -> f64 {
+        if self.rate.get() > 1024.0 {
             self.rate.get()
         } else {
             prior
-        };
-        let queued = (self.inflight.len() as u64 + 1) * BLOCK as u64;
-        queued as f64 / rate + self.rtt.map_or(0.1, |r| r.as_secs_f64() / 2.0)
+        }
     }
 
-    /// Sizes the pipeline to a second of its measured rate.
+    /// Where the request for a block sits in its queue.
+    pub fn queued(&self, piece: u32, block: u32) -> Option<usize> {
+        self.inflight
+            .iter()
+            .position(|r| r.piece == piece && r.block == block)
+    }
+
+    pub fn unqueue(&mut self, piece: u32, block: u32) -> Option<Inflight> {
+        let i = self.queued(piece, block)?;
+        self.inflight.remove(i)
+    }
+
+    /// Sizes the pipeline to a second of its measured rate, or two round trips when longer.
     pub fn resize_pipeline(&mut self) {
         if self.rate.get() > 0.0 {
-            let second = (self.rate.get() / BLOCK as f64).ceil() as u32;
-            self.cap = second.max(MIN_PIPELINE).min(self.reqq());
+            let secs = self.rtt_secs().map_or(1.0, |r| (2.0 * r).max(1.0));
+            let blocks = (self.rate.get() * secs / BLOCK as f64).ceil() as u32;
+            self.cap = blocks.max(MIN_PIPELINE).min(self.reqq());
         }
+    }
+
+    /// Room for blocks no reader is close to; the rest of the pipeline is kept for urgent ones.
+    pub fn ahead_room(&self) -> u32 {
+        let cap = match self.rtt_secs() {
+            Some(rtt) if self.rate.get() > 0.0 => {
+                let secs = (1.5 * rtt).max(AHEAD_SECS);
+                ((self.rate.get() * secs / BLOCK as f64).ceil() as u32).min(self.cap)
+            }
+            _ => self.cap / 2,
+        };
+        cap.max(MIN_PIPELINE / 2)
+            .min(self.cap)
+            .saturating_sub(self.inflight.len() as u32)
+    }
+
+    fn rtt_secs(&self) -> Option<f64> {
+        self.rtt.map(|r| r.as_secs_f64())
     }
 
     /// A block arrived: before the rate is known, each one widens the pipeline by one.
@@ -197,6 +270,7 @@ impl Peer {
             if self.rtt.is_none_or(|r| took < r) {
                 self.rtt = Some(took);
             }
+            self.served = self.served.max(at);
         }
     }
 }

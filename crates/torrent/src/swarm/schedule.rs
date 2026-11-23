@@ -1,7 +1,7 @@
 //! Which block goes to which peer.
 
 use super::demand::Want;
-use super::pieces::Pieces;
+use super::pieces::{Block, Pieces};
 use crate::Time;
 use crate::action::Outbox;
 use crate::id::{ConnId, IdMap};
@@ -11,15 +11,15 @@ use std::time::Duration;
 
 /// Rate assumed for a peer not yet measured.
 const PRIOR_RATE: f64 = 128.0 * 1024.0;
-/// A block outstanding this long from a trusted peer is asked of another too.
-const RACE_TRUSTED: Duration = Duration::from_millis(1000);
-const RACE_TRUSTED_START: Duration = Duration::from_millis(600);
-const RACE_UNTRUSTED: Duration = Duration::from_millis(300);
 /// Blocks at the very start of the head and tail are raced at once.
 const RACE_AT_ONCE: u32 = 16;
 const MAX_RACES: usize = 64;
-/// Extra requests a peer may take beyond its pipeline to win a race.
-const RACE_SLACK: u32 = 4;
+/// A block asked for this recently isn't raced yet.
+const RACE_FLOOR: Duration = Duration::from_millis(100);
+/// Seconds sooner another peer must deliver a late block to be asked for it too.
+const RACE_GAIN: f64 = 0.25;
+/// Only blocks a reader reaches this soon get a second copy to confirm them.
+const CONFIRM_HORIZON: Duration = Duration::from_millis(1500);
 /// A peer that has sent nothing for this long since it was asked loses its requests.
 const STALL: Duration = Duration::from_secs(15);
 const MIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,6 +27,8 @@ const MIN_TIMEOUT: Duration = Duration::from_secs(10);
 struct Candidate {
     conn: ConnId,
     room: u32,
+    /// Room for blocks that aren't urgent.
+    ahead: u32,
     queued: u32,
     rate: f64,
     latency: f64,
@@ -40,7 +42,7 @@ pub(crate) fn best_rate(peers: &IdMap<ConnId, Peer>) -> f64 {
 
 /// Fills free pipeline room in want order. Urgent blocks go to whoever would
 /// deliver them first among peers with a proven rate; the rest go to whoever
-/// has room, keeping pieces with one peer where it can.
+/// has room left beside what urgent blocks keep, holding pieces with one peer where it can.
 pub(crate) fn assign(
     peers: &mut IdMap<ConnId, Peer>,
     pieces: &mut Pieces,
@@ -56,18 +58,16 @@ pub(crate) fn assign(
         .map(|p| Candidate {
             conn: p.conn,
             room: p.room(),
+            ahead: p.ahead_room(),
             queued: p.inflight.len() as u32,
-            rate: if p.rate.get() > 1024.0 {
-                p.rate.get()
-            } else {
-                PRIOR_RATE
-            },
+            rate: p.rate_or(PRIOR_RATE),
             latency: p.rtt.map_or(0.1, |r| r.as_secs_f64() / 2.0),
             proven: p.proven(best),
             seed: p.holdings.is_seed(count),
         })
         .collect();
     let mut open = cands.len();
+    let mut open_ahead = cands.iter().filter(|c| c.ahead > 0).count();
     if open == 0 {
         return;
     }
@@ -76,30 +76,17 @@ pub(crate) fn assign(
         .filter(|p| p.can_request() && p.proven(best))
         .count();
     for want in wants {
+        if !want.urgent && open_ahead == 0 {
+            break;
+        }
         if pieces.free_blocks(want.piece) == 0 {
             continue;
         }
         let owner = pieces.partial(want.piece).and_then(|p| p.owner);
         loop {
-            let mut pick = None;
-            let mut pick_eta = f64::MAX;
-            for (i, c) in cands.iter().enumerate() {
-                if c.room == 0 || (want.urgent && proven >= 2 && !c.proven) {
-                    continue;
-                }
-                if !c.seed && !peers[&c.conn].has(want.piece) {
-                    continue;
-                }
-                let mut eta = (c.queued + 1) as f64 * BLOCK as f64 / c.rate + c.latency;
-                if !want.urgent && owner == Some(c.conn) {
-                    eta *= 0.5;
-                }
-                if eta < pick_eta {
-                    pick = Some(i);
-                    pick_eta = eta;
-                }
-            }
-            let Some(i) = pick else { break };
+            let Some(i) = soonest(&cands, peers, want, owner, proven) else {
+                break;
+            };
             let c = &mut cands[i];
             let Some(block) = pieces.ask(want.piece, c.conn, want.reverse, now) else {
                 break;
@@ -123,7 +110,12 @@ pub(crate) fn assign(
             if c.room == 0 {
                 open -= 1;
             }
-            if open == 0 || pieces.free_blocks(want.piece) == 0 {
+            if c.ahead > 0 && (c.ahead == 1 || c.room == 0) {
+                open_ahead -= 1;
+            }
+            c.ahead = c.ahead.saturating_sub(1).min(c.room);
+            if open == 0 || (!want.urgent && open_ahead == 0) || pieces.free_blocks(want.piece) == 0
+            {
                 break;
             }
         }
@@ -131,6 +123,35 @@ pub(crate) fn assign(
             break;
         }
     }
+}
+
+fn soonest(
+    cands: &[Candidate],
+    peers: &IdMap<ConnId, Peer>,
+    want: &Want,
+    owner: Option<ConnId>,
+    proven: usize,
+) -> Option<usize> {
+    let mut pick = None;
+    let mut pick_eta = f64::MAX;
+    for (i, c) in cands.iter().enumerate() {
+        let room = if want.urgent { c.room } else { c.ahead };
+        if room == 0 || (want.urgent && proven >= 2 && !c.proven) {
+            continue;
+        }
+        if !c.seed && !peers[&c.conn].has(want.piece) {
+            continue;
+        }
+        let mut eta = (c.queued + 1) as f64 * BLOCK as f64 / c.rate + c.latency;
+        if !want.urgent && owner == Some(c.conn) {
+            eta *= 0.5;
+        }
+        if eta < pick_eta {
+            pick = Some(i);
+            pick_eta = eta;
+        }
+    }
+    pick
 }
 
 fn request(peer: &mut Peer, pieces: &Pieces, piece: u32, block: u32, now: Time, out: &mut Outbox) {
@@ -150,8 +171,20 @@ fn request(peer: &mut Peer, pieces: &Pieces, piece: u32, block: u32, now: Time, 
     );
 }
 
-/// Asks a second, faster peer for urgent blocks whose holder is late and, when
-/// `confirm` is set, for a second copy of urgent blocks no trusted peer sent.
+/// A block to ask one more peer for.
+struct Late {
+    block: u32,
+    /// Seconds until the peers asked would deliver it.
+    eta: f64,
+    /// Whose request makes room when two are asked already.
+    drop: Option<ConnId>,
+    /// Peers that hold it or a copy of it already.
+    busy: [Option<ConnId>; 3],
+}
+
+/// Asks another peer for urgent blocks the peers asked won't deliver before a
+/// reader reaches them, when it would deliver them clearly sooner, and, when
+/// `confirm` is set, for a second copy of soon-due blocks no trusted peer sent.
 /// `starting` is set until the stream's first bytes have arrived.
 pub(crate) fn race(
     peers: &mut IdMap<ConnId, Peer>,
@@ -162,11 +195,6 @@ pub(crate) fn race(
     now: Time,
     out: &mut Outbox,
 ) {
-    let best = best_rate(peers);
-    let proven = peers
-        .values()
-        .filter(|p| p.can_request() && p.proven(best))
-        .count();
     let mut races = 0;
     let mut first_urgent = true;
     for want in wants.iter().filter(|w| w.urgent) {
@@ -178,73 +206,80 @@ pub(crate) fn race(
         if partial.hashing {
             continue;
         }
-        let late: Vec<(u32, ConnId)> = partial
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                !b.received() && b.askers() < 2 && (b.writer.is_some() || b.askers() == 1)
-            })
-            .filter_map(|(i, b)| {
-                let holder = b.writer.or(b.asked[0])?;
-                let trusted = peers.get(&holder).is_some_and(|p| p.proven(best));
-                let position = if partial.reverse {
-                    partial.blocks.len() - 1 - i
-                } else {
-                    i
-                } as u32;
-                let limit = if at_start && position < RACE_AT_ONCE {
-                    Duration::ZERO
-                } else if !trusted {
-                    RACE_UNTRUSTED
-                } else if starting {
-                    RACE_TRUSTED_START
-                } else {
-                    RACE_TRUSTED
-                };
-                (now.since(b.at) >= limit).then_some((i as u32, holder))
-            })
-            .collect();
-        let unconfirmed: Vec<(u32, ConnId)> = if confirm {
-            partial
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| !b.confirmed && !b.disputed && b.confirming.is_none())
-                .filter_map(|(i, b)| Some((i as u32, b.from?)))
-                .filter(|(_, from)| !peers.get(from).is_some_and(Peer::trusted))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let asks = late
-            .into_iter()
-            .map(|(block, holder)| (block, holder, false));
-        let asks = asks.chain(
-            unconfirmed
-                .into_iter()
-                .map(|(block, from)| (block, from, true)),
-        );
-        for (block, holder, second_copy) in asks {
-            let other = peers
-                .values()
-                .filter(|p| p.conn != holder && p.can_request() && p.has(want.piece))
-                .filter(|p| p.inflight.len() < (p.cap + RACE_SLACK) as usize)
-                .filter(|p| proven == 0 || p.proven(best))
-                .min_by(|a, b| a.eta(PRIOR_RATE).total_cmp(&b.eta(PRIOR_RATE)))
-                .map(|p| p.conn);
-            let Some(other) = other else { continue };
-            let asked = if second_copy {
-                pieces.confirm(want.piece, block, other)
+        let due = want.due.as_secs_f64();
+        let mut asks: Vec<(Late, bool)> = Vec::new();
+        for (i, b) in partial.blocks.iter().enumerate() {
+            if b.received() {
+                if confirm
+                    && want.due < CONFIRM_HORIZON
+                    && !b.confirmed
+                    && !b.disputed
+                    && b.confirming.is_none()
+                    && let Some(from) = b.from
+                    && !peers.get(&from).is_some_and(Peer::trusted)
+                {
+                    let busy = [Some(from), None, None];
+                    let block = i as u32;
+                    asks.push((
+                        Late {
+                            block,
+                            eta: f64::INFINITY,
+                            drop: None,
+                            busy,
+                        },
+                        true,
+                    ));
+                }
+                continue;
+            }
+            if b.writer.is_none() && b.askers() == 0 {
+                continue;
+            }
+            let position = if partial.reverse {
+                partial.blocks.len() - 1 - i
             } else {
-                pieces.race(want.piece, block, other)
+                i
+            } as u32;
+            let at_once = at_start && position < RACE_AT_ONCE && b.askers() < 2;
+            if !at_once && now.since(b.at) < RACE_FLOOR {
+                continue;
+            }
+            let block = i as u32;
+            let eta = arrival(peers, b, want.piece, block, now);
+            if !at_once && eta <= due {
+                continue;
+            }
+            let drop = (b.askers() == 2).then(|| slowest(peers, b, want.piece, block, now));
+            let busy = [b.asked[0], b.asked[1], b.writer];
+            asks.push((
+                Late {
+                    block,
+                    eta: if at_once { f64::INFINITY } else { eta },
+                    drop: drop.flatten(),
+                    busy,
+                },
+                false,
+            ));
+        }
+        for (late, second_copy) in asks {
+            let other = racer(peers, want.piece, &late.busy, now)
+                .filter(|(_, eta)| eta + RACE_GAIN < late.eta)
+                .map(|(conn, _)| conn);
+            let Some(other) = other else { continue };
+            if let Some(slow) = late.drop {
+                cancel(peers, pieces, want.piece, late.block, slow, out);
+            }
+            let asked = if second_copy {
+                pieces.confirm(want.piece, late.block, other)
+            } else {
+                pieces.race(want.piece, late.block, other)
             };
             if asked {
                 request(
                     peers.get_mut(&other).unwrap(),
                     pieces,
                     want.piece,
-                    block,
+                    late.block,
                     now,
                     out,
                 );
@@ -254,6 +289,98 @@ pub(crate) fn race(
                 }
             }
         }
+    }
+}
+
+/// Seconds until the soonest of the block's writer and askers would deliver it.
+fn arrival(peers: &IdMap<ConnId, Peer>, b: &Block, piece: u32, block: u32, now: Time) -> f64 {
+    let writing = b
+        .writer
+        .and_then(|w| peers.get(&w))
+        .filter(|w| !w.silent_since(b.at, PRIOR_RATE, now))
+        .map_or(f64::INFINITY, |w| w.serve_time(0, PRIOR_RATE));
+    b.asked
+        .iter()
+        .flatten()
+        .filter(|c| Some(**c) != b.writer)
+        .map(|c| asked_eta(peers, *c, piece, block, now))
+        .fold(writing, f64::min)
+}
+
+/// The asker, other than one already writing it, that would deliver the block last.
+fn slowest(
+    peers: &IdMap<ConnId, Peer>,
+    b: &Block,
+    piece: u32,
+    block: u32,
+    now: Time,
+) -> Option<ConnId> {
+    b.asked
+        .iter()
+        .flatten()
+        .filter(|c| Some(**c) != b.writer)
+        .map(|c| (*c, asked_eta(peers, *c, piece, block, now)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(c, _)| c)
+}
+
+/// The peer, other than `busy`, that would deliver a new request for
+/// a block of `piece` first, and in how many seconds. Proven peers only, when any are.
+pub(super) fn racer(
+    peers: &IdMap<ConnId, Peer>,
+    piece: u32,
+    busy: &[Option<ConnId>],
+    now: Time,
+) -> Option<(ConnId, f64)> {
+    let best = best_rate(peers);
+    let any_proven = peers.values().any(|p| p.can_request() && p.proven(best));
+    peers
+        .values()
+        .filter(|p| !busy.contains(&Some(p.conn)))
+        .filter(|p| p.can_request() && p.has(piece))
+        .filter(|p| p.inflight.len() < p.reqq() as usize)
+        .filter(|p| !any_proven || p.proven(best))
+        .map(|p| (p.conn, p.eta(p.inflight.len(), PRIOR_RATE, now)))
+        .filter(|(_, eta)| eta.is_finite())
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Seconds until `conn` would deliver a block it was asked for.
+pub(super) fn asked_eta(
+    peers: &IdMap<ConnId, Peer>,
+    conn: ConnId,
+    piece: u32,
+    block: u32,
+    now: Time,
+) -> f64 {
+    let Some(p) = peers.get(&conn) else {
+        return f64::INFINITY;
+    };
+    p.queued(piece, block)
+        .map_or(f64::INFINITY, |ahead| p.eta(ahead, PRIOR_RATE, now))
+}
+
+fn cancel(
+    peers: &mut IdMap<ConnId, Peer>,
+    pieces: &mut Pieces,
+    piece: u32,
+    block: u32,
+    conn: ConnId,
+    out: &mut Outbox,
+) {
+    pieces.release(piece, block, conn);
+    if let Some(p) = peers.get_mut(&conn)
+        && p.unqueue(piece, block).is_some()
+    {
+        let length = pieces.block_len(piece, block);
+        p.send(
+            &Message::Cancel(BlockRef {
+                piece,
+                offset: block * BLOCK,
+                length,
+            }),
+            out,
+        );
     }
 }
 
