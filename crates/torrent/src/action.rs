@@ -56,6 +56,11 @@ pub enum Event {
         stream: StreamId,
         verdict: Verdict,
     },
+    /// The stream's opening bytes can be read now, so a player opened on it starts
+    /// without waiting for them.
+    Readable {
+        stream: StreamId,
+    },
     /// What trackers said of each torrent a scrape asked about; `None` where none answered.
     Scraped {
         id: u64,

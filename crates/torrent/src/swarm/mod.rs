@@ -554,6 +554,7 @@ impl Torrent {
             p.framer.filled(n);
         }
         self.process(conn, ctx);
+        self.report_readable(ctx);
         self.assign_due = true;
     }
 
@@ -1112,6 +1113,7 @@ impl Torrent {
             }
             self.store.insert(piece, buf);
             self.on_verified(piece, ctx);
+            self.report_readable(ctx);
         } else {
             let sent = pieces.failed(piece);
             self.stats.hash_fails += 1;
@@ -1310,6 +1312,43 @@ impl Torrent {
         self.waiters.retain(|w| !readers.contains(&w.reader));
         self.wants_dirty = true;
         readers
+    }
+
+    /// Whether a read at the start of the stream's file would get bytes now.
+    fn head_ready(&self, s: &Stream) -> bool {
+        let (Some(f), Some(meta)) = (s.file, self.meta.as_ref()) else {
+            return false;
+        };
+        let piece = meta.piece_at(f.offset);
+        if self.store.contains(piece) {
+            return true;
+        }
+        let block = ((f.offset - meta.piece_offset(piece)) / BLOCK as u64) as u32;
+        let peers = &self.peers;
+        let trusted = |c: ConnId| peers.get(&c).is_some_and(Peer::trusted);
+        !s.opts.verified_only
+            && self
+                .pieces
+                .as_ref()
+                .is_some_and(|p| p.readable_run(piece, block, trusted) > 0)
+    }
+
+    /// Sends `Event::Readable` for streams whose opening bytes just became readable.
+    fn report_readable(&mut self, ctx: &mut Ctx) {
+        if self.streams.iter().all(|s| s.readable) {
+            return;
+        }
+        let ready: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|s| !s.readable && self.head_ready(s))
+            .map(|s| s.id)
+            .collect();
+        for s in self.streams.iter_mut().filter(|s| ready.contains(&s.id)) {
+            s.readable = true;
+            log::debug!("{}: stream {} readable", self.hash, s.id.0);
+            ctx.out.emit(Event::Readable { stream: s.id });
+        }
     }
 
     pub fn add_reader(&mut self, stream: StreamId, reader: ReaderId, now: Time) {
@@ -1543,6 +1582,7 @@ impl Torrent {
         self.assign(ctx);
         self.report_waits(now);
         self.report_verdicts(now, ctx.out);
+        self.report_readable(ctx);
     }
 
     /// Drops the slowest peers that have had time to prove themselves, down to the target.
