@@ -32,14 +32,14 @@ impl Session {
         }
     }
 
-    /// Moves what a uTP connection's peer has queued into the connection.
+    /// Moves what a uTP connection's peer has queued into the connection, and sends what
+    /// its window allows of what the connection already holds.
     pub(super) fn flush_utp(&mut self, conn: ConnId, now: Time) {
         let data = self.send_buf(conn).to_vec();
-        if data.is_empty() {
-            return;
-        }
         let n = self.utp.write(conn, &data, now, &mut self.out);
-        self.sent(conn, n, now);
+        if n > 0 {
+            self.sent(conn, n, now);
+        }
     }
 
     /// Whether a connection a torrent is opening goes over uTP.
