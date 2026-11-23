@@ -26,6 +26,8 @@ struct Entry {
     slot: Slot,
     attempts: u8,
     seed: bool,
+    /// It sent pieces that verified.
+    good: bool,
 }
 
 /// Every address heard of for one torrent and which to try next.
@@ -49,6 +51,7 @@ impl PeerBook {
                 slot: Slot::Queued,
                 attempts: 0,
                 seed,
+                good: false,
             },
         );
         if seed || origin == Origin::Hint {
@@ -91,6 +94,19 @@ impl PeerBook {
             self.retries.push(addr);
             Slot::Retry(now + Duration::from_secs(wait))
         };
+    }
+
+    pub fn mark_good(&mut self, addr: SocketAddr) {
+        if let Some(e) = self.entries.get_mut(&addr) {
+            e.good = true;
+        }
+    }
+
+    pub fn good(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.good && e.slot != Slot::Banned)
+            .map(|(addr, _)| *addr)
     }
 
     pub fn ban(&mut self, addr: SocketAddr) {

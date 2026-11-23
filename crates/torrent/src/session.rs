@@ -197,6 +197,17 @@ impl Session {
         id
     }
 
+    /// Up to `max` peers that sent the torrent pieces that verified, the fastest first.
+    pub fn good_peers(&self, hash: InfoHash, max: usize) -> Vec<SocketAddr> {
+        self.torrents
+            .get(&hash)
+            .map_or_else(Vec::new, |t| t.good_peers(max))
+    }
+
+    pub fn torrent_of(&self, stream: StreamId) -> Option<InfoHash> {
+        self.streams.get(&stream).copied()
+    }
+
     pub fn metainfo(&self, hash: InfoHash) -> Option<Arc<Metainfo>> {
         self.torrents.get(&hash)?.metainfo().cloned()
     }

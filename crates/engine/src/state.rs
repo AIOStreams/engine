@@ -1,0 +1,171 @@
+use aiostreams_torrent::InfoHash;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Failures are forgotten after this long, since swarms change.
+const FAILURE_LIFE: Duration = Duration::from_secs(6 * 3600);
+const PLAYED_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(crate) const PEERS_KEPT: usize = 50;
+
+/// How a torrent last went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Played, with the swarm sending this many bytes a second at the end.
+    Played {
+        rate: u64,
+    },
+    /// Played, but running short of data when it closed.
+    Struggled {
+        rate: u64,
+    },
+    NoPeers,
+    NoMetadata,
+    /// The peers found didn't hold what the file needs.
+    Unavailable,
+    BadData,
+}
+
+impl Outcome {
+    fn code(self) -> (&'static str, u64) {
+        match self {
+            Outcome::Played { rate } => ("played", rate),
+            Outcome::Struggled { rate } => ("struggled", rate),
+            Outcome::NoPeers => ("no-peers", 0),
+            Outcome::NoMetadata => ("no-metadata", 0),
+            Outcome::Unavailable => ("unavailable", 0),
+            Outcome::BadData => ("bad-data", 0),
+        }
+    }
+
+    fn parse(code: &str, rate: u64) -> Option<Outcome> {
+        Some(match code {
+            "played" => Outcome::Played { rate },
+            "struggled" => Outcome::Struggled { rate },
+            "no-peers" => Outcome::NoPeers,
+            "no-metadata" => Outcome::NoMetadata,
+            "unavailable" => Outcome::Unavailable,
+            "bad-data" => Outcome::BadData,
+            _ => return None,
+        })
+    }
+
+    fn life(self) -> Duration {
+        match self {
+            Outcome::Played { .. } | Outcome::Struggled { .. } => PLAYED_LIFE,
+            _ => FAILURE_LIFE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LastOutcome {
+    pub outcome: Outcome,
+    pub at: SystemTime,
+}
+
+/// What the engine keeps between runs: each torrent's metainfo, the peers that
+/// sent it good data, and how it last went.
+pub(crate) struct State {
+    dir: PathBuf,
+    outcomes: Mutex<HashMap<InfoHash, LastOutcome>>,
+}
+
+impl State {
+    pub fn open(dir: PathBuf) -> io::Result<State> {
+        fs::create_dir_all(dir.join("metainfo"))?;
+        fs::create_dir_all(dir.join("peers"))?;
+        let outcomes = fs::read_to_string(dir.join("outcomes"))
+            .map(|text| text.lines().filter_map(parse_outcome).collect())
+            .unwrap_or_default();
+        Ok(State {
+            dir,
+            outcomes: Mutex::new(outcomes),
+        })
+    }
+
+    pub fn metainfo_path(&self, hash: InfoHash) -> PathBuf {
+        self.dir.join("metainfo").join(format!("{hash}.torrent"))
+    }
+
+    pub fn metainfo(&self, hash: InfoHash) -> Option<Vec<u8>> {
+        fs::read(self.metainfo_path(hash)).ok()
+    }
+
+    pub fn peers_path(&self, hash: InfoHash) -> PathBuf {
+        self.dir.join("peers").join(hash.to_string())
+    }
+
+    pub fn peers(&self, hash: InfoHash) -> Vec<SocketAddr> {
+        fs::read_to_string(self.peers_path(hash))
+            .map(|text| text.lines().filter_map(|l| l.parse().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn last(&self, hash: InfoHash) -> Option<LastOutcome> {
+        let last = *self.outcomes.lock().unwrap().get(&hash)?;
+        let age = SystemTime::now()
+            .duration_since(last.at)
+            .unwrap_or_default();
+        (age < last.outcome.life()).then_some(last)
+    }
+
+    /// Notes how a torrent went; returns the outcomes file to write.
+    pub fn record(&self, hash: InfoHash, outcome: Outcome) -> (PathBuf, Vec<u8>) {
+        let mut outcomes = self.outcomes.lock().unwrap();
+        let now = SystemTime::now();
+        outcomes.insert(hash, LastOutcome { outcome, at: now });
+        outcomes.retain(|_, o| now.duration_since(o.at).unwrap_or_default() < o.outcome.life());
+        let mut text = String::new();
+        for (hash, o) in outcomes.iter() {
+            let (code, rate) = o.outcome.code();
+            let at =
+                o.at.duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+            text.push_str(&format!("{hash} {at} {code} {rate}\n"));
+        }
+        (self.dir.join("outcomes"), text.into_bytes())
+    }
+}
+
+fn parse_outcome(line: &str) -> Option<(InfoHash, LastOutcome)> {
+    let mut parts = line.split(' ');
+    let hash = parts.next()?.parse().ok()?;
+    let at = UNIX_EPOCH + Duration::from_secs(parts.next()?.parse().ok()?);
+    let code = parts.next()?;
+    let rate = parts.next()?.parse().ok()?;
+    let outcome = Outcome::parse(code, rate)?;
+    Some((hash, LastOutcome { outcome, at }))
+}
+
+/// Writes a file whole: a reader sees the old one or the new one, never part of either.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcomes_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("torrent-state-{}", std::process::id()));
+        let hash = InfoHash::new([7; 20]);
+        let state = State::open(dir.clone()).unwrap();
+        let (path, bytes) = state.record(hash, Outcome::Played { rate: 1234 });
+        write_file(&path, &bytes).unwrap();
+        let again = State::open(dir.clone()).unwrap();
+        assert_eq!(
+            again.last(hash).map(|l| l.outcome),
+            Some(Outcome::Played { rate: 1234 })
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

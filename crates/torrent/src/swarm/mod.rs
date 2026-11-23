@@ -364,11 +364,34 @@ impl Torrent {
             }
         }
         self.fetch.forget(conn);
+        if p.good_pieces > 0 && p.bad_pieces == 0 {
+            self.book.mark_good(p.addr);
+        }
         self.book.ended(p.addr, p.state == State::Active, ctx.now);
         if close {
             ctx.out.act(Action::Close(conn));
         }
         self.dial(ctx);
+    }
+
+    pub fn good_peers(&self, max: usize) -> Vec<SocketAddr> {
+        let mut live: Vec<&Peer> = self
+            .peers
+            .values()
+            .filter(|p| p.good_pieces > 0 && p.bad_pieces == 0)
+            .collect();
+        live.sort_by(|a, b| b.rate.get().total_cmp(&a.rate.get()));
+        let mut out: Vec<SocketAddr> = live.iter().map(|p| p.addr).collect();
+        for addr in self.book.good() {
+            if out.len() >= max {
+                break;
+            }
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        out.truncate(max);
+        out
     }
 
     pub fn remove_all(&mut self, ctx: &mut Ctx) {

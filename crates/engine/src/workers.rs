@@ -1,8 +1,10 @@
+use crate::state;
 use aiostreams_torrent::Chunk;
 use mio::Waker;
 use sha1::{Digest, Sha1};
 use std::io::Read as _;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,6 +17,7 @@ pub(crate) enum Job {
     Resolve { id: u64, host: String, port: u16 },
     Get { id: u64, url: String },
     Hash { id: u64, data: Chunk },
+    Write { path: PathBuf, bytes: Vec<u8> },
 }
 
 pub(crate) enum Done {
@@ -108,6 +111,12 @@ fn work(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, waker: &Waker, agent: 
                 id,
                 result: get(agent, &url),
             },
+            Job::Write { path, bytes } => {
+                if let Err(e) = state::write_file(&path, &bytes) {
+                    log::debug!("could not write {}: {e}", path.display());
+                }
+                continue;
+            }
         };
         if done.send(result).is_err() {
             return;

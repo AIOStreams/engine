@@ -1,8 +1,5 @@
 use aiostreams_stream::Server;
-use aiostreams_torrent_engine::Engine;
-use aiostreams_torrent_engine::torrent::{
-    Config, FileChoice, Profile, Source, StreamFile, StreamOptions,
-};
+use aiostreams_torrent_engine::torrent::{FileChoice, Source, StreamFile, StreamOptions};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -34,7 +31,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Source::parse(&target)?
     };
 
-    let engine = Engine::start(Config::new(Profile::Desktop))?;
+    let engine = crate::start_engine()?;
     let hash = engine.add(source.sources(sources))?;
     let stream = Arc::new(engine.open(hash, choice, StreamOptions::default())?);
     let server = Server::bind(listen)?;

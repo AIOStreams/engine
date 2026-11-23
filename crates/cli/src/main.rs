@@ -4,7 +4,16 @@ mod scrape;
 mod stream;
 mod usage;
 
+use aiostreams_torrent_engine::Engine;
+use aiostreams_torrent_engine::torrent::{Config, Profile};
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// The engine every command runs, keeping state in `TORRENT_STATE` when set.
+fn start_engine() -> std::io::Result<Engine> {
+    let state = std::env::var_os("TORRENT_STATE").map(PathBuf::from);
+    Engine::start_with(Config::new(Profile::Desktop), state)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

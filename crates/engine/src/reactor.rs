@@ -1,13 +1,15 @@
+use crate::state::{Outcome, PEERS_KEPT, State};
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
-    Action, ConnId, Counts, Event, Failure, InfoHash, Read, ReaderId, Session, Source, StreamFile,
-    StreamId, Time,
+    Action, ConnId, Counts, Event, Failure, InfoHash, Phase, Read, ReaderId, Session, Source,
+    StreamFile, StreamId, Time, Verdict,
 };
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
 use std::collections::HashMap;
 use std::io::{ErrorKind, IoSliceMut, Read as _, Write as _};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -36,12 +38,12 @@ pub(crate) enum Command {
     Scrape {
         sources: Vec<Source>,
         within: Duration,
-        reply: SyncSender<Scraped>,
+        reply: SyncSender<ScrapeCounts>,
     },
     Stop,
 }
 
-pub(crate) type Scraped = Vec<(InfoHash, Option<Counts>)>;
+pub(crate) type ScrapeCounts = Vec<(InfoHash, Option<Counts>)>;
 
 struct Conn {
     id: ConnId,
@@ -65,17 +67,19 @@ pub(crate) struct Reactor {
     pub done: Receiver<Done>,
     pub events: Sender<Event>,
     pub workers: Workers,
+    state: Option<Arc<State>>,
     conns: HashMap<Token, Conn>,
     tokens: HashMap<ConnId, Token>,
     next_token: usize,
     reads: HashMap<ReaderId, PendingRead>,
     file_waits: HashMap<StreamId, Vec<SyncSender<Option<StreamFile>>>>,
-    scrapes: HashMap<u64, SyncSender<Scraped>>,
+    scrapes: HashMap<u64, SyncSender<ScrapeCounts>>,
     again: Vec<Token>,
     datagram: Vec<u8>,
 }
 
 impl Reactor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         poll: Poll,
         session: Session,
@@ -84,6 +88,7 @@ impl Reactor {
         done: Receiver<Done>,
         events: Sender<Event>,
         workers: Workers,
+        state: Option<Arc<State>>,
     ) -> Reactor {
         Reactor {
             poll,
@@ -94,6 +99,7 @@ impl Reactor {
             done,
             events,
             workers,
+            state,
             conns: HashMap::new(),
             tokens: HashMap::new(),
             next_token: FIRST_CONN,
@@ -169,6 +175,7 @@ impl Reactor {
                     self.reads.remove(&reader);
                 }
                 Ok(Command::Close(stream)) => {
+                    self.remember(stream, now);
                     for reader in self.session.close(stream) {
                         if let Some(read) = self.reads.remove(&reader) {
                             let _ = read.reply.send(Read::Failed(Failure::Closed));
@@ -273,6 +280,7 @@ impl Reactor {
                     let _ = reply.send(file.clone());
                 }
             }
+            self.keep(&event);
             if let Event::Scraped { id, counts } = &event
                 && let Some(reply) = self.scrapes.remove(id)
             {
@@ -280,6 +288,66 @@ impl Reactor {
                 continue;
             }
             let _ = self.events.send(event);
+        }
+    }
+
+    /// Notes how a closing stream went and which peers served its torrent well.
+    fn remember(&mut self, stream: StreamId, now: Time) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let (Some(hash), Some(status)) = (
+            self.session.torrent_of(stream),
+            self.session.status(stream, now),
+        ) else {
+            return;
+        };
+        let rate = status.down_rate as u64;
+        let outcome = match (status.started, status.phase, status.verdict) {
+            (true, Some(Phase::Struggling), _) => Some(Outcome::Struggled { rate }),
+            (true, _, _) => Some(Outcome::Played { rate }),
+            (false, _, Some(Verdict::NoPeers)) => Some(Outcome::NoPeers),
+            (false, _, Some(Verdict::NoMetadata)) => Some(Outcome::NoMetadata),
+            (false, _, Some(Verdict::Unavailable)) => Some(Outcome::Unavailable),
+            (false, _, None) => None,
+        };
+        if let Some(outcome) = outcome {
+            let (path, bytes) = state.record(hash, outcome);
+            self.workers.run(Job::Write { path, bytes });
+        }
+        let peers = self.session.good_peers(hash, PEERS_KEPT);
+        if !peers.is_empty() {
+            let text: String = peers.iter().map(|p| format!("{p}\n")).collect();
+            let path = state.peers_path(hash);
+            self.workers.run(Job::Write {
+                path,
+                bytes: text.into_bytes(),
+            });
+        }
+    }
+
+    /// Saves what an event says that is worth having next run.
+    fn keep(&mut self, event: &Event) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        match event {
+            Event::Metadata { torrent, .. } => {
+                let path = state.metainfo_path(*torrent);
+                if let Some(meta) = self.session.metainfo(*torrent)
+                    && !path.exists()
+                {
+                    let bytes = meta.to_torrent();
+                    self.workers.run(Job::Write { path, bytes });
+                }
+            }
+            Event::Corrupt { stream } => {
+                if let Some(hash) = self.session.torrent_of(*stream) {
+                    let (path, bytes) = state.record(hash, Outcome::BadData);
+                    self.workers.run(Job::Write { path, bytes });
+                }
+            }
+            _ => {}
         }
     }
 

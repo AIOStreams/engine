@@ -1,13 +1,15 @@
 mod engine;
 mod reactor;
 mod source;
+mod state;
 mod stats;
 mod stream;
 mod workers;
 
 pub use aiostreams_stream::Stats;
 pub use aiostreams_torrent as torrent;
-pub use engine::Engine;
+pub use engine::{Engine, Scrape};
+pub use state::{LastOutcome, Outcome};
 pub use stream::{Reader, Stream};
 
 use std::fmt;

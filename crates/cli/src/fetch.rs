@@ -1,8 +1,5 @@
 use crate::usage;
-use aiostreams_torrent_engine::Engine;
-use aiostreams_torrent_engine::torrent::{
-    Config, Event, FileChoice, Profile, Source, StreamFile, StreamOptions,
-};
+use aiostreams_torrent_engine::torrent::{Event, FileChoice, Source, StreamFile, StreamOptions};
 use std::error::Error;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
@@ -58,7 +55,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let start = Instant::now();
     let at = move || format!("[{:>6} ms]", start.elapsed().as_millis());
-    let engine = Engine::start(Config::new(Profile::Desktop))?;
+    let engine = crate::start_engine()?;
     let hash = engine.add(source)?;
     let stream = engine.open(
         hash,

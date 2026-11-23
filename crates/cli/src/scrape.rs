@@ -1,5 +1,4 @@
-use aiostreams_torrent_engine::Engine;
-use aiostreams_torrent_engine::torrent::{Config, Profile, Source};
+use aiostreams_torrent_engine::torrent::Source;
 use std::error::Error;
 use std::time::{Duration, Instant};
 
@@ -23,13 +22,17 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|t| Ok(Source::parse(t)?.sources(&sources)))
         .collect::<Result<Vec<Source>, Box<dyn Error>>>()?;
-    let engine = Engine::start(Config::new(Profile::Desktop))?;
+    let engine = crate::start_engine()?;
     let start = Instant::now();
     let counts = engine.scrape(list, WITHIN)?;
-    for (hash, c) in counts {
-        match c {
-            Some(c) => println!("{hash} seeders {} leechers {}", c.seeders, c.leechers),
-            None => println!("{hash} no answer"),
+    for s in counts {
+        match s.counts {
+            Some(c) => print!("{} seeders {} leechers {}", s.hash, c.seeders, c.leechers),
+            None => print!("{} no answer", s.hash),
+        }
+        match s.last {
+            Some(last) => println!(" | last {:?}", last.outcome),
+            None => println!(),
         }
     }
     println!("in {} ms", start.elapsed().as_millis());

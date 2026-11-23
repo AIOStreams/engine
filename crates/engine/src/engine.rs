@@ -1,16 +1,18 @@
 use crate::Error;
-use crate::reactor::{Command, Reactor, Scraped, UDP, WAKER};
+use crate::reactor::{Command, Reactor, UDP, WAKER};
+use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
 use aiostreams_torrent::{
-    Config, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions, Time,
-    TorrentStats,
+    Config, Counts, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions,
+    Time, TorrentStats,
 };
 use mio::net::UdpSocket;
 use mio::{Interest, Poll, Waker};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::{self, JoinHandle};
@@ -45,12 +47,30 @@ impl Shared {
 /// hashing, name lookups and HTTP trackers.
 pub struct Engine {
     shared: Arc<Shared>,
+    state: Option<Arc<State>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
 }
 
+/// What trackers and the engine's memory say of a torrent.
+#[derive(Debug, Clone)]
+pub struct Scrape {
+    pub hash: InfoHash,
+    /// `None` when no tracker answered in time.
+    pub counts: Option<Counts>,
+    /// How it went the last time it was played here, while that is recent.
+    pub last: Option<LastOutcome>,
+}
+
 impl Engine {
     pub fn start(config: Config) -> io::Result<Engine> {
+        Engine::start_with(config, None)
+    }
+
+    /// Keeps metainfo, peers that sent good data and how each torrent went in
+    /// `state`, so the next run starts warm.
+    pub fn start_with(config: Config, state: Option<PathBuf>) -> io::Result<Engine> {
+        let state = state.map(State::open).transpose()?.map(Arc::new);
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let mut udp = UdpSocket::bind("0.0.0.0:0".parse().unwrap())?;
@@ -65,21 +85,50 @@ impl Engine {
         };
         let workers = Workers::start(hashers, 2, config.client.clone(), done_tx, waker.clone());
         let session = Session::new(config, random_seed(), Time::ZERO);
-        let reactor = Reactor::new(poll, session, udp, command_rx, done_rx, events_tx, workers);
+        let reactor = Reactor::new(
+            poll,
+            session,
+            udp,
+            command_rx,
+            done_rx,
+            events_tx,
+            workers,
+            state.clone(),
+        );
         let thread = thread::Builder::new()
             .name("torrent-reactor".into())
             .spawn(move || reactor.run())?;
         Ok(Engine {
             shared: Arc::new(Shared { commands, waker }),
+            state,
             events,
             thread: Some(thread),
         })
     }
 
-    /// Adds a torrent, or merges what `source` brings into one already added.
+    /// Adds a torrent, or merges what `source` brings into one already added,
+    /// with its metainfo and good peers from an earlier run when there are some.
     pub fn add(&self, source: Source) -> Result<InfoHash, Error> {
-        self.shared
-            .call(move |session, now| session.add(source, now))
+        let hash = source.info_hash();
+        let mut sources = Vec::new();
+        if let Some(state) = &self.state {
+            let mut known = state
+                .metainfo(hash)
+                .and_then(|bytes| Source::torrent(&bytes).ok())
+                .filter(|s| s.info_hash() == hash)
+                .unwrap_or_else(|| Source::hash(hash));
+            for peer in state.peers(hash) {
+                known = known.peer(peer);
+            }
+            sources.push(known);
+        }
+        sources.push(source);
+        self.shared.call(move |session, now| {
+            for source in sources {
+                session.add(source, now);
+            }
+            hash
+        })
     }
 
     pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {
@@ -108,9 +157,9 @@ impl Engine {
         self.shared.call(move |session, _| session.metainfo(hash))
     }
 
-    /// Seeders and leechers of each torrent from its trackers, without joining any swarm.
-    /// `None` for torrents no tracker answered for within `within`.
-    pub fn scrape(&self, sources: Vec<Source>, within: Duration) -> Result<Scraped, Error> {
+    /// Seeders and leechers of each torrent from its trackers, without joining any
+    /// swarm, with how each last went here.
+    pub fn scrape(&self, sources: Vec<Source>, within: Duration) -> Result<Vec<Scrape>, Error> {
         let (reply, rx) = sync_channel(1);
         if !self.shared.send(Command::Scrape {
             sources,
@@ -119,7 +168,15 @@ impl Engine {
         }) {
             return Err(Error::Stopped);
         }
-        rx.recv().map_err(|_| Error::Stopped)
+        let counts = rx.recv().map_err(|_| Error::Stopped)?;
+        Ok(counts
+            .into_iter()
+            .map(|(hash, counts)| Scrape {
+                hash,
+                counts,
+                last: self.state.as_ref().and_then(|s| s.last(hash)),
+            })
+            .collect())
     }
 
     pub fn events(&self) -> &Receiver<Event> {
