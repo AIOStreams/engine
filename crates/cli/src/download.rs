@@ -1,4 +1,4 @@
-use aiostreams_torrent_engine::torrent::Event;
+use aiostreams_torrent_engine::torrent::{Event, Profile};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
@@ -26,7 +26,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let source = crate::source(&target)?.sources(&sources);
 
     let start = Instant::now();
-    let engine = crate::start_engine(Some(to))?;
+    let engine = crate::start_engine(Profile::Desktop, Some(to))?;
     let hash = engine.add(source)?;
     engine.keep(hash, (!files.is_empty()).then_some(files))?;
     let mut last = 0;

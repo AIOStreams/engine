@@ -2,6 +2,7 @@ mod download;
 mod fetch;
 mod logger;
 mod scrape;
+mod serve;
 mod signals;
 mod stream;
 mod usage;
@@ -14,9 +15,10 @@ use std::time::Duration;
 
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
 /// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
-/// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_ENCRYPT`, `TORRENT_LISTEN`,
-/// `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND` and `TORRENT_PROXY`.
-fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
+/// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_SEED_CACHED=1`,
+/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND`
+/// and `TORRENT_PROXY`.
+fn start_engine(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<Engine> {
     let options = Options {
         downloads,
         map_port: std::env::var("TORRENT_MAP_PORT").is_ok_and(|v| v == "1"),
@@ -27,7 +29,7 @@ fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
             .ok()
             .and_then(|p| Proxy::parse(&p)),
     };
-    let mut config = Config::new(Profile::Desktop);
+    let mut config = Config::new(profile);
     config.disk = std::env::var("TORRENT_DISK")
         .ok()
         .and_then(|s| parse_size(&s))
@@ -46,6 +48,7 @@ fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(Duration::ZERO, Duration::from_secs);
+    config.seed_cached = std::env::var("TORRENT_SEED_CACHED").is_ok_and(|v| v == "1");
     config.encrypt_first = std::env::var("TORRENT_ENCRYPT").is_ok_and(|v| v == "first");
     config.listen = std::env::var("TORRENT_LISTEN")
         .ok()
@@ -89,11 +92,13 @@ fn main() -> ExitCode {
         Some("stream") => stream::run(&args[1..]),
         Some("scrape") => scrape::run(&args[1..]),
         Some("download") => download::run(&args[1..]),
+        Some("serve") => serve::run(&args[1..]),
         _ => {
             eprintln!(
                 "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
        torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
-       torrent scrape <info hash | magnet>... [--source S]..."
+       torrent scrape <info hash | magnet>... [--source S]...
+       torrent serve [--listen ADDR]"
             );
             return ExitCode::from(2);
         }
