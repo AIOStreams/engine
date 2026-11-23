@@ -78,9 +78,11 @@ impl Session {
         rng.fill(&mut peer_id[8..]);
         let mut node_id = [0u8; 20];
         rng.fill(&mut node_id);
-        let dht = config
-            .dht
-            .then(|| Dht::new(node_id, config.dht_bootstrap.clone()));
+        let secret = rng.next_u64();
+        let dht = config.dht.then(|| {
+            let bootstrap = config.dht_bootstrap.clone();
+            Dht::new(node_id, bootstrap, !config.dht_node, secret)
+        });
         let key = rng.next_u32();
         Session {
             config,
@@ -662,7 +664,8 @@ impl Session {
                     t.lookup_done(now);
                 }
                 if t.wants_lookup(now) {
-                    t.lookup = Some(dht.lookup(hash, now, &mut self.out));
+                    let announce = self.config.listen.filter(|_| self.config.dht_node);
+                    t.lookup = Some(dht.lookup(hash, announce, now, &mut self.out));
                 }
             }
         }

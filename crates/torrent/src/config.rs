@@ -26,6 +26,8 @@ pub struct Config {
     /// Trackers added to every public torrent.
     pub trackers: Vec<String>,
     pub dht: bool,
+    /// Answer other DHT nodes and announce ourselves to them, rather than only look peers up.
+    pub dht_node: bool,
     pub dht_bootstrap: Vec<String>,
     /// Requests we accept in flight from one peer.
     pub reqq: u32,
@@ -91,6 +93,7 @@ impl Config {
             memory,
             trackers: DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect(),
             dht: true,
+            dht_node: matches!(profile, Profile::Desktop | Profile::Server),
             dht_bootstrap: DEFAULT_DHT_BOOTSTRAP
                 .iter()
                 .map(|s| s.to_string())

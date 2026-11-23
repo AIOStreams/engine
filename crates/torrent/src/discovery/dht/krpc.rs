@@ -1,25 +1,146 @@
-//! The BEP 5 messages a read-only node sends and the answers it reads.
+//! BEP 5 messages: the queries we send and answer, and the answers we read.
 
 use crate::InfoHash;
 use crate::bencode::{self, Value};
-use crate::wire::pex::compact;
+use crate::wire::pex::{compact, write_compact};
 use std::net::SocketAddr;
 
 pub(crate) type NodeId = [u8; 20];
 
-/// A `get_peers` query, marked read-only (BEP 43) so nodes don't add us to their tables.
-pub(crate) fn get_peers(tid: u16, id: &NodeId, target: &InfoHash) -> Vec<u8> {
+/// A `get_peers` query; a read-only node marks it so (BEP 43).
+pub(crate) fn get_peers(tid: u16, id: &NodeId, target: &InfoHash, read_only: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(100);
     bencode::write_dict(&mut out, |d| {
         d.dict("a", |a| {
             a.bytes("id", id).bytes("info_hash", target.as_bytes());
         })
-        .bytes("q", b"get_peers")
-        .int("ro", 1)
+        .bytes("q", b"get_peers");
+        if read_only {
+            d.int("ro", 1);
+        }
+        d.bytes("t", &tid.to_be_bytes()).bytes("y", b"q");
+    });
+    out
+}
+
+/// Tells a node we take connections for the torrent on `port`.
+pub(crate) fn announce_peer(
+    tid: u16,
+    id: &NodeId,
+    target: &InfoHash,
+    port: u16,
+    token: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    bencode::write_dict(&mut out, |d| {
+        d.dict("a", |a| {
+            a.bytes("id", id)
+                .bytes("info_hash", target.as_bytes())
+                .int("port", port as i64)
+                .bytes("token", token);
+        })
+        .bytes("q", b"announce_peer")
         .bytes("t", &tid.to_be_bytes())
         .bytes("y", b"q");
     });
     out
+}
+
+/// A query another node sent us.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Query {
+    pub tid: Vec<u8>,
+    pub id: NodeId,
+    pub kind: Ask,
+    /// The sender is read-only: answer it, but keep it out of the table.
+    pub read_only: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Ping,
+    FindNode(NodeId),
+    GetPeers(InfoHash),
+    AnnouncePeer {
+        target: InfoHash,
+        /// `None` when the sender's own port is meant.
+        port: Option<u16>,
+        token: Vec<u8>,
+    },
+}
+
+pub(crate) fn parse_query(data: &[u8]) -> Option<Query> {
+    let value = bencode::decode(data).ok()?;
+    let d = value.as_dict()?;
+    if d.bytes("y")? != b"q" {
+        return None;
+    }
+    let a = d.dict("a")?;
+    let id20 = |key: &str| -> Option<[u8; 20]> { a.bytes(key)?.try_into().ok() };
+    let kind = match d.bytes("q")? {
+        b"ping" => Ask::Ping,
+        b"find_node" => Ask::FindNode(id20("target")?),
+        b"get_peers" => Ask::GetPeers(InfoHash::new(id20("info_hash")?)),
+        b"announce_peer" => Ask::AnnouncePeer {
+            target: InfoHash::new(id20("info_hash")?),
+            port: match a.int("implied_port") {
+                Some(1) => None,
+                _ => Some(u16::try_from(a.int("port")?).ok().filter(|p| *p != 0)?),
+            },
+            token: a.bytes("token")?.to_vec(),
+        },
+        _ => return None,
+    };
+    Some(Query {
+        tid: d.bytes("t")?.to_vec(),
+        id: id20("id")?,
+        kind,
+        read_only: d.int("ro") == Some(1),
+    })
+}
+
+/// Our answer to a query: the closest nodes we know, peers for the torrent asked about,
+/// and the token an announce must bring back.
+pub(crate) struct Reply<'a> {
+    pub tid: &'a [u8],
+    pub id: &'a NodeId,
+    pub nodes: &'a [(NodeId, SocketAddr)],
+    pub values: &'a [SocketAddr],
+    pub token: Option<&'a [u8]>,
+}
+
+impl Reply<'_> {
+    pub fn write(&self) -> Vec<u8> {
+        let mut nodes = Vec::with_capacity(self.nodes.len() * 26);
+        for (id, addr) in self.nodes.iter().filter(|(_, a)| a.is_ipv4()) {
+            nodes.extend_from_slice(id);
+            write_compact(&mut nodes, addr);
+        }
+        let mut out = Vec::with_capacity(64 + nodes.len());
+        bencode::write_dict(&mut out, |d| {
+            d.dict("r", |r| {
+                r.bytes("id", self.id);
+                if !nodes.is_empty() {
+                    r.bytes("nodes", &nodes);
+                }
+                if let Some(token) = self.token {
+                    r.bytes("token", token);
+                }
+                if !self.values.is_empty() {
+                    r.list("values", |l| {
+                        for v in self.values {
+                            let mut peer = Vec::with_capacity(18);
+                            write_compact(&mut peer, v);
+                            l.bytes(&peer);
+                        }
+                    });
+                }
+            })
+            .bytes("t", self.tid)
+            .bytes("y", b"r");
+        });
+        out
+    }
 }
 
 #[derive(Debug, Default)]
@@ -28,6 +149,7 @@ pub(crate) struct Response {
     pub id: Option<NodeId>,
     pub nodes: Vec<(NodeId, SocketAddr)>,
     pub values: Vec<SocketAddr>,
+    pub token: Option<Vec<u8>>,
     pub error: bool,
 }
 
@@ -48,6 +170,7 @@ pub(crate) fn parse(data: &[u8]) -> Option<Response> {
         b"r" => {
             let r = d.dict("r")?;
             response.id = r.bytes("id").and_then(|id| id.try_into().ok());
+            response.token = r.bytes("token").map(<[u8]>::to_vec);
             if let Some(nodes) = r.bytes("nodes") {
                 for n in nodes.as_chunks::<26>().0 {
                     if let Some(addr) = compact(&n[20..]) {
@@ -78,11 +201,10 @@ pub(crate) fn distance(a: &NodeId, b: &[u8; 20]) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::pex::write_compact;
 
     #[test]
     fn query_and_answers() {
-        let q = get_peers(0x0102, &[1; 20], &InfoHash::new([2; 20]));
+        let q = get_peers(0x0102, &[1; 20], &InfoHash::new([2; 20]), true);
         let v = bencode::decode(&q).unwrap();
         let d = v.as_dict().unwrap();
         assert_eq!(d.bytes("q"), Some(&b"get_peers"[..]));

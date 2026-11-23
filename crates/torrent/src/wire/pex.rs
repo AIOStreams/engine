@@ -42,7 +42,6 @@ pub(crate) fn compact(b: &[u8]) -> Option<SocketAddr> {
     (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
 }
 
-#[cfg(test)]
 pub(crate) fn write_compact(out: &mut Vec<u8>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
