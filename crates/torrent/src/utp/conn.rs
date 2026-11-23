@@ -4,8 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-/// Payload bytes per packet, small enough to pass tunnels and proxies whole.
-pub(crate) const MSS: usize = 1350;
+/// Payload bytes per packet: with the uTP, UDP and IPv6 headers and a SACK, the 1280 bytes
+/// every path carries. VPNs and tunnels drop larger ones.
+pub(crate) const MSS: usize = 1200;
 const MIN_WINDOW: f64 = (2 * MSS) as f64;
 const MAX_WINDOW: f64 = (4 << 20) as f64;
 /// The queuing delay congestion control aims for.
@@ -214,20 +215,26 @@ impl Conn {
             return out;
         }
         let window = (self.cwnd as usize).min(self.peer_window).max(MSS);
+        let mut first = true;
         for i in 0..self.sent.len() {
             let s = &self.sent[i];
             if !s.resend || s.acked {
                 continue;
             }
-            if self.inflight + s.payload.len() > window {
+            // The oldest lost packet goes even with the window full, or nothing frees it.
+            if !first && self.inflight + s.payload.len() > window {
                 break;
             }
+            first = false;
             self.inflight += s.payload.len();
             self.sent[i].resend = false;
             out.push(self.resend(i, now));
         }
         while !self.unsent.is_empty() && self.inflight + MSS.min(self.unsent.len()) <= window {
             let n = MSS.min(self.unsent.len());
+            if n < MSS && self.partial_in_flight() {
+                break;
+            }
             let payload: Vec<u8> = self.unsent.drain(..n).collect();
             out.push(self.packet(Kind::Data, payload, now));
         }
@@ -237,6 +244,13 @@ impl Conn {
             self.last_send = now;
         }
         out
+    }
+
+    /// Small writes wait while one short packet is unacknowledged, so they leave together.
+    fn partial_in_flight(&self) -> bool {
+        self.sent
+            .iter()
+            .any(|s| !s.acked && s.kind == Kind::Data && s.payload.len() < MSS)
     }
 
     /// Sends a packet again, as it was but for the timestamps and ack.
