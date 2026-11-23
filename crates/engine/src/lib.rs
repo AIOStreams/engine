@@ -1,5 +1,6 @@
 mod engine;
 mod reactor;
+mod source;
 mod stream;
 mod workers;
 
