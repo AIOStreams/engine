@@ -1,0 +1,138 @@
+//! BEP 15 messages.
+
+use super::{AnnounceEvent, AnnounceReply, AnnounceRequest};
+use crate::wire::pex::compact;
+
+const PROTOCOL_ID: u64 = 0x0417_2710_1980;
+const CONNECT: u32 = 0;
+const ANNOUNCE: u32 = 1;
+const ERROR: u32 = 3;
+
+pub(crate) enum Response {
+    Connect { tid: u32, connection: u64 },
+    Announce { tid: u32, reply: AnnounceReply },
+    Error { tid: u32, message: String },
+}
+
+impl Response {
+    pub fn tid(&self) -> u32 {
+        match self {
+            Response::Connect { tid, .. }
+            | Response::Announce { tid, .. }
+            | Response::Error { tid, .. } => *tid,
+        }
+    }
+}
+
+pub(crate) fn connect(tid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&PROTOCOL_ID.to_be_bytes());
+    out.extend_from_slice(&CONNECT.to_be_bytes());
+    out.extend_from_slice(&tid.to_be_bytes());
+    out
+}
+
+pub(crate) fn announce(
+    connection: u64,
+    tid: u32,
+    req: &AnnounceRequest,
+    peer_id: &[u8; 20],
+    key: u32,
+) -> Vec<u8> {
+    let event: u32 = match req.event {
+        AnnounceEvent::None => 0,
+        AnnounceEvent::Started => 2,
+        AnnounceEvent::Stopped => 3,
+    };
+    let mut out = Vec::with_capacity(98);
+    out.extend_from_slice(&connection.to_be_bytes());
+    out.extend_from_slice(&ANNOUNCE.to_be_bytes());
+    out.extend_from_slice(&tid.to_be_bytes());
+    out.extend_from_slice(req.info_hash.as_bytes());
+    out.extend_from_slice(peer_id);
+    out.extend_from_slice(&req.downloaded.to_be_bytes());
+    out.extend_from_slice(&req.left.to_be_bytes());
+    out.extend_from_slice(&req.uploaded.to_be_bytes());
+    out.extend_from_slice(&event.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&key.to_be_bytes());
+    out.extend_from_slice(&(req.numwant as i32).to_be_bytes());
+    out.extend_from_slice(&req.port.to_be_bytes());
+    out
+}
+
+pub(crate) fn parse(data: &[u8]) -> Option<Response> {
+    if data.len() < 8 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let tid = u32_at(4);
+    match u32_at(0) {
+        CONNECT if data.len() >= 16 => Some(Response::Connect {
+            tid,
+            connection: u64::from_be_bytes(data[8..16].try_into().unwrap()),
+        }),
+        ANNOUNCE if data.len() >= 20 => Some(Response::Announce {
+            tid,
+            reply: AnnounceReply {
+                interval: Some(u32_at(8)),
+                leechers: Some(u32_at(12)),
+                seeders: Some(u32_at(16)),
+                peers: data[20..]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .filter_map(|c| compact(c))
+                    .collect(),
+            },
+        }),
+        ERROR => Some(Response::Error {
+            tid,
+            message: String::from_utf8_lossy(&data[8..]).into_owned(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InfoHash;
+
+    #[test]
+    fn builds_and_reads_packets() {
+        assert_eq!(connect(7).len(), 16);
+        let req = AnnounceRequest {
+            info_hash: InfoHash::new([1; 20]),
+            downloaded: 5,
+            uploaded: 0,
+            left: 9,
+            event: AnnounceEvent::Started,
+            numwant: 200,
+            port: 0,
+        };
+        let packet = announce(42, 7, &req, &[2; 20], 3);
+        assert_eq!(packet.len(), 98);
+        assert_eq!(&packet[..8], &42u64.to_be_bytes());
+        assert_eq!(&packet[80..84], &2u32.to_be_bytes());
+
+        let mut reply = vec![0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 7, 8, 0, 0, 0, 3, 0, 0, 0, 9];
+        reply.extend_from_slice(&[10, 0, 0, 1, 0x1a, 0xe1, 10, 0, 0, 2, 0, 0]);
+        match parse(&reply).unwrap() {
+            Response::Announce { tid, reply } => {
+                assert_eq!(tid, 7);
+                assert_eq!(
+                    (reply.interval, reply.leechers, reply.seeders),
+                    (Some(1800), Some(3), Some(9))
+                );
+                assert_eq!(reply.peers, vec!["10.0.0.1:6881".parse().unwrap()]);
+            }
+            _ => panic!("not an announce"),
+        }
+        assert!(matches!(
+            parse(b"\0\0\0\x03\0\0\0\x07oops"),
+            Some(Response::Error { tid: 7, .. })
+        ));
+        assert!(parse(&[0; 5]).is_none());
+    }
+}

@@ -1,0 +1,1379 @@
+pub(crate) mod demand;
+mod metadata;
+pub(crate) mod pieces;
+mod schedule;
+
+use crate::action::{Action, Event, Failure, Read};
+use crate::ctx::Ctx;
+use crate::discovery::tracker::{AnnounceEvent, AnnounceReply, AnnounceRequest};
+use crate::id::{ConnId, IdMap, ReaderId, StreamId};
+use crate::peer::{Origin, Peer, PeerBook, State};
+use crate::store::{Chunk, MemoryStore};
+use crate::wire::metadata::{MetadataMessage, PIECE_SIZE};
+use crate::wire::{
+    BLOCK, BlockRef, ExtHandshake, Frame, Handshake, Message, UT_METADATA, UT_PEX, pex,
+};
+use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
+use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
+use metadata::MetadataFetch;
+use pieces::{Delivery, Pieces, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE: Duration = Duration::from_secs(90);
+const SILENCE: Duration = Duration::from_secs(180);
+/// A payload that has stopped arriving for this long ends the connection.
+const PAYLOAD_STALL: Duration = Duration::from_secs(20);
+/// A raced peer may take a block over from a writer that started this long ago.
+const TAKE_OVER: Duration = Duration::from_secs(2);
+const WAIT_REPORT: Duration = Duration::from_secs(2);
+const SCRATCH: usize = 2 * BLOCK as usize;
+/// A reader waiting this long means the swarm needs widening.
+const WAITING: Duration = Duration::from_secs(1);
+const TRIM_EVERY: Duration = Duration::from_secs(10);
+/// How long a peer has to show its rate before it can be trimmed.
+const SETTLE: Duration = Duration::from_secs(20);
+const RATE_SAMPLE: Duration = Duration::from_millis(250);
+const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+const MIN_ANNOUNCE: Duration = Duration::from_secs(120);
+const MAX_ANNOUNCE: Duration = Duration::from_secs(1800);
+const ANNOUNCE_RETRY: Duration = Duration::from_secs(60);
+const NUMWANT: u32 = 200;
+/// What we tell trackers is left before the size is known, so they don't treat us as a seed.
+const UNKNOWN_LEFT: u64 = 1 << 34;
+/// Pieces a peer may fail before it is banned; one when it sent the whole piece.
+const BAD_PIECES: u32 = 2;
+
+pub(crate) struct Announce {
+    url: String,
+    next: Time,
+    fails: u32,
+    pending: bool,
+    started: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Counters {
+    pub downloaded: u64,
+    pub wasted: u64,
+    pub verified: u64,
+    pub hash_fails: u32,
+}
+
+struct Waiter {
+    reader: ReaderId,
+    /// The torrent offset it waits for; `None` while the file isn't known.
+    at: Option<u64>,
+    since: Time,
+    reported: Time,
+}
+
+/// One swarm: its peers, pieces and the streams reading it.
+pub(crate) struct Torrent {
+    pub hash: InfoHash,
+    name: Option<String>,
+    meta: Option<Arc<Metainfo>>,
+    private: bool,
+    fetch: MetadataFetch,
+    announces: Vec<Announce>,
+    book: PeerBook,
+    peers: IdMap<ConnId, Peer>,
+    pieces: Option<Pieces>,
+    store: MemoryStore,
+    streams: Vec<Stream>,
+    wants: Vec<Want>,
+    wants_dirty: bool,
+    assign_due: bool,
+    waiters: Vec<Waiter>,
+    scratch: Vec<u8>,
+    rates_at: Time,
+    trimmed: Time,
+    pub lookup: Option<u64>,
+    lookup_next: Time,
+    pub stats: Counters,
+}
+
+impl Torrent {
+    pub fn new(source: Source, config: &Config, now: Time) -> Torrent {
+        let private = source.metainfo.as_ref().is_some_and(|m| m.is_private());
+        let mut torrent = Torrent {
+            hash: source.info_hash,
+            name: source.name.clone(),
+            meta: None,
+            private,
+            fetch: MetadataFetch::default(),
+            announces: Vec::new(),
+            book: PeerBook::default(),
+            peers: IdMap::default(),
+            pieces: None,
+            store: MemoryStore::default(),
+            streams: Vec::new(),
+            wants: Vec::new(),
+            wants_dirty: true,
+            assign_due: false,
+            waiters: Vec::new(),
+            scratch: vec![0; SCRATCH],
+            rates_at: now,
+            trimmed: now,
+            lookup: None,
+            lookup_next: now,
+            stats: Counters::default(),
+        };
+        torrent.merge(source, config, now);
+        torrent
+    }
+
+    /// Takes trackers, peers and metainfo another add brought.
+    pub fn merge(&mut self, source: Source, config: &Config, now: Time) {
+        let defaults: &[String] = if self.private { &[] } else { &config.trackers };
+        for url in source.trackers.iter().chain(defaults) {
+            if !self.announces.iter().any(|a| a.url == *url) {
+                self.announces.push(Announce {
+                    url: url.clone(),
+                    next: now,
+                    fails: 0,
+                    pending: false,
+                    started: false,
+                });
+            }
+        }
+        for addr in source.peers {
+            self.book.add(addr, Origin::Hint, false);
+        }
+        if self.meta.is_none()
+            && let Some(meta) = source.metainfo
+        {
+            self.private = meta.is_private();
+            self.name = Some(meta.name().to_string());
+            self.pieces = Some(Pieces::new(meta.clone()));
+            self.meta = Some(meta);
+        }
+    }
+
+    pub fn metainfo(&self) -> Option<&Arc<Metainfo>> {
+        self.meta.as_ref()
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    // Discovery
+
+    fn announce_request(&self, event: AnnounceEvent) -> AnnounceRequest {
+        let left = match &self.meta {
+            Some(meta) => meta.length().saturating_sub(self.stats.verified),
+            None => UNKNOWN_LEFT,
+        };
+        AnnounceRequest {
+            info_hash: self.hash,
+            downloaded: self.stats.downloaded,
+            uploaded: 0,
+            left,
+            event,
+            numwant: NUMWANT,
+            port: 0,
+        }
+    }
+
+    pub fn due_announces(&mut self, now: Time) -> Vec<(String, AnnounceRequest)> {
+        let mut due = Vec::new();
+        for i in 0..self.announces.len() {
+            let a = &self.announces[i];
+            if a.pending || a.next > now {
+                continue;
+            }
+            let event = if a.started {
+                AnnounceEvent::None
+            } else {
+                AnnounceEvent::Started
+            };
+            due.push((a.url.clone(), self.announce_request(event)));
+            self.announces[i].pending = true;
+        }
+        due
+    }
+
+    /// Tells the trackers that heard from us that we have left.
+    pub fn stop_announces(&self) -> Vec<(String, AnnounceRequest)> {
+        let started = self.announces.iter().filter(|a| a.started);
+        started
+            .map(|a| (a.url.clone(), self.announce_request(AnnounceEvent::Stopped)))
+            .collect()
+    }
+
+    pub fn announced(&mut self, url: &str, reply: Result<AnnounceReply, String>, ctx: &mut Ctx) {
+        let Some(a) = self.announces.iter_mut().find(|a| a.url == url) else {
+            return;
+        };
+        a.pending = false;
+        match reply {
+            Ok(reply) => {
+                a.started = true;
+                a.fails = 0;
+                let interval = reply
+                    .interval
+                    .map_or(MAX_ANNOUNCE, |s| Duration::from_secs(s as u64));
+                a.next = ctx.now + interval.clamp(MIN_ANNOUNCE, MAX_ANNOUNCE);
+                log::debug!(
+                    "{}: {url} gave {} peers ({:?} seeders, {:?} leechers)",
+                    self.hash,
+                    reply.peers.len(),
+                    reply.seeders,
+                    reply.leechers
+                );
+                self.add_peers(reply.peers, Origin::Tracker, ctx);
+            }
+            Err(why) => {
+                a.fails += 1;
+                a.next = ctx.now + ANNOUNCE_RETRY * (1 << a.fails.min(5));
+                log::debug!("{}: {url} failed: {why}", self.hash);
+            }
+        }
+    }
+
+    pub fn wants_lookup(&self, now: Time) -> bool {
+        !self.private && self.lookup.is_none() && now >= self.lookup_next
+    }
+
+    pub fn lookup_done(&mut self, now: Time) {
+        self.lookup = None;
+        self.lookup_next = now + LOOKUP_EVERY;
+    }
+
+    pub fn add_peers(
+        &mut self,
+        addrs: impl IntoIterator<Item = SocketAddr>,
+        origin: Origin,
+        ctx: &mut Ctx,
+    ) {
+        for addr in addrs {
+            if addr.is_ipv6() && !ctx.config.ipv6 {
+                continue;
+            }
+            self.book.add(addr, origin, false);
+        }
+        self.dial(ctx);
+    }
+
+    /// Peers to hold: many while a stream starts or a reader waits, fewer once data flows.
+    fn peer_target(&self, config: &Config, now: Time) -> usize {
+        let waiting = self.waiters.iter().any(|w| now.since(w.since) > WAITING);
+        if self.starting() || waiting {
+            config.start_peers
+        } else {
+            config.steady_peers
+        }
+    }
+
+    fn dial(&mut self, ctx: &mut Ctx) {
+        let target = self.peer_target(ctx.config, ctx.now);
+        while self.peers.len() < target && *ctx.half_open < ctx.config.half_open {
+            let Some(addr) = self.book.next() else { break };
+            let conn = ConnId(ctx.out.id());
+            self.peers.insert(conn, Peer::new(conn, addr, ctx.now));
+            ctx.routes.insert(conn, self.hash);
+            *ctx.half_open += 1;
+            ctx.out.act(Action::Connect { conn, addr });
+        }
+    }
+
+    // Connections
+
+    pub fn connected(&mut self, conn: ConnId, ctx: &mut Ctx) {
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        if p.state != State::Connecting {
+            return;
+        }
+        *ctx.half_open -= 1;
+        p.state = State::Handshaking;
+        p.started = ctx.now;
+        let h = Handshake {
+            reserved: Handshake::OURS,
+            info_hash: self.hash,
+            peer_id: *ctx.peer_id,
+        };
+        p.send_with(ctx.out, |buf| h.write(buf));
+    }
+
+    /// Forgets a connection; `close` asks the driver to close it too.
+    pub fn remove_peer(&mut self, conn: ConnId, close: bool, ctx: &mut Ctx) {
+        let Some(p) = self.peers.remove(&conn) else {
+            return;
+        };
+        ctx.routes.remove(&conn);
+        if p.state == State::Connecting {
+            *ctx.half_open -= 1;
+        }
+        if let Some(pieces) = self.pieces.as_mut() {
+            for r in &p.inflight {
+                pieces.release(r.piece, r.block, conn);
+            }
+            if let Some((piece, block)) = p.writing {
+                pieces.abort_write(piece, block, conn);
+            }
+            if p.holdings.is_all() {
+                pieces.seeds = pieces.seeds.saturating_sub(1);
+            } else {
+                for piece in p.holdings.ones(pieces.count()) {
+                    pieces.remove_availability(piece);
+                }
+            }
+        }
+        self.fetch.forget(conn);
+        self.book.ended(p.addr, p.state == State::Active, ctx.now);
+        if close {
+            ctx.out.act(Action::Close(conn));
+        }
+        self.dial(ctx);
+    }
+
+    pub fn remove_all(&mut self, ctx: &mut Ctx) {
+        let conns: Vec<ConnId> = self.peers.keys().copied().collect();
+        for conn in conns {
+            self.remove_peer(conn, true, ctx);
+        }
+    }
+
+    pub fn send_buf(&self, conn: ConnId) -> &[u8] {
+        self.peers.get(&conn).map_or(&[], |p| p.send_buf())
+    }
+
+    pub fn sent(&mut self, conn: ConnId, n: usize, now: Time) {
+        if let Some(p) = self.peers.get_mut(&conn) {
+            p.sent(n, now);
+        }
+    }
+
+    /// Where the next bytes from the connection go, in order: the rest of a
+    /// block's payload in its piece, then the framer for what follows it.
+    pub fn recv_bufs(&mut self, conn: ConnId) -> Option<[&mut [u8]; 2]> {
+        let Torrent {
+            peers,
+            pieces,
+            scratch,
+            ..
+        } = self;
+        let p = peers.get_mut(&conn)?;
+        let Some((block, done)) = p.framer.payload() else {
+            return Some([p.framer.space(), &mut []]);
+        };
+        let rest = (block.length - done) as usize;
+        let region = match p.writing {
+            Some((piece, index)) => pieces
+                .as_mut()
+                .and_then(|pieces| pieces.region(piece, index)),
+            None => None,
+        };
+        let first = match region {
+            Some(region) => &mut region[done as usize..],
+            None => {
+                p.writing = None;
+                &mut scratch[..rest.min(SCRATCH)]
+            }
+        };
+        let then = if first.len() == rest {
+            p.framer.space()
+        } else {
+            &mut []
+        };
+        Some([first, then])
+    }
+
+    /// `n` bytes landed in `recv_bufs`.
+    pub fn received(&mut self, conn: ConnId, mut n: usize, ctx: &mut Ctx) {
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        p.last_recv = ctx.now;
+        if let Some((block, done)) = p.framer.payload() {
+            let payload = n.min((block.length - done) as usize);
+            n -= payload;
+            if let Some(block) = p.framer.payload_filled(payload) {
+                self.block_done(conn, block, ctx);
+            }
+        }
+        if n > 0
+            && let Some(p) = self.peers.get_mut(&conn)
+        {
+            p.framer.filled(n);
+        }
+        self.process(conn, ctx);
+        self.assign_due = true;
+    }
+
+    pub fn assign_due(&self) -> bool {
+        self.assign_due
+    }
+
+    fn process(&mut self, conn: ConnId, ctx: &mut Ctx) {
+        loop {
+            let Some(p) = self.peers.get_mut(&conn) else {
+                return;
+            };
+            if p.framer.payload().is_some() {
+                return;
+            }
+            let result = match p.framer.next() {
+                Ok(None) => return,
+                Ok(Some(Frame::Handshake(h))) => self.on_handshake(conn, h, ctx),
+                Ok(Some(Frame::Message(m))) => self.on_message(conn, m, ctx),
+                Ok(Some(Frame::Block(b))) => {
+                    self.on_block(conn, b, ctx);
+                    Ok(())
+                }
+                Err(e) => Err(match e {
+                    crate::Error::Protocol(why) => why,
+                    _ => "bad frame",
+                }),
+            };
+            if let Err(why) = result {
+                log::debug!(
+                    "{}: dropping {}: {why}",
+                    self.hash,
+                    self.peers
+                        .get(&conn)
+                        .map_or_else(String::new, |p| p.addr.to_string())
+                );
+                self.remove_peer(conn, true, ctx);
+                return;
+            }
+        }
+    }
+
+    fn on_handshake(
+        &mut self,
+        conn: ConnId,
+        h: Handshake,
+        ctx: &mut Ctx,
+    ) -> Result<(), &'static str> {
+        if h.info_hash != self.hash {
+            return Err("wrong info hash");
+        }
+        if h.peer_id == *ctx.peer_id {
+            return Err("connected to ourselves");
+        }
+        let metadata_size = self.meta.as_ref().map(|m| m.info_bytes().len() as u32);
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return Ok(());
+        };
+        p.peer_id = h.peer_id;
+        p.fast = h.fast();
+        p.state = State::Active;
+        if h.extensions() {
+            let payload = ExtHandshake::ours(&ctx.config.client, ctx.config.reqq, metadata_size);
+            p.send(&Message::Extended(0, payload), ctx.out);
+        }
+        if p.fast {
+            p.send(&Message::HaveNone, ctx.out);
+        }
+        p.am_interested = true;
+        p.send(&Message::Interested, ctx.out);
+        Ok(())
+    }
+
+    fn on_message(&mut self, conn: ConnId, m: Message, ctx: &mut Ctx) -> Result<(), &'static str> {
+        let count = self.pieces.as_ref().map(|p| p.count());
+        let Torrent { peers, pieces, .. } = self;
+        let Some(p) = peers.get_mut(&conn) else {
+            return Ok(());
+        };
+        match m {
+            Message::Choke => {
+                p.choking_us = true;
+                if let Some(pieces) = pieces.as_mut() {
+                    for r in p.inflight.drain(..) {
+                        pieces.release(r.piece, r.block, conn);
+                    }
+                }
+            }
+            Message::Unchoke => {
+                if p.choking_us {
+                    p.choking_us = false;
+                    p.unchoked_at = Some(ctx.now);
+                }
+            }
+            Message::Have(piece) => {
+                if count.is_some_and(|n| piece >= n) {
+                    return Err("have for a piece out of range");
+                }
+                if p.holdings.have(piece, count)
+                    && let Some(pieces) = pieces.as_mut()
+                {
+                    pieces.add_availability(piece);
+                }
+            }
+            Message::Bitfield(bytes) => {
+                if !p.holdings.set_bitfield(&bytes, count) {
+                    return Err("bitfield of the wrong size");
+                }
+                if let Some(pieces) = pieces.as_mut() {
+                    for piece in p.holdings.ones(pieces.count()) {
+                        pieces.add_availability(piece);
+                    }
+                }
+            }
+            Message::HaveAll => {
+                if !p.holdings.is_all() {
+                    p.holdings.set_all();
+                    if let Some(pieces) = pieces.as_mut() {
+                        pieces.seeds += 1;
+                    }
+                }
+            }
+            Message::Request(b) => {
+                if p.fast {
+                    p.send(&Message::Reject(b), ctx.out);
+                }
+            }
+            Message::Reject(b) => {
+                let index = b.offset / BLOCK;
+                if let Some(i) = p
+                    .inflight
+                    .iter()
+                    .position(|r| r.piece == b.piece && r.block == index)
+                {
+                    p.inflight.remove(i);
+                    if let Some(pieces) = pieces.as_mut() {
+                        pieces.release(b.piece, index, conn);
+                    }
+                }
+            }
+            Message::Port(port) => {
+                if port != 0 {
+                    ctx.dht_nodes.push(SocketAddr::new(p.addr.ip(), port));
+                }
+            }
+            Message::Extended(id, payload) => return self.on_extended(conn, id, &payload, ctx),
+            Message::KeepAlive
+            | Message::Interested
+            | Message::NotInterested
+            | Message::Cancel(_)
+            | Message::Suggest(_)
+            | Message::HaveNone
+            | Message::AllowedFast(_)
+            | Message::Unknown(_) => {}
+        }
+        Ok(())
+    }
+
+    fn on_extended(
+        &mut self,
+        conn: ConnId,
+        id: u8,
+        payload: &[u8],
+        ctx: &mut Ctx,
+    ) -> Result<(), &'static str> {
+        match id {
+            0 => {
+                let ext = ExtHandshake::parse(payload).map_err(|_| "bad extension handshake")?;
+                let size = ext.metadata_size;
+                if let Some(p) = self.peers.get_mut(&conn) {
+                    p.ext = Some(ext);
+                    p.cap = p.cap.min(p.reqq());
+                }
+                if self.meta.is_none()
+                    && let Some(size) = size
+                    && self.fetch.offered(size)
+                {
+                    self.ask_metadata(conn, ctx);
+                }
+            }
+            UT_METADATA => {
+                match MetadataMessage::parse(payload).map_err(|_| "bad metadata message")? {
+                    MetadataMessage::Request(piece) => self.serve_metadata(conn, piece, ctx),
+                    MetadataMessage::Data {
+                        piece,
+                        total_size,
+                        data,
+                    } => {
+                        if let Some(p) = self.peers.get_mut(&conn) {
+                            p.metadata_inflight = p.metadata_inflight.saturating_sub(1);
+                        }
+                        if self.meta.is_none() {
+                            match self.fetch.received(conn, piece, total_size, &data) {
+                                Some(info) => self.on_info(info, ctx),
+                                None => self.ask_metadata(conn, ctx),
+                            }
+                        }
+                    }
+                    MetadataMessage::Reject(piece) => {
+                        self.fetch.rejected(conn, piece);
+                        if let Some(p) = self.peers.get_mut(&conn) {
+                            p.metadata_inflight = p.metadata_inflight.saturating_sub(1);
+                            if let Some(ext) = p.ext.as_mut() {
+                                ext.ut_metadata = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            UT_PEX => {
+                if let Ok(added) = pex::added(payload) {
+                    for (addr, flags) in added {
+                        if addr.is_ipv4() || ctx.config.ipv6 {
+                            self.book
+                                .add(addr, Origin::Pex, flags & pex::FLAG_SEED != 0);
+                        }
+                    }
+                    self.dial(ctx);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn serve_metadata(&mut self, conn: ConnId, piece: u32, ctx: &mut Ctx) {
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        let Some(theirs) = p.ext.as_ref().map(|e| e.ut_metadata).filter(|id| *id != 0) else {
+            return;
+        };
+        let info = self.meta.as_ref().map(|m| m.info_bytes());
+        let start = piece as usize * PIECE_SIZE;
+        let message = match info {
+            Some(info) if start < info.len() => MetadataMessage::Data {
+                piece,
+                total_size: info.len() as u32,
+                data: info[start..(start + PIECE_SIZE).min(info.len())].to_vec(),
+            },
+            _ => MetadataMessage::Reject(piece),
+        };
+        let mut payload = Vec::new();
+        message.write(&mut payload);
+        p.send(&Message::Extended(theirs, payload), ctx.out);
+    }
+
+    fn ask_metadata(&mut self, conn: ConnId, ctx: &mut Ctx) {
+        if self.meta.is_some() {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        let Some(theirs) = p.ext.as_ref().map(|e| e.ut_metadata).filter(|id| *id != 0) else {
+            return;
+        };
+        for piece in self
+            .fetch
+            .next_for(conn, p.metadata_inflight as usize, ctx.now)
+        {
+            let mut payload = Vec::new();
+            MetadataMessage::Request(piece).write(&mut payload);
+            p.send(&Message::Extended(theirs, payload), ctx.out);
+            p.metadata_inflight += 1;
+        }
+    }
+
+    fn on_info(&mut self, info: Vec<u8>, ctx: &mut Ctx) {
+        match Metainfo::from_info(&info) {
+            Ok(meta) if meta.info_hash() == self.hash => self.set_meta(Arc::new(meta), ctx),
+            _ => {
+                log::debug!(
+                    "{}: metadata from peers did not match the info hash",
+                    self.hash
+                );
+                self.fetch.reset();
+                for p in self.peers.values_mut() {
+                    p.metadata_inflight = 0;
+                }
+            }
+        }
+    }
+
+    fn set_meta(&mut self, meta: Arc<Metainfo>, ctx: &mut Ctx) {
+        let n = meta.piece_count();
+        let mut pieces = Pieces::new(meta.clone());
+        for p in self.peers.values_mut() {
+            p.holdings.resolve(n);
+            if p.holdings.is_all() {
+                pieces.seeds += 1;
+            } else {
+                for piece in p.holdings.ones(n) {
+                    pieces.add_availability(piece);
+                }
+            }
+        }
+        self.private = meta.is_private();
+        self.name = Some(meta.name().to_string());
+        self.pieces = Some(pieces);
+        self.meta = Some(meta.clone());
+        ctx.out.emit(Event::Metadata {
+            torrent: self.hash,
+            name: meta.name().to_string(),
+            files: meta.files().len(),
+            piece_length: meta.piece_length(),
+        });
+        self.resolve_streams(ctx);
+        self.waiters.retain(|w| {
+            if w.at.is_none() {
+                ctx.out.act(Action::Wake(w.reader));
+            }
+            w.at.is_some()
+        });
+        self.wants_dirty = true;
+    }
+
+    fn resolve_streams(&mut self, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.clone() else {
+            return;
+        };
+        for s in self
+            .streams
+            .iter_mut()
+            .filter(|s| s.file.is_none() && !s.failed)
+        {
+            match meta.choose(&s.choice) {
+                Some(index) => {
+                    let f = &meta.files()[index];
+                    s.file = Some(FileSpan {
+                        index,
+                        offset: f.offset(),
+                        length: f.length(),
+                    });
+                    ctx.out.emit(Event::StreamReady {
+                        stream: s.id,
+                        file: index,
+                        name: f.name().to_string(),
+                        length: f.length(),
+                    });
+                }
+                None => {
+                    s.failed = true;
+                    ctx.out.emit(Event::StreamFailed {
+                        stream: s.id,
+                        reason: Failure::NoFile,
+                    });
+                }
+            }
+        }
+    }
+
+    // Blocks and pieces
+
+    fn on_block(&mut self, conn: ConnId, b: BlockRef, ctx: &mut Ctx) {
+        let Torrent { peers, pieces, .. } = self;
+        let index = b.offset / BLOCK;
+        let write = match pieces.as_mut() {
+            Some(pieces) if b.piece < pieces.count() => {
+                pieces.start_write(b.piece, index, b.offset, b.length, conn, ctx.now, TAKE_OVER)
+            }
+            _ => Write::Drop,
+        };
+        if let Write::TakeOver(old) = write
+            && let Some(o) = peers.get_mut(&old)
+            && o.writing == Some((b.piece, index))
+        {
+            o.writing = None;
+        }
+        let keep = !matches!(write, Write::Drop);
+        let Some(p) = peers.get_mut(&conn) else {
+            return;
+        };
+        let region = if keep {
+            pieces
+                .as_mut()
+                .and_then(|pieces| pieces.region(b.piece, index))
+        } else {
+            None
+        };
+        let done = match region {
+            Some(region) => {
+                p.writing = Some((b.piece, index));
+                p.framer.take_buffered(Some(region))
+            }
+            None => {
+                if keep && let Some(pieces) = pieces.as_mut() {
+                    pieces.abort_write(b.piece, index, conn);
+                }
+                p.writing = None;
+                p.framer.take_buffered(None)
+            }
+        };
+        if let Some(block) = done {
+            self.block_done(conn, block, ctx);
+        }
+    }
+
+    fn block_done(&mut self, conn: ConnId, block: BlockRef, ctx: &mut Ctx) {
+        let Torrent {
+            peers,
+            pieces,
+            stats,
+            ..
+        } = self;
+        let Some(p) = peers.get_mut(&conn) else {
+            return;
+        };
+        let writing = p.writing.take();
+        let index = block.offset / BLOCK;
+        let asked_at = p
+            .inflight
+            .iter()
+            .position(|r| r.piece == block.piece && r.block == index)
+            .and_then(|i| p.inflight.remove(i))
+            .map(|r| r.at);
+        p.block_arrived(block.length, asked_at, ctx.now);
+        stats.downloaded += block.length as u64;
+        let delivery = match (writing, pieces.as_mut()) {
+            (Some((piece, index)), Some(pieces)) => pieces.finish_write(piece, index, conn),
+            _ => Delivery::Unwanted,
+        };
+        let Delivery::Stored { cancel, complete } = delivery else {
+            stats.wasted += block.length as u64;
+            p.wasted += block.length as u64;
+            if let Some(pieces) = pieces.as_mut() {
+                pieces.release(block.piece, index, conn);
+            }
+            return;
+        };
+        for other in cancel {
+            if let Some(q) = peers.get_mut(&other)
+                && let Some(i) = q
+                    .inflight
+                    .iter()
+                    .position(|r| r.piece == block.piece && r.block == index)
+            {
+                q.inflight.remove(i);
+                q.send(&Message::Cancel(block), ctx.out);
+            }
+        }
+        if complete {
+            self.verify(block.piece, ctx);
+        }
+    }
+
+    fn verify(&mut self, piece: u32, ctx: &mut Ctx) {
+        let Some(partial) = self.pieces.as_ref().and_then(|p| p.partial(piece)) else {
+            return;
+        };
+        let id = ctx.out.id();
+        ctx.jobs.insert(id, (self.hash, piece));
+        let len = partial.buf.len();
+        ctx.out.act(Action::Hash {
+            id,
+            data: Chunk::new(partial.buf.clone(), 0..len),
+        });
+    }
+
+    pub fn hashed(&mut self, piece: u32, digest: [u8; 20], ctx: &mut Ctx) {
+        let Some(pieces) = self.pieces.as_mut() else {
+            return;
+        };
+        if !pieces.partial(piece).is_some_and(|p| p.hashing) {
+            return;
+        }
+        if digest == *pieces.meta.piece_hash(piece) {
+            let Some((buf, senders)) = pieces.verified(piece) else {
+                return;
+            };
+            self.stats.verified += buf.len() as u64;
+            self.store.insert(piece, buf);
+            for s in senders {
+                if let Some(p) = self.peers.get_mut(&s) {
+                    p.good_pieces += 1;
+                }
+            }
+            self.on_verified(piece, ctx);
+        } else {
+            let senders = pieces.failed(piece);
+            self.stats.hash_fails += 1;
+            log::debug!(
+                "{}: piece {piece} failed its hash ({} senders)",
+                self.hash,
+                senders.len()
+            );
+            for s in &senders {
+                let Some(p) = self.peers.get_mut(s) else {
+                    continue;
+                };
+                p.bad_pieces += 1;
+                if senders.len() == 1 || p.bad_pieces >= BAD_PIECES {
+                    let addr = p.addr;
+                    self.book.ban(addr);
+                    self.remove_peer(*s, true, ctx);
+                }
+            }
+        }
+        self.assign_due = true;
+    }
+
+    fn on_verified(&mut self, piece: u32, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.clone() else {
+            return;
+        };
+        let start = meta.piece_offset(piece);
+        let end = start + meta.piece_size(piece) as u64;
+        self.waiters.retain(|w| match w.at {
+            Some(at) if (start..end).contains(&at) => {
+                ctx.out.act(Action::Wake(w.reader));
+                false
+            }
+            _ => true,
+        });
+        for s in &mut self.streams {
+            if !s.tail_done
+                && let Some((tail_start, tail_end)) = s.tail_range()
+            {
+                let pieces = self.pieces.as_ref().unwrap();
+                s.tail_done = meta
+                    .pieces_in(tail_start, tail_end)
+                    .all(|p| pieces.have.get(p));
+            }
+        }
+        self.wants_dirty = true;
+        self.evict(ctx.memory);
+    }
+
+    /// Drops held pieces farthest from every reader until memory fits the budget.
+    fn evict(&mut self, budget: u64) {
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let mut used = self.store.bytes() + pieces.partial_bytes();
+        if used <= budget {
+            return;
+        }
+        let mut marks: Vec<(u32, u32, u32)> = Vec::new();
+        for s in &self.streams {
+            let Some(f) = s.file else { continue };
+            let urgent = s.urgent_bytes();
+            for pos in s.positions() {
+                let at = f.offset + pos.min(f.length.saturating_sub(1));
+                let keep_to = meta.piece_at((at + urgent).min(f.offset + f.length - 1));
+                marks.push((meta.piece_at(at), keep_to, meta.piece_at(f.offset)));
+            }
+            if let Some((start, _)) = s.tail_range() {
+                let tail = meta.piece_at(start);
+                marks.push((tail, meta.piece_count() - 1, tail));
+            }
+        }
+        let score = |piece: u32| -> Option<u64> {
+            let mut best = u64::MAX;
+            for &(from, keep_to, head) in &marks {
+                if (from..=keep_to).contains(&piece) || piece == head {
+                    return None;
+                }
+                let d = if piece > keep_to {
+                    (piece - keep_to) as u64
+                } else {
+                    (from - piece) as u64 * 2
+                };
+                best = best.min(d);
+            }
+            Some(best)
+        };
+        let mut held: Vec<(u64, u32)> = self
+            .store
+            .pieces()
+            .filter_map(|p| score(p).map(|s| (s, p)))
+            .collect();
+        held.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, piece) in held {
+            if used <= budget {
+                break;
+            }
+            used -= meta.piece_size(piece) as u64;
+            if let Some(buf) = self.store.remove(piece) {
+                pieces.recycle(buf);
+            }
+            pieces.evicted(piece);
+        }
+    }
+
+    // Streams
+
+    pub fn open(&mut self, id: StreamId, choice: FileChoice, opts: StreamOptions, ctx: &mut Ctx) {
+        self.streams.push(Stream::new(id, choice, opts, ctx.now));
+        self.resolve_streams(ctx);
+        self.wants_dirty = true;
+        self.dial(ctx);
+        self.assign_due = true;
+    }
+
+    pub fn close(&mut self, id: StreamId) -> Vec<ReaderId> {
+        let Some(i) = self.streams.iter().position(|s| s.id == id) else {
+            return Vec::new();
+        };
+        let s = self.streams.remove(i);
+        let readers: Vec<ReaderId> = s.readers.iter().map(|r| r.id).collect();
+        self.waiters.retain(|w| !readers.contains(&w.reader));
+        self.wants_dirty = true;
+        readers
+    }
+
+    pub fn add_reader(&mut self, stream: StreamId, reader: ReaderId, now: Time) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) {
+            let pos = s.cursor;
+            s.readers.push(Reader {
+                id: reader,
+                pos,
+                last: now,
+            });
+        }
+    }
+
+    pub fn drop_reader(&mut self, stream: StreamId, reader: ReaderId) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) {
+            s.readers.retain(|r| r.id != reader);
+        }
+        self.waiters.retain(|w| w.reader != reader);
+        self.wants_dirty = true;
+    }
+
+    pub fn read(
+        &mut self,
+        stream: StreamId,
+        reader: ReaderId,
+        offset: u64,
+        max: usize,
+        ctx: &mut Ctx,
+    ) -> Read {
+        let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) else {
+            return Read::Failed(Failure::Closed);
+        };
+        if s.failed {
+            return Read::Failed(Failure::NoFile);
+        }
+        let (Some(f), Some(meta)) = (s.file, self.meta.clone()) else {
+            wait(&mut self.waiters, reader, None, ctx.now);
+            return Read::Pending;
+        };
+        if offset >= f.length {
+            return Read::End;
+        }
+        let at = f.offset + offset;
+        if let Some(r) = s.readers.iter_mut().find(|r| r.id == reader) {
+            if meta.piece_at(f.offset + r.pos) != meta.piece_at(at) {
+                self.wants_dirty = true;
+            }
+            r.pos = offset;
+            r.last = ctx.now;
+        }
+        if meta.piece_at(f.offset + s.cursor) != meta.piece_at(at) {
+            self.wants_dirty = true;
+        }
+        s.cursor = offset;
+        s.last_read = ctx.now;
+        let end = at + (f.length - offset).min(max as u64);
+        let mut chunks = Vec::new();
+        let mut pos = at;
+        while pos < end {
+            let piece = meta.piece_at(pos);
+            let Some(buf) = self.store.get(piece) else {
+                break;
+            };
+            let base = meta.piece_offset(piece);
+            let stop = (base + buf.len() as u64).min(end);
+            chunks.push(Chunk::new(
+                buf.clone(),
+                (pos - base) as usize..(stop - base) as usize,
+            ));
+            pos = stop;
+        }
+        if chunks.is_empty() {
+            wait(&mut self.waiters, reader, Some(at), ctx.now);
+            self.assign_due = true;
+            return Read::Pending;
+        }
+        s.delivered += pos - at;
+        self.assign_due = true;
+        Read::Data(chunks)
+    }
+
+    // Scheduling
+
+    fn refresh_wants(&mut self, memory: u64) {
+        if !self.wants_dirty {
+            return;
+        }
+        self.wants_dirty = false;
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let mut streams: Vec<&Stream> = self.streams.iter().filter(|s| s.file.is_some()).collect();
+        streams.sort_by(|a, b| b.last_read.cmp(&a.last_read));
+        self.wants = demand::wanted(&streams, meta, |p| pieces.needs(p), memory / 10 * 6);
+        let wanted: std::collections::HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
+        let stale: Vec<u32> = pieces
+            .partials()
+            .map(|(p, _)| p)
+            .filter(|p| !wanted.contains(p))
+            .collect();
+        for piece in stale {
+            pieces.abandon(piece);
+        }
+    }
+
+    /// Hands out blocks for whatever changed since the last pass.
+    pub fn assign(&mut self, ctx: &mut Ctx) {
+        self.assign_due = false;
+        self.refresh_wants(ctx.memory);
+        let Some(pieces) = self.pieces.as_mut() else {
+            return;
+        };
+        if !self.wants.is_empty() {
+            schedule::assign(&mut self.peers, pieces, &self.wants, ctx.now, ctx.out);
+        }
+    }
+
+    /// A stream is waiting for its first bytes.
+    fn starting(&self) -> bool {
+        self.streams.iter().any(|s| s.delivered == 0)
+    }
+
+    pub fn tick(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        let late: Vec<ConnId> = self
+            .peers
+            .values()
+            .filter(|p| match p.state {
+                State::Connecting => now.since(p.started) > CONNECT_TIMEOUT,
+                State::Handshaking => now.since(p.started) > HANDSHAKE_TIMEOUT,
+                State::Active if p.framer.payload().is_some() => {
+                    now.since(p.last_recv) > PAYLOAD_STALL
+                }
+                State::Active => now.since(p.last_recv) > SILENCE,
+            })
+            .map(|p| p.conn)
+            .collect();
+        for conn in late {
+            self.remove_peer(conn, true, ctx);
+        }
+        for p in self.peers.values_mut().filter(|p| p.is_active()) {
+            if now.since(p.last_send) > KEEPALIVE {
+                p.send(&Message::KeepAlive, ctx.out);
+            }
+        }
+        let elapsed = now.since(self.rates_at);
+        if elapsed >= RATE_SAMPLE {
+            self.rates_at = now;
+            for p in self.peers.values_mut() {
+                p.rate.sample(elapsed);
+                p.resize_pipeline();
+            }
+        }
+        if self.meta.is_none() {
+            let asking: Vec<ConnId> = self
+                .peers
+                .values()
+                .filter(|p| p.is_active())
+                .map(|p| p.conn)
+                .collect();
+            for conn in asking {
+                self.ask_metadata(conn, ctx);
+            }
+        }
+        self.refresh_wants(ctx.memory);
+        let starting = self.starting();
+        if let Some(pieces) = self.pieces.as_mut() {
+            schedule::expire(&mut self.peers, pieces, now);
+            if !self.wants.is_empty() {
+                schedule::race(&mut self.peers, pieces, &self.wants, starting, now, ctx.out);
+            }
+        }
+        if now.since(self.trimmed) >= TRIM_EVERY {
+            self.trimmed = now;
+            self.trim(ctx);
+        }
+        self.book.tick(now);
+        self.dial(ctx);
+        self.assign(ctx);
+        self.report_waits(now);
+    }
+
+    /// Drops the slowest peers that have had time to prove themselves, down to the target.
+    fn trim(&mut self, ctx: &mut Ctx) {
+        let target = self.peer_target(ctx.config, ctx.now);
+        let active: Vec<&Peer> = self.peers.values().filter(|p| p.is_active()).collect();
+        if active.len() <= target {
+            return;
+        }
+        let mut settled: Vec<(f64, ConnId)> = active
+            .iter()
+            .filter(|p| ctx.now.since(p.started) > SETTLE)
+            .map(|p| (if p.choking_us { -1.0 } else { p.rate.get() }, p.conn))
+            .collect();
+        settled.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let excess = active.len() - target;
+        for (_, conn) in settled.into_iter().take(excess) {
+            self.remove_peer(conn, true, ctx);
+        }
+    }
+
+    /// Logs the state of pieces readers have waited on for a while.
+    fn report_waits(&mut self, now: Time) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_ref()) else {
+            return;
+        };
+        for w in &mut self.waiters {
+            let Some(at) = w.at else { continue };
+            if now.since(w.reported) < WAIT_REPORT || now.since(w.since) < WAIT_REPORT {
+                continue;
+            }
+            w.reported = now;
+            let piece = meta.piece_at(at);
+            let state = match pieces.partial(piece) {
+                _ if pieces.have.get(piece) => format!("held: {}", self.store.contains(piece)),
+                None => "not started".to_string(),
+                Some(p) => {
+                    let asked: Vec<String> = p
+                        .blocks
+                        .iter()
+                        .filter(|b| !b.received())
+                        .map(|b| {
+                            format!(
+                                "{}{}@{}ms",
+                                b.askers(),
+                                if b.writer.is_some() { "w" } else { "" },
+                                now.since(b.at).as_millis()
+                            )
+                        })
+                        .take(6)
+                        .collect();
+                    format!(
+                        "hashing {} free {} received {}/{} open {:?}",
+                        p.hashing,
+                        p.free,
+                        p.received,
+                        p.blocks.len(),
+                        asked
+                    )
+                }
+            };
+            log::debug!(
+                "{}: reader waited {} ms for piece {piece}: {state}",
+                self.hash,
+                now.since(w.since).as_millis()
+            );
+        }
+    }
+
+    pub fn stats(&self) -> TorrentStats {
+        let pieces = self.pieces.as_ref();
+        TorrentStats {
+            name: self.name.clone(),
+            metadata: self.meta.is_some(),
+            known_peers: self.book.known(),
+            connecting: self
+                .peers
+                .values()
+                .filter(|p| p.state != State::Active)
+                .count(),
+            connected: self.peers.values().filter(|p| p.is_active()).count(),
+            unchoked: self
+                .peers
+                .values()
+                .filter(|p| p.is_active() && !p.choking_us)
+                .count(),
+            sending: self.peers.values().filter(|p| p.rate.get() > 0.0).count(),
+            seeds: pieces.map_or(0, |pc| {
+                self.peers
+                    .values()
+                    .filter(|p| p.holdings.is_seed(pc.count()))
+                    .count()
+            }),
+            down_rate: self.peers.values().map(|p| p.rate.get()).sum(),
+            downloaded: self.stats.downloaded,
+            wasted: self.stats.wasted,
+            verified: self.stats.verified,
+            hash_fails: self.stats.hash_fails,
+            pieces: pieces.map_or(0, |p| p.count()),
+            held: pieces.map_or(0, |p| p.have.count()),
+            piece_length: self.meta.as_ref().map_or(0, |m| m.piece_length()),
+            memory: self.store.bytes() + pieces.map_or(0, |p| p.partial_bytes() + p.pool_bytes()),
+        }
+    }
+
+    pub fn file(&self, stream: StreamId) -> Option<StreamFile> {
+        let s = self.streams.iter().find(|s| s.id == stream)?;
+        if s.failed {
+            return Some(StreamFile::Failed(Failure::NoFile));
+        }
+        let (Some(f), Some(meta)) = (s.file, self.meta.as_ref()) else {
+            return Some(StreamFile::Pending);
+        };
+        Some(StreamFile::Ready {
+            index: f.index,
+            name: meta.files()[f.index].name().to_string(),
+            length: f.length,
+        })
+    }
+
+    /// Where the stream is being read, and how many bytes from there are held in order.
+    pub fn buffered(&self, stream: StreamId) -> Option<(u64, u64)> {
+        let s = self.streams.iter().find(|s| s.id == stream)?;
+        let (f, meta) = (s.file?, self.meta.as_ref()?);
+        let pos = s.positions()[0].min(f.length);
+        let mut at = f.offset + pos;
+        let end = f.offset + f.length;
+        while at < end && self.store.contains(meta.piece_at(at)) {
+            at = meta.piece_offset(meta.piece_at(at)) + meta.piece_size(meta.piece_at(at)) as u64;
+        }
+        Some((pos, at.min(end) - (f.offset + pos)))
+    }
+}
+
+fn wait(waiters: &mut Vec<Waiter>, reader: ReaderId, at: Option<u64>, now: Time) {
+    match waiters.iter_mut().find(|w| w.reader == reader) {
+        Some(w) if w.at == at => {}
+        Some(w) => {
+            w.at = at;
+            w.since = now;
+        }
+        None => waiters.push(Waiter {
+            reader,
+            at,
+            since: now,
+            reported: Time::ZERO,
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamFile {
+    /// The torrent's metadata hasn't arrived.
+    Pending,
+    Ready {
+        index: usize,
+        name: String,
+        length: u64,
+    },
+    Failed(Failure),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TorrentStats {
+    pub name: Option<String>,
+    pub metadata: bool,
+    pub known_peers: usize,
+    pub connecting: usize,
+    pub connected: usize,
+    pub unchoked: usize,
+    pub sending: usize,
+    pub seeds: usize,
+    /// Bytes a second, all peers.
+    pub down_rate: f64,
+    pub downloaded: u64,
+    pub wasted: u64,
+    pub verified: u64,
+    pub hash_fails: u32,
+    pub pieces: u32,
+    pub held: u32,
+    pub piece_length: u32,
+    pub memory: u64,
+}

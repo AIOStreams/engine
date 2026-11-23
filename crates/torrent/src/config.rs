@@ -1,0 +1,88 @@
+/// The kind of device the engine runs on; sets every default below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Phone,
+    Tv,
+    /// TV service runtimes and the weakest sticks.
+    Lite,
+    Desktop,
+    Server,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub profile: Profile,
+    /// The name peers see in the extension handshake.
+    pub client: String,
+    /// The first 8 bytes of our peer id, such as `-AS0100-`.
+    pub peer_id_prefix: [u8; 8],
+    /// Live peers per torrent while a stream starts, then once it is steady.
+    pub start_peers: usize,
+    pub steady_peers: usize,
+    /// Connection attempts in flight across all torrents.
+    pub half_open: usize,
+    /// Bytes of piece data held in memory across all torrents.
+    pub memory: u64,
+    /// Trackers added to every public torrent.
+    pub trackers: Vec<String>,
+    pub dht: bool,
+    pub dht_bootstrap: Vec<String>,
+    /// Requests we accept in flight from one peer.
+    pub reqq: u32,
+    pub ipv6: bool,
+}
+
+pub const DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://tracker.tryhackx.org:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://tracker.gmi.gd:6969/announce",
+    "udp://p4p.arenabg.com:1337/announce",
+];
+
+pub const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.libtorrent.org:25401",
+    "dht.aelitis.com:6881",
+];
+
+impl Config {
+    pub fn new(profile: Profile) -> Config {
+        let (start_peers, steady_peers, half_open, memory) = match profile {
+            Profile::Phone => (40, 20, 24, 48 << 20),
+            Profile::Tv => (40, 20, 24, 48 << 20),
+            Profile::Lite => (30, 15, 16, 40 << 20),
+            Profile::Desktop => (100, 40, 64, 128 << 20),
+            Profile::Server => (120, 50, 96, 512 << 20),
+        };
+        Config {
+            profile,
+            client: format!("torrent {}", env!("CARGO_PKG_VERSION")),
+            peer_id_prefix: *b"-AS0100-",
+            start_peers,
+            steady_peers,
+            half_open,
+            memory,
+            trackers: DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect(),
+            dht: true,
+            dht_bootstrap: DEFAULT_DHT_BOOTSTRAP
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            reqq: 500,
+            ipv6: false,
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "aiostreams-torrent"
+description = "BitTorrent protocol and stream scheduling with no I/O of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+sha1.workspace = true

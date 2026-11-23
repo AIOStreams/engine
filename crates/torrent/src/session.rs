@@ -1,0 +1,478 @@
+use crate::action::{Action, Event, Failure, Outbox, Read};
+use crate::config::Config;
+use crate::ctx::Ctx;
+use crate::discovery::dht::Dht;
+use crate::discovery::tracker::Trackers;
+use crate::id::{ConnId, IdMap, ReaderId, StreamId};
+use crate::peer::Origin;
+use crate::rand::Rng;
+use crate::swarm::demand::StreamOptions;
+use crate::swarm::{StreamFile, Torrent, TorrentStats};
+use crate::{Error, FileChoice, InfoHash, Metainfo, Source, Time};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+const ACTIVE_TICK: Duration = Duration::from_millis(50);
+const IDLE_TICK: Duration = Duration::from_secs(1);
+
+/// Every torrent, with no I/O of its own. The driver feeds it what happened
+/// (bytes, datagrams, resolved names, hashes, the time) and carries out the
+/// actions it returns.
+pub struct Session {
+    config: Config,
+    rng: Rng,
+    peer_id: [u8; 20],
+    out: Outbox,
+    torrents: HashMap<InfoHash, Torrent>,
+    routes: IdMap<ConnId, InfoHash>,
+    streams: IdMap<StreamId, InfoHash>,
+    readers: IdMap<ReaderId, StreamId>,
+    trackers: Trackers,
+    dht: Option<Dht>,
+    jobs: IdMap<u64, (InfoHash, u32)>,
+    half_open: usize,
+    dht_nodes: Vec<SocketAddr>,
+    next_tick: Time,
+    /// The latest time any input brought.
+    now: Time,
+}
+
+macro_rules! ctx {
+    ($self:ident, $now:expr, $memory:expr) => {
+        Ctx {
+            now: $now,
+            config: &$self.config,
+            peer_id: &$self.peer_id,
+            out: &mut $self.out,
+            routes: &mut $self.routes,
+            half_open: &mut $self.half_open,
+            jobs: &mut $self.jobs,
+            dht_nodes: &mut $self.dht_nodes,
+            memory: $memory,
+        }
+    };
+}
+
+impl Session {
+    /// `seed` should come from a real source of randomness: it makes the peer id.
+    pub fn new(config: Config, seed: u64, now: Time) -> Session {
+        let mut rng = Rng::new(seed);
+        let mut peer_id = [0u8; 20];
+        peer_id[..8].copy_from_slice(&config.peer_id_prefix);
+        rng.fill(&mut peer_id[8..]);
+        let mut node_id = [0u8; 20];
+        rng.fill(&mut node_id);
+        let dht = config
+            .dht
+            .then(|| Dht::new(node_id, config.dht_bootstrap.clone()));
+        let key = rng.next_u32();
+        Session {
+            config,
+            rng,
+            peer_id,
+            out: Outbox::default(),
+            torrents: HashMap::new(),
+            routes: IdMap::default(),
+            streams: IdMap::default(),
+            readers: IdMap::default(),
+            trackers: Trackers::new(key),
+            dht,
+            jobs: IdMap::default(),
+            half_open: 0,
+            dht_nodes: Vec::new(),
+            next_tick: now,
+            now,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn peer_id(&self) -> &[u8; 20] {
+        &self.peer_id
+    }
+
+    fn memory_share(&self) -> u64 {
+        let active = self
+            .torrents
+            .values()
+            .filter(|t| t.is_active())
+            .count()
+            .max(1) as u64;
+        self.config.memory / active
+    }
+
+    /// Adds a torrent, or merges what `source` brings into the one already added.
+    pub fn add(&mut self, source: Source, now: Time) -> InfoHash {
+        let hash = source.info_hash;
+        match self.torrents.get_mut(&hash) {
+            Some(t) => t.merge(source, &self.config, now),
+            None => {
+                let t = Torrent::new(source, &self.config, now);
+                if let Some(meta) = t.metainfo() {
+                    self.out.emit(Event::Metadata {
+                        torrent: hash,
+                        name: meta.name().to_string(),
+                        files: meta.files().len(),
+                        piece_length: meta.piece_length(),
+                    });
+                }
+                self.torrents.insert(hash, t);
+            }
+        }
+        self.next_tick = now;
+        hash
+    }
+
+    pub fn remove(&mut self, hash: InfoHash, now: Time) {
+        let memory = self.memory_share();
+        let Some(mut t) = self.torrents.remove(&hash) else {
+            return;
+        };
+        t.remove_all(&mut ctx!(self, now, memory));
+        for (url, req) in t.stop_announces() {
+            self.trackers
+                .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
+        }
+        if let (Some(dht), Some(lookup)) = (self.dht.as_mut(), t.lookup) {
+            dht.cancel(lookup);
+        }
+        let streams: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|(_, h)| **h == hash)
+            .map(|(s, _)| *s)
+            .collect();
+        for stream in streams {
+            self.streams.remove(&stream);
+            self.readers.retain(|_, s| *s != stream);
+            self.out.emit(Event::StreamFailed {
+                stream,
+                reason: Failure::Closed,
+            });
+        }
+        self.jobs.retain(|_, (h, _)| *h != hash);
+    }
+
+    pub fn metainfo(&self, hash: InfoHash) -> Option<Arc<Metainfo>> {
+        self.torrents.get(&hash)?.metainfo().cloned()
+    }
+
+    pub fn torrents(&self) -> impl Iterator<Item = InfoHash> + '_ {
+        self.torrents.keys().copied()
+    }
+
+    pub fn stats(&self, hash: InfoHash) -> Option<TorrentStats> {
+        Some(self.torrents.get(&hash)?.stats())
+    }
+
+    /// Where the stream is being read, and how many bytes from there are held in order.
+    pub fn buffered(&self, stream: StreamId) -> Option<(u64, u64)> {
+        self.torrents
+            .get(self.streams.get(&stream)?)?
+            .buffered(stream)
+    }
+
+    /// Starts streaming a file. `StreamReady` follows once the file is known.
+    pub fn open(
+        &mut self,
+        hash: InfoHash,
+        choice: FileChoice,
+        opts: StreamOptions,
+        now: Time,
+    ) -> Result<StreamId, Error> {
+        if !self.torrents.contains_key(&hash) {
+            return Err(Error::UnknownTorrent);
+        }
+        let id = StreamId(self.out.id());
+        self.streams.insert(id, hash);
+        let memory = self.memory_share();
+        let t = self.torrents.get_mut(&hash).unwrap();
+        t.open(id, choice, opts, &mut ctx!(self, now, memory));
+        self.next_tick = now;
+        Ok(id)
+    }
+
+    /// Closes the stream and returns the readers it had.
+    pub fn close(&mut self, stream: StreamId) -> Vec<ReaderId> {
+        let Some(hash) = self.streams.remove(&stream) else {
+            return Vec::new();
+        };
+        let readers = self
+            .torrents
+            .get_mut(&hash)
+            .map(|t| t.close(stream))
+            .unwrap_or_default();
+        for reader in &readers {
+            self.readers.remove(reader);
+        }
+        readers
+    }
+
+    /// Which file the stream reads, once known.
+    pub fn file(&self, stream: StreamId) -> Option<StreamFile> {
+        self.torrents.get(self.streams.get(&stream)?)?.file(stream)
+    }
+
+    pub fn has_reader(&self, reader: ReaderId) -> bool {
+        self.readers.contains_key(&reader)
+    }
+
+    pub fn reader(&mut self, stream: StreamId, now: Time) -> Result<ReaderId, Error> {
+        let hash = self.streams.get(&stream).ok_or(Error::UnknownStream)?;
+        let id = ReaderId(self.out.id());
+        self.readers.insert(id, stream);
+        if let Some(t) = self.torrents.get_mut(hash) {
+            t.add_reader(stream, id, now);
+        }
+        Ok(id)
+    }
+
+    pub fn drop_reader(&mut self, reader: ReaderId) {
+        let Some(stream) = self.readers.remove(&reader) else {
+            return;
+        };
+        if let Some(t) = self
+            .streams
+            .get(&stream)
+            .and_then(|h| self.torrents.get_mut(h))
+        {
+            t.drop_reader(stream, reader);
+        }
+    }
+
+    /// Up to `max` bytes of the stream's file from `offset`.
+    pub fn read(&mut self, reader: ReaderId, offset: u64, max: usize, now: Time) -> Read {
+        self.now = self.now.max(now);
+        let Some(&stream) = self.readers.get(&reader) else {
+            return Read::Failed(Failure::Closed);
+        };
+        let Some(&hash) = self.streams.get(&stream) else {
+            return Read::Failed(Failure::Closed);
+        };
+        let memory = self.memory_share();
+        let Some(t) = self.torrents.get_mut(&hash) else {
+            return Read::Failed(Failure::Closed);
+        };
+        t.read(stream, reader, offset, max, &mut ctx!(self, now, memory))
+    }
+
+    // Driver input
+
+    pub fn connected(&mut self, conn: ConnId, now: Time) {
+        let memory = self.memory_share();
+        if let Some(t) = self
+            .routes
+            .get(&conn)
+            .and_then(|h| self.torrents.get_mut(h))
+        {
+            t.connected(conn, &mut ctx!(self, now, memory));
+        }
+    }
+
+    /// The connection failed or the peer closed it.
+    pub fn closed(&mut self, conn: ConnId, now: Time) {
+        let memory = self.memory_share();
+        if let Some(t) = self
+            .routes
+            .get(&conn)
+            .and_then(|h| self.torrents.get_mut(h))
+        {
+            t.remove_peer(conn, false, &mut ctx!(self, now, memory));
+        }
+    }
+
+    /// Where the next bytes read from the connection go, for one vectored read:
+    /// fill the first slice before the second. `None` for a connection the session doesn't know.
+    pub fn recv_bufs(&mut self, conn: ConnId) -> Option<[&mut [u8]; 2]> {
+        let hash = self.routes.get(&conn)?;
+        self.torrents.get_mut(hash)?.recv_bufs(conn)
+    }
+
+    /// `n` bytes were read into `recv_bufs`.
+    pub fn received(&mut self, conn: ConnId, n: usize, now: Time) {
+        self.now = self.now.max(now);
+        let memory = self.memory_share();
+        if let Some(t) = self
+            .routes
+            .get(&conn)
+            .and_then(|h| self.torrents.get_mut(h))
+        {
+            t.received(conn, n, &mut ctx!(self, now, memory));
+        }
+        self.drain_dht_nodes();
+    }
+
+    /// For drivers that are handed bytes rather than reading them into place.
+    pub fn push(&mut self, conn: ConnId, mut data: &[u8], now: Time) {
+        while !data.is_empty() {
+            let Some([buf, _]) = self.recv_bufs(conn) else {
+                return;
+            };
+            let n = buf.len().min(data.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            self.received(conn, n, now);
+            data = &data[n..];
+        }
+    }
+
+    pub fn send_buf(&self, conn: ConnId) -> &[u8] {
+        match self.routes.get(&conn).and_then(|h| self.torrents.get(h)) {
+            Some(t) => t.send_buf(conn),
+            None => &[],
+        }
+    }
+
+    pub fn sent(&mut self, conn: ConnId, n: usize, now: Time) {
+        if let Some(t) = self
+            .routes
+            .get(&conn)
+            .and_then(|h| self.torrents.get_mut(h))
+        {
+            t.sent(conn, n, now);
+        }
+    }
+
+    pub fn datagram(&mut self, from: SocketAddr, data: &[u8], now: Time) {
+        if self.trackers.is_tracker(&from) {
+            self.trackers
+                .datagram(from, data, &self.peer_id, &mut self.rng, now, &mut self.out);
+            self.route_tracker_results(now);
+        } else if let Some(dht) = self.dht.as_mut() {
+            dht.datagram(from, data, now, &mut self.out);
+            self.route_dht_peers(now);
+        }
+    }
+
+    pub fn resolved(&mut self, id: u64, addrs: &[SocketAddr], now: Time) {
+        if self
+            .trackers
+            .resolved(id, addrs, &mut self.rng, now, &mut self.out)
+        {
+            self.route_tracker_results(now);
+        } else if let Some(dht) = self.dht.as_mut() {
+            dht.resolved(id, addrs, now, &mut self.out);
+        }
+    }
+
+    /// The body of an HTTP GET, or why there is none.
+    pub fn fetched(&mut self, id: u64, result: Result<Vec<u8>, String>, now: Time) {
+        if self.trackers.fetched(id, result) {
+            self.route_tracker_results(now);
+        }
+    }
+
+    pub fn hashed(&mut self, id: u64, digest: [u8; 20], now: Time) {
+        self.now = self.now.max(now);
+        let Some((hash, piece)) = self.jobs.remove(&id) else {
+            return;
+        };
+        let memory = self.memory_share();
+        if let Some(t) = self.torrents.get_mut(&hash) {
+            t.hashed(piece, digest, &mut ctx!(self, now, memory));
+        }
+    }
+
+    /// Runs timers; call when `deadline` has passed.
+    pub fn tick(&mut self, now: Time) {
+        self.now = self.now.max(now);
+        let memory = self.memory_share();
+        let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
+        for hash in hashes {
+            let t = self.torrents.get_mut(&hash).unwrap();
+            t.tick(&mut ctx!(self, now, memory));
+            for (url, req) in t.due_announces(now) {
+                self.trackers
+                    .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
+            }
+            if let Some(dht) = self.dht.as_mut() {
+                if t.lookup.is_some_and(|l| !dht.is_running(l)) {
+                    t.lookup_done(now);
+                }
+                if t.wants_lookup(now) {
+                    t.lookup = Some(dht.lookup(hash, now, &mut self.out));
+                }
+            }
+        }
+        self.trackers.tick(now, &mut self.out);
+        if let Some(dht) = self.dht.as_mut() {
+            dht.tick(now, &mut self.out);
+        }
+        self.route_tracker_results(now);
+        self.route_dht_peers(now);
+        self.drain_dht_nodes();
+        let active = self.torrents.values().any(|t| t.is_active());
+        self.next_tick = now + if active { ACTIVE_TICK } else { IDLE_TICK };
+    }
+
+    /// When `tick` is next due.
+    pub fn deadline(&self) -> Time {
+        [
+            Some(self.next_tick),
+            self.trackers.deadline(),
+            self.dht.as_ref().and_then(Dht::deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(self.next_tick)
+    }
+
+    /// The next thing for the driver to do. Work input left pending, such as
+    /// handing out blocks for what arrived, runs once the queue is empty.
+    pub fn poll_action(&mut self) -> Option<Action> {
+        if self.out.actions.is_empty() {
+            self.run_due();
+        }
+        self.out.actions.pop_front()
+    }
+
+    fn run_due(&mut self) {
+        let memory = self.memory_share();
+        let now = self.now;
+        for t in self.torrents.values_mut().filter(|t| t.assign_due()) {
+            t.assign(&mut ctx!(self, now, memory));
+        }
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.out.events.pop_front()
+    }
+
+    fn route_tracker_results(&mut self, now: Time) {
+        let memory = self.memory_share();
+        for result in self.trackers.take_results() {
+            if let Some(t) = self.torrents.get_mut(&result.torrent) {
+                t.announced(&result.url, result.reply, &mut ctx!(self, now, memory));
+            }
+        }
+    }
+
+    fn route_dht_peers(&mut self, now: Time) {
+        let Some(dht) = self.dht.as_mut() else { return };
+        let found = dht.take_found();
+        let memory = self.memory_share();
+        for (hash, peers) in found {
+            if let Some(t) = self.torrents.get_mut(&hash)
+                && !t.is_private()
+            {
+                t.add_peers(peers, Origin::Dht, &mut ctx!(self, now, memory));
+            }
+        }
+    }
+
+    fn drain_dht_nodes(&mut self) {
+        if self.dht_nodes.is_empty() {
+            return;
+        }
+        let nodes = std::mem::take(&mut self.dht_nodes);
+        if let Some(dht) = self.dht.as_mut() {
+            for addr in nodes.into_iter().filter(|a| a.is_ipv4()) {
+                dht.add_node([0xff; 20], addr);
+            }
+        }
+    }
+}

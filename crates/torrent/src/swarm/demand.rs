@@ -1,0 +1,231 @@
+use crate::id::{ReaderId, StreamId};
+use crate::{FileChoice, Metainfo, Time};
+use std::collections::HashSet;
+
+/// Bytes a second assumed for a file whose bitrate isn't given.
+const DEFAULT_BITRATE: u64 = 2_500_000;
+const URGENT_SECS: u64 = 3;
+const MIN_URGENT: u64 = 2 << 20;
+const READ_AHEAD_SECS: u64 = 60;
+const TAIL: u64 = 2 << 20;
+
+#[derive(Debug, Clone, Default)]
+pub struct StreamOptions {
+    /// The file's bitrate in bytes a second, when known.
+    pub bitrate: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileSpan {
+    pub index: usize,
+    pub offset: u64,
+    pub length: u64,
+}
+
+pub(crate) struct Reader {
+    pub id: ReaderId,
+    pub pos: u64,
+    pub last: Time,
+}
+
+pub(crate) struct Stream {
+    pub id: StreamId,
+    pub choice: FileChoice,
+    pub file: Option<FileSpan>,
+    pub failed: bool,
+    pub opts: StreamOptions,
+    pub readers: Vec<Reader>,
+    /// Where the latest read was, for when no reader is open.
+    pub cursor: u64,
+    pub last_read: Time,
+    pub delivered: u64,
+    /// The file's end has been fetched once.
+    pub tail_done: bool,
+}
+
+/// A piece some reader is waiting for or will soon reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Want {
+    pub piece: u32,
+    pub urgent: bool,
+    pub reverse: bool,
+}
+
+impl Stream {
+    pub fn new(id: StreamId, choice: FileChoice, opts: StreamOptions, now: Time) -> Stream {
+        Stream {
+            id,
+            choice,
+            file: None,
+            failed: false,
+            opts,
+            readers: Vec::new(),
+            cursor: 0,
+            last_read: now,
+            delivered: 0,
+            tail_done: false,
+        }
+    }
+
+    pub fn bitrate(&self) -> u64 {
+        self.opts
+            .bitrate
+            .filter(|b| *b > 0)
+            .unwrap_or(DEFAULT_BITRATE)
+    }
+
+    pub fn urgent_bytes(&self) -> u64 {
+        (self.bitrate() * URGENT_SECS).max(MIN_URGENT)
+    }
+
+    pub fn read_ahead_bytes(&self, budget: u64) -> u64 {
+        (self.bitrate() * READ_AHEAD_SECS)
+            .min(budget)
+            .max(self.urgent_bytes())
+    }
+
+    /// Reader positions, the most recent first; the cursor when none is open.
+    pub fn positions(&self) -> Vec<u64> {
+        let mut readers: Vec<&Reader> = self.readers.iter().collect();
+        readers.sort_by_key(|r| std::cmp::Reverse(r.last));
+        let mut out: Vec<u64> = readers.iter().map(|r| r.pos).collect();
+        if out.is_empty() {
+            out.push(self.cursor);
+        }
+        out
+    }
+
+    pub fn tail_range(&self) -> Option<(u64, u64)> {
+        let f = self.file?;
+        let start = f.length.saturating_sub(TAIL);
+        Some((f.offset + start, f.offset + f.length))
+    }
+}
+
+/// The pieces streams want, most pressing first: the newest reader's next seconds,
+/// the file's end until fetched once, other readers' next seconds, then read-ahead.
+pub(crate) fn wanted(
+    streams: &[&Stream],
+    meta: &Metainfo,
+    needs: impl Fn(u32) -> bool,
+    budget: u64,
+) -> Vec<Want> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |start: u64, end: u64, urgent: bool, reverse: bool| {
+        let range = meta.pieces_in(start, end);
+        let pieces: Box<dyn Iterator<Item = u32>> = if reverse {
+            Box::new(range.rev())
+        } else {
+            Box::new(range)
+        };
+        for piece in pieces {
+            if needs(piece) && seen.insert(piece) {
+                out.push(Want {
+                    piece,
+                    urgent,
+                    reverse,
+                });
+            }
+        }
+    };
+    let mut ahead = Vec::new();
+    for s in streams {
+        let Some(f) = s.file else { continue };
+        let urgent = s.urgent_bytes();
+        let positions = s.positions();
+        for (i, pos) in positions.iter().enumerate() {
+            let pos = (*pos).min(f.length);
+            push(
+                f.offset + pos,
+                f.offset + (pos + urgent).min(f.length),
+                true,
+                false,
+            );
+            if i == 0 {
+                if !s.tail_done
+                    && let Some((start, end)) = s.tail_range()
+                {
+                    push(start, end, true, true);
+                }
+                let window = s.read_ahead_bytes(budget / streams.len().max(1) as u64);
+                ahead.push((
+                    f.offset + pos + urgent,
+                    f.offset + (pos + window).min(f.length),
+                ));
+            }
+        }
+    }
+    for (start, end) in ahead {
+        push(start, end, false, false);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metainfo::tests::torrent;
+
+    fn meta() -> Metainfo {
+        Metainfo::from_torrent(&torrent(
+            &[("a.nfo", 1 << 20), ("b.mkv", 200 << 20)],
+            1 << 20,
+        ))
+        .unwrap()
+    }
+
+    fn stream(meta: &Metainfo) -> Stream {
+        let mut s = Stream::new(
+            StreamId(1),
+            FileChoice::Largest,
+            StreamOptions {
+                bitrate: Some(1 << 20),
+            },
+            Time::ZERO,
+        );
+        let index = meta.choose(&s.choice).unwrap();
+        let f = &meta.files()[index];
+        s.file = Some(FileSpan {
+            index,
+            offset: f.offset(),
+            length: f.length(),
+        });
+        s
+    }
+
+    #[test]
+    fn head_then_tail_then_read_ahead() {
+        let meta = meta();
+        let s = stream(&meta);
+        let w = wanted(&[&s], &meta, |_| true, 64 << 20);
+        let urgent: Vec<u32> = w.iter().filter(|w| w.urgent).map(|w| w.piece).collect();
+        assert_eq!(urgent, vec![1, 2, 3, 200, 199]);
+        assert!(w.iter().filter(|w| w.reverse).all(|w| w.piece >= 199));
+        let ahead: Vec<u32> = w.iter().filter(|w| !w.urgent).map(|w| w.piece).collect();
+        assert_eq!(ahead.first(), Some(&4));
+        assert_eq!(ahead.len(), 60 - 3);
+    }
+
+    #[test]
+    fn follows_the_newest_reader_and_skips_held_pieces() {
+        let meta = meta();
+        let mut s = stream(&meta);
+        s.tail_done = true;
+        s.readers.push(Reader {
+            id: ReaderId(1),
+            pos: 0,
+            last: Time::from_millis(1),
+        });
+        s.readers.push(Reader {
+            id: ReaderId(2),
+            pos: 100 << 20,
+            last: Time::from_millis(2),
+        });
+        let w = wanted(&[&s], &meta, |p| p != 102, 8 << 20);
+        let urgent: Vec<u32> = w.iter().filter(|w| w.urgent).map(|w| w.piece).collect();
+        assert_eq!(urgent, vec![101, 103, 1, 2, 3]);
+        let ahead: Vec<u32> = w.iter().filter(|w| !w.urgent).map(|w| w.piece).collect();
+        assert_eq!(ahead, vec![104, 105, 106, 107, 108]);
+    }
+}

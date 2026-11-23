@@ -1,0 +1,103 @@
+use crate::InfoHash;
+use crate::id::{ConnId, ReaderId, StreamId};
+use crate::store::Chunk;
+use std::collections::VecDeque;
+use std::fmt;
+use std::net::SocketAddr;
+
+/// Something only the driver can do. Each names the call that reports back.
+#[derive(Debug)]
+pub enum Action {
+    /// Open a TCP connection, then call `connected` or `closed`.
+    Connect { conn: ConnId, addr: SocketAddr },
+    /// The connection has bytes to send: write `send_buf` until it is empty or the socket blocks.
+    Flush(ConnId),
+    /// Close the connection; no call follows.
+    Close(ConnId),
+    /// Send a datagram from the shared UDP socket.
+    Send { to: SocketAddr, data: Vec<u8> },
+    /// Resolve a host name, then call `resolved`.
+    Resolve { id: u64, host: String, port: u16 },
+    /// An HTTP(S) GET, then call `fetched`.
+    Get { id: u64, url: String },
+    /// SHA-1 of the data, then call `hashed`.
+    Hash { id: u64, data: Chunk },
+    /// A read that was pending can be retried.
+    Wake(ReaderId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Metadata {
+        torrent: InfoHash,
+        name: String,
+        files: usize,
+        piece_length: u32,
+    },
+    /// The stream's file is chosen and can be read.
+    StreamReady {
+        stream: StreamId,
+        file: usize,
+        name: String,
+        length: u64,
+    },
+    StreamFailed {
+        stream: StreamId,
+        reason: Failure,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    NoFile,
+    /// The stream or its torrent was closed.
+    Closed,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Failure::NoFile => "no such file in the torrent",
+            Failure::Closed => "closed",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum Read {
+    Data(Vec<Chunk>),
+    /// Nothing yet: a `Wake` comes when there may be.
+    Pending,
+    End,
+    Failed(Failure),
+}
+
+#[derive(Default)]
+pub(crate) struct Outbox {
+    pub actions: VecDeque<Action>,
+    pub events: VecDeque<Event>,
+    next_id: u64,
+}
+
+impl Outbox {
+    pub fn act(&mut self, action: Action) {
+        self.actions.push_back(action);
+    }
+
+    pub fn emit(&mut self, event: Event) {
+        self.events.push_back(event);
+    }
+
+    /// Asks for one `Flush` until the connection's buffer has been drained.
+    pub fn flush(&mut self, conn: ConnId, queued: &mut bool) {
+        if !*queued {
+            *queued = true;
+            self.act(Action::Flush(conn));
+        }
+    }
+
+    pub fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}

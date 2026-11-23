@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/cli", "crates/engine", "crates/torrent"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/AIOStreams/torrent"
+publish = false
+
+[workspace.dependencies]
+aiostreams-torrent = { path = "crates/torrent" }
+aiostreams-torrent-engine = { path = "crates/engine" }
+log = "0.4"
+mio = { version = "1", features = ["net", "os-poll"] }
+sha1 = "0.10"
+ureq = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+debug = 1
