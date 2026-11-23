@@ -30,7 +30,8 @@ fn parse(target: &str) -> Result<Source, Box<dyn Error>> {
 }
 
 /// Reads a file of a torrent from its start the way a player would, and
-/// prints when each step lands. `--status` adds a line a second.
+/// prints when each step lands. `--status` adds a line a second; `--again` reads
+/// it again after closing the stream and waiting that many seconds.
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut target = None;
     let mut choice = FileChoice::Largest;
@@ -39,6 +40,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut status = false;
     let mut stats = false;
     let mut rate: Option<f64> = None;
+    let mut again: Option<u64> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -50,6 +52,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             "--status" => status = true,
             "--stats" => stats = true,
             "--rate" => rate = Some(value()?.parse::<f64>()? * 1048576.0),
+            "--again" => again = Some(value()?.parse()?),
             other => target = Some(other.to_string()),
         }
     }
@@ -64,7 +67,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let hash = engine.add(source)?;
-    let stream = engine.open(hash, choice, opts)?;
+    let stream = engine.open(hash, choice.clone(), opts.clone())?;
     println!("{} added {hash}", at());
     let (name, length) = loop {
         match stream.file(Duration::from_secs(1))? {
@@ -213,6 +216,35 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
     if let Some(u) = usage::now() {
         println!("{u}");
+    }
+    if let Some(secs) = again {
+        drop(stream);
+        thread::sleep(Duration::from_secs(secs));
+        let s = engine.stats(hash)?.unwrap_or_default();
+        println!(
+            "\n{secs} s without a stream: {} connected | memory {:.1} MiB{}",
+            s.connected,
+            s.memory as f64 / 1048576.0,
+            if s.parked { " | parked" } else { "" }
+        );
+        let opened = Instant::now();
+        let stream = engine.open(hash, choice, opts)?;
+        let mut reader = stream.reader()?;
+        let (mut offset, mut first) = (0, None);
+        while offset < want {
+            let chunks = reader.read(offset, READ_SIZE)?;
+            if chunks.is_empty() {
+                break;
+            }
+            first.get_or_insert(opened.elapsed());
+            offset += chunks.iter().map(|c| c.len() as u64).sum::<u64>();
+        }
+        println!(
+            "again: first byte {:.0} ms, {:.1} MiB in {:.2} s",
+            first.unwrap_or_default().as_secs_f64() * 1000.0,
+            offset as f64 / 1048576.0,
+            opened.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }

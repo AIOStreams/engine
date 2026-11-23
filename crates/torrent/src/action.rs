@@ -24,8 +24,10 @@ pub enum Action {
     Get { id: u64, url: String },
     /// SHA-1 of the data, then call `hashed`.
     Hash { id: u64, data: Chunk },
-    /// Write a verified piece to the torrent's disk cache, then call `written`.
+    /// Open the torrent's disk cache, then call `restore_cache` with what it holds.
     /// Cache actions must run in the order given.
+    OpenCache { torrent: InfoHash },
+    /// Write a verified piece to the torrent's disk cache, then call `written`.
     Write {
         torrent: InfoHash,
         piece: u32,
@@ -39,7 +41,7 @@ pub enum Action {
     },
     /// Delete these pieces from the torrent's disk cache.
     Discard { torrent: InfoHash, pieces: Vec<u32> },
-    /// The torrent was removed; its disk cache stays for `restore_cache` later.
+    /// Nothing uses the torrent's disk cache until the next `OpenCache`; its files stay.
     CloseCache { torrent: InfoHash },
     /// A read that was pending can be retried.
     Wake(ReaderId),

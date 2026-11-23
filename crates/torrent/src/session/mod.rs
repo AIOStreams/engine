@@ -115,10 +115,11 @@ impl Session {
         &self.peer_id
     }
 
-    /// Splits the disk cache evenly between the torrents added, shrinking any that
-    /// now hold more than their share.
+    /// Splits the disk cache evenly between the torrents not parked, shrinking any
+    /// that now hold more than their share.
     fn share_disk(&mut self, now: Time) {
-        self.disk_share = self.config.disk / self.torrents.len().max(1) as u64;
+        let open = self.torrents.values().filter(|t| !t.is_parked()).count();
+        self.disk_share = self.config.disk / open.max(1) as u64;
         let memory = self.memory_share();
         for t in self.torrents.values_mut() {
             t.fit_disk(self.disk_share, &mut ctx!(self, now, memory));
@@ -147,10 +148,14 @@ impl Session {
             None => {
                 self.torrents
                     .insert(hash, Torrent::new(source, &self.config, now));
-                self.share_disk(now);
+                self.admit(hash, now);
                 false
             }
         };
+        let memory = self.memory_share();
+        if let Some(t) = self.torrents.get_mut(&hash) {
+            t.open_cache(&mut ctx!(self, now, memory));
+        }
         if !had_meta && let Some(meta) = self.torrents[&hash].metainfo() {
             self.out.emit(Event::Metadata {
                 torrent: hash,
@@ -164,22 +169,12 @@ impl Session {
     }
 
     pub fn remove(&mut self, hash: InfoHash, now: Time) {
-        let memory = self.memory_share();
-        let Some(mut t) = self.torrents.remove(&hash) else {
+        if !self.torrents.contains_key(&hash) {
             return;
-        };
+        }
+        self.park(hash, now);
+        self.torrents.remove(&hash);
         self.share_disk(now);
-        t.remove_all(&mut ctx!(self, now, memory));
-        if self.config.disk > 0 {
-            self.out.act(Action::CloseCache { torrent: hash });
-        }
-        for (url, req) in t.stop_announces() {
-            self.trackers
-                .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
-        }
-        if let (Some(dht), Some(lookup)) = (self.dht.as_mut(), t.lookup) {
-            dht.cancel(lookup);
-        }
         let streams: Vec<StreamId> = self
             .streams
             .iter()
@@ -195,6 +190,42 @@ impl Session {
             });
         }
         self.jobs.retain(|_, (h, _)| *h != hash);
+    }
+
+    fn park(&mut self, hash: InfoHash, now: Time) {
+        let memory = self.memory_share();
+        let Some(t) = self.torrents.get_mut(&hash) else {
+            return;
+        };
+        for (url, req) in t.stop_announces() {
+            self.trackers
+                .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
+        }
+        if let (Some(dht), Some(lookup)) = (self.dht.as_mut(), t.lookup.take()) {
+            dht.cancel(lookup);
+        }
+        t.park(&mut ctx!(self, now, memory));
+        log::debug!("{hash}: parked");
+    }
+
+    fn admit(&mut self, keep: InfoHash, now: Time) {
+        loop {
+            let active = self.torrents.values().filter(|t| !t.is_parked()).count();
+            if active <= self.config.max_active {
+                break;
+            }
+            let oldest = self
+                .torrents
+                .iter()
+                .filter(|(h, t)| **h != keep && !t.is_parked() && !t.is_active())
+                .min_by_key(|(_, t)| t.last_used())
+                .map(|(h, _)| *h);
+            let Some(hash) = oldest else {
+                break;
+            };
+            self.park(hash, now);
+        }
+        self.share_disk(now);
     }
 
     /// Asks trackers how many seeders and leechers each torrent has, without joining any
@@ -322,6 +353,7 @@ impl Session {
         let memory = self.memory_share();
         let t = self.torrents.get_mut(&hash).unwrap();
         t.open(id, choice, opts, &mut ctx!(self, now, memory));
+        self.admit(hash, now);
         self.next_tick = now;
         Ok(id)
     }
@@ -334,7 +366,7 @@ impl Session {
         let readers = self
             .torrents
             .get_mut(&hash)
-            .map(|t| t.close(stream))
+            .map(|t| t.close(stream, self.now))
             .unwrap_or_default();
         for reader in &readers {
             self.readers.remove(reader);
@@ -552,6 +584,18 @@ impl Session {
     pub fn tick(&mut self, now: Time) {
         self.now = self.now.max(now);
         self.expire_incoming(now);
+        let idle: Vec<InfoHash> = self
+            .torrents
+            .iter()
+            .filter(|(_, t)| t.should_park(now))
+            .map(|(h, _)| *h)
+            .collect();
+        for &hash in &idle {
+            self.park(hash, now);
+        }
+        if !idle.is_empty() {
+            self.share_disk(now);
+        }
         let memory = self.memory_share();
         let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
         for hash in hashes {

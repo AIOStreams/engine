@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         Some("scrape") => scrape::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats]; stream: [--listen ADDR])
+                "usage: torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
        torrent scrape <info hash | magnet>... [--source S]..."
             );
             return ExitCode::from(2);

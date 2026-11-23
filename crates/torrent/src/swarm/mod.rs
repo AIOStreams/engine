@@ -41,6 +41,9 @@ const TRIM_EVERY: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(20);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const LOOKUP_EVERY: Duration = Duration::from_secs(300);
+/// Long enough without a stream that a re-open or the next file of a pack finds
+/// its peers still connected.
+const PARK_AFTER: Duration = Duration::from_secs(90);
 const MIN_ANNOUNCE: Duration = Duration::from_secs(120);
 const MAX_ANNOUNCE: Duration = Duration::from_secs(1800);
 const ANNOUNCE_RETRY: Duration = Duration::from_secs(60);
@@ -92,6 +95,9 @@ pub(crate) struct Torrent {
     pieces: Option<Pieces>,
     store: MemoryStore,
     cached: DiskCache,
+    cache_open: bool,
+    parked: bool,
+    last_used: Time,
     /// Pieces being read back from the disk cache.
     loading: HashSet<u32>,
     /// Pieces read back from a cache that wasn't closed cleanly, waiting on their hash.
@@ -130,6 +136,9 @@ impl Torrent {
             pieces: None,
             store: MemoryStore::default(),
             cached: DiskCache::default(),
+            cache_open: false,
+            parked: false,
+            last_used: now,
             loading: HashSet::new(),
             rechecks: HashMap::new(),
             streams: Vec::new(),
@@ -192,6 +201,51 @@ impl Torrent {
         !self.streams.is_empty()
     }
 
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    pub fn last_used(&self) -> Time {
+        self.last_used
+    }
+
+    pub fn should_park(&self, now: Time) -> bool {
+        !self.parked && self.streams.is_empty() && now.since(self.last_used) >= PARK_AFTER
+    }
+
+    /// Drops every connection and all it holds in memory, keeping the metainfo, the
+    /// peers it knows and the disk cache's files. Trackers should hear `stop_announces`.
+    pub fn park(&mut self, ctx: &mut Ctx) {
+        self.parked = true;
+        self.remove_all(ctx);
+        for a in &mut self.announces {
+            a.started = false;
+        }
+        if let Some(meta) = &self.meta {
+            self.pieces = Some(Pieces::new(meta.clone()));
+        }
+        self.store = MemoryStore::default();
+        self.loading.clear();
+        self.rechecks.clear();
+        self.doubts.clear();
+        self.close_cache(ctx);
+        self.wants_dirty = true;
+    }
+
+    fn unpark(&mut self, ctx: &mut Ctx) {
+        if !self.parked {
+            return;
+        }
+        self.parked = false;
+        for a in &mut self.announces {
+            a.next = ctx.now;
+            a.fails = 0;
+        }
+        self.lookup_next = ctx.now;
+        self.book.wake_all();
+        self.open_cache(ctx);
+    }
+
     // Discovery
 
     fn announce_request(&self, event: AnnounceEvent) -> AnnounceRequest {
@@ -212,6 +266,9 @@ impl Torrent {
 
     pub fn due_announces(&mut self, now: Time) -> Vec<(String, AnnounceRequest)> {
         let mut due = Vec::new();
+        if self.parked {
+            return due;
+        }
         for i in 0..self.announces.len() {
             let a = &self.announces[i];
             if a.pending || a.next > now {
@@ -242,6 +299,9 @@ impl Torrent {
             return;
         };
         a.pending = false;
+        if self.parked {
+            return;
+        }
         match reply {
             Ok(reply) => {
                 a.started = true;
@@ -268,7 +328,7 @@ impl Torrent {
     }
 
     pub fn wants_lookup(&self, now: Time) -> bool {
-        !self.private && self.lookup.is_none() && now >= self.lookup_next
+        !self.private && !self.parked && self.lookup.is_none() && now >= self.lookup_next
     }
 
     pub fn lookup_done(&mut self, now: Time) {
@@ -323,7 +383,7 @@ impl Torrent {
     }
 
     fn dial(&mut self, ctx: &mut Ctx) {
-        if !ctx.online {
+        if !ctx.online || self.parked {
             return;
         }
         let target = self.peer_target(ctx.config, ctx.now);
@@ -383,7 +443,7 @@ impl Torrent {
         first: &[u8],
         ctx: &mut Ctx,
     ) -> bool {
-        if self.peers.len() >= ctx.config.start_peers || self.book.is_banned(addr) {
+        if self.parked || self.peers.len() >= ctx.config.start_peers || self.book.is_banned(addr) {
             return false;
         }
         let mut p = Peer::new(conn, addr, ctx.now);
@@ -916,6 +976,7 @@ impl Torrent {
         self.name = Some(meta.name().to_string());
         self.pieces = Some(pieces);
         self.meta = Some(meta.clone());
+        self.open_cache(ctx);
         ctx.out.emit(Event::Metadata {
             torrent: self.hash,
             name: meta.name().to_string(),
@@ -1321,6 +1382,8 @@ impl Torrent {
     // Streams
 
     pub fn open(&mut self, id: StreamId, choice: FileChoice, opts: StreamOptions, ctx: &mut Ctx) {
+        self.unpark(ctx);
+        self.last_used = ctx.now;
         self.streams.push(Stream::new(id, choice, opts, ctx.now));
         self.resolve_streams(ctx);
         self.wants_dirty = true;
@@ -1328,7 +1391,8 @@ impl Torrent {
         self.assign_due = true;
     }
 
-    pub fn close(&mut self, id: StreamId) -> Vec<ReaderId> {
+    pub fn close(&mut self, id: StreamId, now: Time) -> Vec<ReaderId> {
+        self.last_used = now;
         let Some(i) = self.streams.iter().position(|s| s.id == id) else {
             return Vec::new();
         };
@@ -1341,13 +1405,29 @@ impl Torrent {
 
     // Disk cache
 
+    pub fn open_cache(&mut self, ctx: &mut Ctx) {
+        if ctx.config.disk > 0 && self.meta.is_some() && !self.cache_open && !self.parked {
+            self.cache_open = true;
+            ctx.out.act(Action::OpenCache { torrent: self.hash });
+        }
+    }
+
+    fn close_cache(&mut self, ctx: &mut Ctx) {
+        if self.cache_open {
+            self.cache_open = false;
+            self.cached = DiskCache::default();
+            ctx.out.act(Action::CloseCache { torrent: self.hash });
+        }
+    }
+
     fn cache(&mut self, piece: u32, buf: &Arc<Vec<u8>>, ctx: &mut Ctx) {
         let Some(meta) = self.meta.as_ref() else {
             return;
         };
         let piece_length = meta.piece_length() as u64;
         let (len, budget) = (buf.len() as u64, ctx.disk);
-        if budget < piece_length
+        if !self.cache_open
+            || budget < piece_length
             || self.cached.contains(piece)
             || !self.cached.has_room_to_write(len)
         {
@@ -1521,6 +1601,9 @@ impl Torrent {
     }
 
     pub fn restore_cache(&mut self, held: &[u32], trusted: bool, ctx: &mut Ctx) {
+        if !self.cache_open {
+            return;
+        }
         let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
             return;
         };
@@ -1632,6 +1715,7 @@ impl Torrent {
         max: usize,
         ctx: &mut Ctx,
     ) -> Read {
+        self.last_used = ctx.now;
         let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) else {
             return Read::Failed(Failure::Closed);
         };
@@ -1774,6 +1858,9 @@ impl Torrent {
     }
 
     pub fn tick(&mut self, ctx: &mut Ctx) {
+        if self.parked {
+            return;
+        }
         let now = ctx.now;
         let late: Vec<ConnId> = self
             .peers
@@ -1969,6 +2056,7 @@ impl Torrent {
             held: pieces.map_or(0, |p| p.have.count()),
             piece_length: self.meta.as_ref().map_or(0, |m| m.piece_length()),
             memory: self.store.bytes() + pieces.map_or(0, |p| p.partial_bytes() + p.pool_bytes()),
+            parked: self.parked,
         }
     }
 
@@ -2076,4 +2164,6 @@ pub struct TorrentStats {
     pub held: u32,
     pub piece_length: u32,
     pub memory: u64,
+    /// Holding no connections and nothing in memory until a stream is opened.
+    pub parked: bool,
 }

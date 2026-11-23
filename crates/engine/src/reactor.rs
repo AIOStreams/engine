@@ -319,6 +319,7 @@ impl Reactor {
                 }
                 Action::Get { id, url } => self.workers.run(Job::Get { id, url }),
                 Action::Hash { id, data } => self.workers.run(Job::Hash { id, data }),
+                Action::OpenCache { torrent } => self.cache(DiskJob::Open(torrent)),
                 Action::Write {
                     torrent,
                     piece,
@@ -353,9 +354,6 @@ impl Reactor {
 
     fn forward_events(&mut self) {
         while let Some(event) = self.session.poll_event() {
-            if let Event::Metadata { torrent, .. } = &event {
-                self.cache(DiskJob::Open(*torrent));
-            }
             if let Event::StreamReady { stream, .. } | Event::StreamFailed { stream, .. } = &event
                 && let Some(waits) = self.file_waits.remove(stream)
             {

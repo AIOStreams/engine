@@ -41,6 +41,9 @@ pub struct Config {
     /// Bytes of verified pieces kept on disk across torrents when the host gives
     /// the engine somewhere to keep them; none by default.
     pub disk: u64,
+    /// Torrents holding connections at once. Opening one more parks the least
+    /// recently used torrent without a stream.
+    pub max_active: usize,
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -71,12 +74,12 @@ pub const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
 
 impl Config {
     pub fn new(profile: Profile) -> Config {
-        let (start_peers, steady_peers, half_open, memory) = match profile {
-            Profile::Phone => (40, 20, 24, 48 << 20),
-            Profile::Tv => (40, 20, 24, 48 << 20),
-            Profile::Lite => (30, 15, 16, 40 << 20),
-            Profile::Desktop => (100, 40, 64, 128 << 20),
-            Profile::Server => (120, 50, 96, 512 << 20),
+        let (start_peers, steady_peers, half_open, memory, max_active) = match profile {
+            Profile::Phone => (40, 20, 24, 48 << 20, 3),
+            Profile::Tv => (40, 20, 24, 48 << 20, 3),
+            Profile::Lite => (30, 15, 16, 40 << 20, 2),
+            Profile::Desktop => (100, 40, 64, 128 << 20, 6),
+            Profile::Server => (120, 50, 96, 512 << 20, 32),
         };
         Config {
             profile,
@@ -99,6 +102,7 @@ impl Config {
             utp: true,
             utp_only: false,
             disk: 0,
+            max_active,
         }
     }
 }
