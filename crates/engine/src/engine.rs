@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::net::{Bind, Net};
 use crate::reactor::{Command, LISTEN, Reactor, WAKER};
+use crate::socks::{self, Proxy, Route};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
@@ -59,6 +60,9 @@ pub struct Options {
     /// between runs, so the next run starts warm.
     pub state: Option<PathBuf>,
     pub bind: Option<Bind>,
+    /// A SOCKS5 proxy all traffic goes through. Without UDP relaying from it,
+    /// there is no DHT and no UDP tracker, rather than any traffic around it.
+    pub proxy: Option<Proxy>,
 }
 
 /// What trackers and the engine's memory say of a torrent.
@@ -79,6 +83,7 @@ impl Engine {
     pub fn start_with(mut config: Config, options: Options) -> io::Result<Engine> {
         let state = options.state.map(State::open).transpose()?.map(Arc::new);
         let net = Net::new(options.bind);
+        let route = options.proxy.as_ref().map(|p| route(p, &net)).transpose()?;
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let (commands, command_rx) = channel();
@@ -89,7 +94,8 @@ impl Engine {
             _ => 1,
         };
         let user_agent = config.client.clone();
-        let workers = Workers::start(hashers, 2, user_agent, &net, done_tx, waker.clone());
+        let proxy = options.proxy.as_ref();
+        let workers = Workers::start(hashers, 2, user_agent, &net, proxy, done_tx, waker.clone());
         let listener = match config.listen {
             Some(port) => {
                 let mut l = net.listener(port)?;
@@ -105,6 +111,7 @@ impl Engine {
             poll,
             session,
             net,
+            route,
             command_rx,
             done_rx,
             events_tx,
@@ -206,6 +213,26 @@ impl Drop for Engine {
             let _ = thread.join();
         }
     }
+}
+
+/// Reaches the proxy and asks it to relay datagrams.
+fn route(proxy: &Proxy, net: &Net) -> io::Result<Route> {
+    let addr = proxy.resolve()?;
+    let relay = match net
+        .connect_blocking(addr, socks::SETUP)
+        .and_then(|stream| proxy.associate(stream))
+    {
+        Ok(relay) => Some(relay),
+        Err(e) => {
+            log::warn!("the proxy relays no UDP ({e}): no DHT and no UDP trackers");
+            None
+        }
+    };
+    Ok(Route {
+        addr,
+        auth: proxy.auth.clone(),
+        relay,
+    })
 }
 
 fn random_seed() -> u64 {

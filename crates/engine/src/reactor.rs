@@ -1,4 +1,6 @@
+use crate::dns;
 use crate::net::Net;
+use crate::socks::{self, Route};
 use crate::state::{Outcome, PEERS_KEPT, State};
 use crate::workers::{Done, Job, Workers};
 use aiostreams_torrent::{
@@ -21,6 +23,7 @@ const FIRST_CONN: usize = 3;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
 const NET_CHECK: Duration = Duration::from_secs(2);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Call = Box<dyn FnOnce(&mut Session, Time) + Send>;
 
@@ -52,6 +55,8 @@ struct Conn {
     id: ConnId,
     stream: TcpStream,
     connected: bool,
+    /// The handshake with the proxy, while the proxy is connecting it.
+    socks: Option<Box<socks::Handshake>>,
 }
 
 struct PendingRead {
@@ -69,6 +74,10 @@ pub(crate) struct Reactor {
     udp: Option<UdpSocket>,
     net: Net,
     net_checked: Option<Instant>,
+    proxy: Option<Route>,
+    /// Name lookups sent through the proxy, by query id: the session's id, the port and when.
+    lookups: HashMap<u16, (u64, u16, Instant)>,
+    next_lookup: u16,
     pub commands: Receiver<Command>,
     pub done: Receiver<Done>,
     pub events: Sender<Event>,
@@ -91,6 +100,7 @@ impl Reactor {
         poll: Poll,
         session: Session,
         net: Net,
+        proxy: Option<Route>,
         commands: Receiver<Command>,
         done: Receiver<Done>,
         events: Sender<Event>,
@@ -105,6 +115,9 @@ impl Reactor {
             udp: None,
             net,
             net_checked: None,
+            proxy,
+            lookups: HashMap::new(),
+            next_lookup: 0,
             commands,
             done,
             events,
@@ -143,6 +156,7 @@ impl Reactor {
             }
             let now = self.now();
             self.check_network(now);
+            self.expire_lookups(now);
             for event in events.iter() {
                 match event.token() {
                     WAKER => {}
@@ -268,11 +282,21 @@ impl Reactor {
                 }
                 Action::Close(conn) => self.drop_conn(conn, false, now),
                 Action::Send { to, data } => {
-                    if let Some(udp) = &self.udp
-                        && let Err(e) = udp.send_to(&data, to)
-                    {
+                    let Some(udp) = &self.udp else { continue };
+                    let sent = match &self.proxy {
+                        None => udp.send_to(&data, to),
+                        Some(Route {
+                            relay: Some((_, relay)),
+                            ..
+                        }) => udp.send_to(&socks::wrap(to, &data), *relay),
+                        Some(_) => continue,
+                    };
+                    if let Err(e) = sent {
                         log::trace!("datagram to {to} not sent: {e}");
                     }
+                }
+                Action::Resolve { id, host, port } if self.proxy.is_some() => {
+                    self.resolve_proxied(id, &host, port, now)
                 }
                 Action::Resolve { id, host, port } => {
                     self.workers.run(Job::Resolve { id, host, port })
@@ -441,13 +465,13 @@ impl Reactor {
                 continue;
             }
             let _ = stream.set_nodelay(true);
-            let connected = true;
             self.conns.insert(
                 token,
                 Conn {
                     id: conn,
                     stream,
-                    connected,
+                    connected: true,
+                    socks: None,
                 },
             );
             self.tokens.insert(conn, token);
@@ -455,7 +479,14 @@ impl Reactor {
     }
 
     fn connect(&mut self, conn: ConnId, addr: SocketAddr, now: Time) {
-        let mut stream = match self.net.connect(addr) {
+        let (to, socks) = match &self.proxy {
+            Some(route) => {
+                let h = socks::Handshake::connect(addr, route.auth.clone());
+                (route.addr, Some(Box::new(h)))
+            }
+            None => (addr, None),
+        };
+        let mut stream = match self.net.connect(to) {
             Ok(stream) => stream,
             Err(_) => return self.session.closed(conn, now),
         };
@@ -476,6 +507,7 @@ impl Reactor {
                 id: conn,
                 stream,
                 connected: false,
+                socks,
             },
         );
         self.tokens.insert(conn, token);
@@ -504,17 +536,110 @@ impl Reactor {
             match c.stream.peer_addr() {
                 Ok(_) => {
                     c.connected = true;
-                    self.session.connected(id, now);
+                    match c.socks.as_mut() {
+                        Some(h) => {
+                            let greeting = h.take_output();
+                            if c.stream.write_all(&greeting).is_err() {
+                                return self.drop_conn(id, true, now);
+                            }
+                        }
+                        None => self.session.connected(id, now),
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::NotConnected => return,
                 Err(_) => return self.drop_conn(id, true, now),
             }
+        }
+        if self.conns.get(&token).is_some_and(|c| c.socks.is_some()) {
+            if readable {
+                self.negotiate(token, now);
+            }
+            return;
         }
         if readable {
             self.receive(token, now);
         }
         if writable {
             self.flush(token, now);
+        }
+    }
+
+    /// Looks a name up through the proxy's relay; with no relay there is no UDP to
+    /// look it up for.
+    fn resolve_proxied(&mut self, id: u64, host: &str, port: u16, now: Time) {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return self.session.resolved(id, &[SocketAddr::new(ip, port)], now);
+        }
+        let relay = self
+            .proxy
+            .as_ref()
+            .and_then(|r| r.relay.as_ref())
+            .map(|(_, a)| *a);
+        let query_id = self.next_lookup;
+        self.next_lookup = self.next_lookup.wrapping_add(1);
+        let (Some(relay), Some(udp), Some(query)) = (relay, &self.udp, dns::query(query_id, host))
+        else {
+            return self.session.resolved(id, &[], now);
+        };
+        if udp
+            .send_to(&socks::wrap(dns::RESOLVER, &query), relay)
+            .is_err()
+        {
+            return self.session.resolved(id, &[], now);
+        }
+        self.lookups.insert(query_id, (id, port, Instant::now()));
+    }
+
+    /// Gives up on lookups the resolver didn't answer.
+    fn expire_lookups(&mut self, now: Time) {
+        if self.lookups.is_empty() {
+            return;
+        }
+        let late: Vec<u16> = self
+            .lookups
+            .iter()
+            .filter(|(_, (_, _, at))| at.elapsed() > LOOKUP_TIMEOUT)
+            .map(|(q, _)| *q)
+            .collect();
+        for q in late {
+            if let Some((id, _, _)) = self.lookups.remove(&q) {
+                self.session.resolved(id, &[], now);
+            }
+        }
+    }
+
+    /// Moves a connection's handshake with the proxy along; the session hears of the
+    /// connection once the proxy has made it.
+    fn negotiate(&mut self, token: Token, now: Time) {
+        let Some(c) = self.conns.get_mut(&token) else {
+            return;
+        };
+        let id = c.id;
+        let mut buf = [0u8; 512];
+        let n = match c.stream.read(&mut buf) {
+            Ok(0) => return self.drop_conn(id, true, now),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+            Err(_) => return self.drop_conn(id, true, now),
+        };
+        let Some(h) = c.socks.as_mut() else {
+            return;
+        };
+        match h.received(&buf[..n]) {
+            Ok(None) => {
+                let out = h.take_output();
+                if !out.is_empty() && c.stream.write_all(&out).is_err() {
+                    self.drop_conn(id, true, now);
+                }
+            }
+            Ok(Some(_)) => {
+                c.socks = None;
+                self.session.connected(id, now);
+            }
+            Err(e) => {
+                log::debug!("the proxy did not connect {id:?}: {e}");
+                self.drop_conn(id, true, now);
+            }
         }
     }
 
@@ -575,9 +700,33 @@ impl Reactor {
         let Some(udp) = self.udp.as_ref() else {
             return;
         };
+        let relay = self
+            .proxy
+            .as_ref()
+            .map(|route| route.relay.as_ref().map(|(_, relay)| *relay));
         loop {
             match udp.recv_from(&mut self.datagram) {
-                Ok((n, from)) => self.session.datagram(from, &self.datagram[..n], now),
+                Ok((n, from)) => match relay {
+                    None => self.session.datagram(from, &self.datagram[..n], now),
+                    Some(Some(relay)) if from == relay => {
+                        let Some((from, data)) = socks::unwrap(&self.datagram[..n]) else {
+                            continue;
+                        };
+                        if from == dns::RESOLVER
+                            && let Some((query, addrs)) = dns::answer(data)
+                            && let Some((id, port, _)) = self.lookups.remove(&query)
+                        {
+                            let addrs: Vec<SocketAddr> = addrs
+                                .into_iter()
+                                .map(|ip| SocketAddr::from((ip, port)))
+                                .collect();
+                            self.session.resolved(id, &addrs, now);
+                        } else {
+                            self.session.datagram(from, data, now);
+                        }
+                    }
+                    Some(_) => {}
+                },
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => {}

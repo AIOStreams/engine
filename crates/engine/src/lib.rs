@@ -1,6 +1,8 @@
+mod dns;
 mod engine;
 mod net;
 mod reactor;
+mod socks;
 mod source;
 mod state;
 mod stats;
@@ -11,6 +13,7 @@ pub use aiostreams_stream::Stats;
 pub use aiostreams_torrent as torrent;
 pub use engine::{Engine, Options, Scrape};
 pub use net::Bind;
+pub use socks::Proxy;
 pub use state::{LastOutcome, Outcome};
 pub use stream::{Reader, Stream};
 

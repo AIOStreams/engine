@@ -1,4 +1,5 @@
 use crate::net::Net;
+use crate::socks::Proxy;
 use crate::state;
 use aiostreams_torrent::Chunk;
 use mio::Waker;
@@ -55,14 +56,19 @@ impl Workers {
         io: usize,
         user_agent: String,
         net: &Net,
+        proxy: Option<&Proxy>,
         done: Sender<Done>,
         waker: Arc<Waker>,
     ) -> Workers {
+        let proxy = proxy.and_then(|p| ureq::Proxy::new(&p.url()).ok());
+        let routed = proxy.is_some();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .user_agent(user_agent)
+            .proxy(proxy)
             .build();
         let agent = match net.bind() {
+            _ if routed => config.into(),
             None => config.into(),
             Some(_) => {
                 let connector = ().chain(BoundTcp(net.clone())).chain(RustlsConnector::default());
