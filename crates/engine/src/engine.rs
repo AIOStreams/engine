@@ -246,6 +246,25 @@ impl Engine {
             .call(move |session, now| session.remove(hash, now))
     }
 
+    /// Removes a torrent and deletes its kept files and cached pieces.
+    pub fn delete(&self, hash: InfoHash) -> Result<(), Error> {
+        if !self.shared.send(Command::Delete(hash)) {
+            return Err(Error::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Every torrent added, with its stats.
+    pub fn torrents(&self) -> Result<Vec<(InfoHash, TorrentStats)>, Error> {
+        self.shared.call(|session, _| {
+            let hashes: Vec<InfoHash> = session.torrents().collect();
+            hashes
+                .into_iter()
+                .filter_map(|h| Some((h, session.stats(h)?)))
+                .collect()
+        })
+    }
+
     /// Starts streaming one file of a torrent already added.
     pub fn open(
         &self,

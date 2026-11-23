@@ -32,6 +32,18 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Its name in hosts' JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Played { .. } => "played",
+            Outcome::Struggled { .. } => "struggled",
+            Outcome::NoPeers => "noPeers",
+            Outcome::NoMetadata => "noMetadata",
+            Outcome::Unavailable => "unavailable",
+            Outcome::BadData => "badData",
+        }
+    }
+
     fn code(self) -> (&'static str, u64) {
         match self {
             Outcome::Played { rate } => ("played", rate),
@@ -128,6 +140,10 @@ impl State {
             uploaded: next(),
             seeding: Duration::from_secs(next()),
         }
+    }
+
+    pub fn forget_totals(&self, hash: InfoHash) {
+        let _ = fs::remove_file(self.totals_path(hash));
     }
 
     pub fn totals_file(&self, hash: InfoHash, t: Totals) -> (PathBuf, Vec<u8>) {

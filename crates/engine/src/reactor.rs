@@ -45,6 +45,8 @@ pub(crate) enum Command {
     },
     DropReader(ReaderId),
     Close(StreamId),
+    /// Removes a torrent and deletes what it has on disk.
+    Delete(InfoHash),
     File {
         stream: StreamId,
         reply: SyncSender<Option<StreamFile>>,
@@ -239,6 +241,17 @@ impl Reactor {
                             let _ = reply.send(None);
                         }
                     }
+                }
+                Ok(Command::Delete(torrent)) => {
+                    let meta = self.session.metainfo(torrent);
+                    if let Some(disk) = &self.disk {
+                        disk.delete(torrent, meta.as_deref());
+                    }
+                    if let Some(state) = &self.state {
+                        state.forget_totals(torrent);
+                    }
+                    self.session.remove(torrent, now);
+                    self.answer_dead_reads();
                 }
                 Ok(Command::File { stream, reply }) => match self.session.file(stream) {
                     Some(StreamFile::Pending) => {

@@ -40,6 +40,11 @@ pub(crate) enum DiskJob {
         pieces: Vec<u32>,
     },
     Close(InfoHash),
+    /// Deletes a removed torrent's kept files and cached pieces.
+    Delete {
+        torrent: InfoHash,
+        kept: Option<Layout>,
+    },
 }
 
 /// Torrents' disk caches and kept files. Jobs run in order on one thread, so a piece
@@ -94,6 +99,13 @@ impl Disk {
             .zip(self.downloads.as_ref())
             .map(|(meta, dir)| Layout::new(meta, dir));
         self.run(DiskJob::Open { torrent, kept });
+    }
+
+    pub fn delete(&self, torrent: InfoHash, meta: Option<&Metainfo>) {
+        let kept = meta
+            .zip(self.downloads.as_ref())
+            .map(|(meta, dir)| Layout::new(meta, dir));
+        self.run(DiskJob::Delete { torrent, kept });
     }
 }
 
@@ -160,6 +172,10 @@ impl Stores {
                     }
                     continue;
                 }
+                DiskJob::Delete { torrent, kept } => {
+                    self.delete(torrent, kept);
+                    continue;
+                }
             };
             if done.send(result).is_ok() {
                 let _ = waker.wake();
@@ -190,6 +206,19 @@ impl Stores {
         pieces.dedup();
         self.kept.insert(torrent, kept);
         (pieces, trusted)
+    }
+
+    /// Runs before the session's close of the same torrent, which then finds nothing open.
+    fn delete(&mut self, torrent: InfoHash, kept: Option<Layout>) {
+        if let Some(store) = self.kept.remove(&torrent) {
+            store.delete();
+        } else if let Some(layout) = kept {
+            Kept::delete_record(&self.records, torrent);
+            layout.delete();
+        }
+        if let Some(cache) = &mut self.cache {
+            cache.forget(torrent);
+        }
     }
 
     fn write(&mut self, torrent: InfoHash, piece: u32, data: &[u8]) -> bool {

@@ -10,7 +10,7 @@ use aiostreams_stream::{Route, Server};
 use aiostreams_torrent_engine::torrent::{
     Config, Event, FileChoice, InfoHash, Profile, Source, StreamOptions, Verdict,
 };
-use aiostreams_torrent_engine::{Engine, Options, Outcome, Stream};
+use aiostreams_torrent_engine::{Engine, Options, Stream};
 
 use crate::message::{Message, Request, Scrape, Settings, TorrentSource};
 
@@ -293,7 +293,7 @@ impl Worker {
                         let scrape = Scrape {
                             seeders: s.counts.as_ref().map(|c| c.seeders),
                             leechers: s.counts.as_ref().map(|c| c.leechers),
-                            last: s.last.map(|last| outcome(last.outcome)),
+                            last: s.last.map(|last| last.outcome.name()),
                         };
                         (s.hash.to_string(), scrape)
                     })
@@ -373,7 +373,8 @@ fn forward_events(engine: Weak<Engine>, to: Sender<Input>) {
     }
 }
 
-/// The host's settings until the app sends its own: the profile's upload cap, and a disk cache\n/// a device of the kind can spare.
+/// The host's settings until the app sends its own: the profile's upload cap, and a disk cache
+/// a device of the kind can spare.
 fn defaults(profile: Profile) -> Settings {
     let upload = Config::new(profile).upload_rate;
     let cache: u64 = match profile {
@@ -386,17 +387,6 @@ fn defaults(profile: Profile) -> Settings {
         upload: (upload != u64::MAX).then_some(upload),
         cache,
         incoming: false,
-    }
-}
-
-fn outcome(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Played { .. } => "played",
-        Outcome::Struggled { .. } => "struggled",
-        Outcome::NoPeers => "noPeers",
-        Outcome::NoMetadata => "noMetadata",
-        Outcome::Unavailable => "unavailable",
-        Outcome::BadData => "badData",
     }
 }
 

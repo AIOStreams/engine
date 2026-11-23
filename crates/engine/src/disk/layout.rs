@@ -1,4 +1,7 @@
 use aiostreams_torrent::Metainfo;
+use std::cmp::Reverse;
+use std::fs;
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +15,8 @@ pub(crate) struct Layout {
     files: Vec<Span>,
     piece_length: u64,
     length: u64,
+    /// A many-file torrent's own folder.
+    folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +59,7 @@ impl Layout {
             files,
             piece_length: meta.piece_length() as u64,
             length: meta.length(),
+            folder: (!meta.is_single_file()).then(|| root.join(safe(meta.name()))),
         }
     }
 
@@ -97,6 +103,31 @@ impl Layout {
         let first = file.offset / self.piece_length;
         let last = (file.offset + file.length - 1) / self.piece_length;
         first as u32..last as u32 + 1
+    }
+
+    /// Deletes the files, then the torrent's folders they leave empty.
+    pub fn delete(&self) {
+        for file in &self.files {
+            if let Err(e) = fs::remove_file(&file.path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!("could not delete {}: {e}", file.path.display());
+            }
+        }
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        let mut dirs: Vec<&Path> = self
+            .files
+            .iter()
+            .flat_map(|f| f.path.ancestors().skip(1))
+            .filter(|d| d.starts_with(folder))
+            .collect();
+        dirs.sort_by_key(|d| Reverse(d.components().count()));
+        dirs.dedup();
+        for dir in dirs {
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
@@ -154,6 +185,7 @@ mod tests {
             files: vec![span(0, 5), span(5, 0), span(5, 10)],
             piece_length: 4,
             length: 15,
+            folder: None,
         };
         let parts: Vec<(u64, usize, usize)> = layout
             .parts(1)

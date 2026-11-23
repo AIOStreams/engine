@@ -121,6 +121,15 @@ impl Kept {
         let _ = fs::remove_file(mark(&self.record));
     }
 
+    pub fn delete(self) {
+        self.layout.delete();
+        remove_record(&self.record);
+    }
+
+    pub fn delete_record(records: &Path, torrent: InfoHash) {
+        remove_record(&records.join(torrent.to_string()));
+    }
+
     fn save(&mut self) {
         self.unsaved = 0;
         if let Err(e) = state::write_file(&self.record, self.have.as_bytes()) {
@@ -131,6 +140,11 @@ impl Kept {
 
 fn mark(record: &Path) -> PathBuf {
     record.with_extension(super::OPEN_MARK)
+}
+
+fn remove_record(record: &Path) {
+    let _ = fs::remove_file(record);
+    let _ = fs::remove_file(mark(record));
 }
 
 /// Without it, a write far past a file's end on NTFS waits for the gap to be zeroed.

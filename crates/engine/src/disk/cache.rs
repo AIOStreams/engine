@@ -142,6 +142,14 @@ impl Cache {
         self.trim();
     }
 
+    /// Drops a torrent's pieces, open or not.
+    pub fn forget(&mut self, torrent: InfoHash) {
+        if let Some(folder) = self.folders.remove(&torrent) {
+            self.used = self.used.saturating_sub(folder.bytes);
+        }
+        let _ = fs::remove_dir_all(self.folder_path(torrent));
+    }
+
     pub fn close_all(&mut self) {
         let open: Vec<InfoHash> = self
             .folders
