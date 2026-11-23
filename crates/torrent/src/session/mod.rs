@@ -1,6 +1,5 @@
 use crate::action::{Action, Event, Failure, Outbox, Read};
 use crate::config::Config;
-use crate::ctx::Ctx;
 use crate::discovery::dht::Dht;
 use crate::discovery::tracker::{SCRAPE_HASHES, Scrapes, Trackers};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
@@ -30,6 +29,7 @@ pub struct Session {
     routes: IdMap<ConnId, InfoHash>,
     streams: IdMap<StreamId, InfoHash>,
     readers: IdMap<ReaderId, StreamId>,
+    incoming: IdMap<ConnId, incoming::Incoming>,
     trackers: Trackers,
     scrapes: Scrapes,
     dht: Option<Dht>,
@@ -43,10 +43,11 @@ pub struct Session {
 
 macro_rules! ctx {
     ($self:ident, $now:expr, $memory:expr) => {
-        Ctx {
+        $crate::ctx::Ctx {
             now: $now,
             config: &$self.config,
             peer_id: &$self.peer_id,
+            rng: &mut $self.rng,
             out: &mut $self.out,
             routes: &mut $self.routes,
             half_open: &mut $self.half_open,
@@ -56,6 +57,8 @@ macro_rules! ctx {
         }
     };
 }
+
+mod incoming;
 
 impl Session {
     /// `seed` should come from a real source of randomness: it makes the peer id.
@@ -79,6 +82,7 @@ impl Session {
             routes: IdMap::default(),
             streams: IdMap::default(),
             readers: IdMap::default(),
+            incoming: IdMap::default(),
             trackers: Trackers::new(key),
             scrapes: Scrapes::default(),
             dht,
@@ -332,6 +336,9 @@ impl Session {
 
     /// The connection failed or the peer closed it.
     pub fn closed(&mut self, conn: ConnId, now: Time) {
+        if self.incoming.remove(&conn).is_some() {
+            return;
+        }
         let memory = self.memory_share();
         if let Some(t) = self
             .routes
@@ -345,6 +352,9 @@ impl Session {
     /// Where the next bytes read from the connection go, for one vectored read:
     /// fill the first slice before the second. `None` for a connection the session doesn't know.
     pub fn recv_bufs(&mut self, conn: ConnId) -> Option<[&mut [u8]; 2]> {
+        if self.incoming.contains_key(&conn) {
+            return Some([self.incoming_space(conn)?, &mut []]);
+        }
         let hash = self.routes.get(&conn)?;
         self.torrents.get_mut(hash)?.recv_bufs(conn)
     }
@@ -352,6 +362,9 @@ impl Session {
     /// `n` bytes were read into `recv_bufs`.
     pub fn received(&mut self, conn: ConnId, n: usize, now: Time) {
         self.now = self.now.max(now);
+        if self.incoming_received(conn, n, now) {
+            return;
+        }
         let memory = self.memory_share();
         if let Some(t) = self
             .routes
@@ -377,6 +390,9 @@ impl Session {
     }
 
     pub fn send_buf(&self, conn: ConnId) -> &[u8] {
+        if let Some(unsent) = self.incoming_unsent(conn) {
+            return unsent;
+        }
         match self.routes.get(&conn).and_then(|h| self.torrents.get(h)) {
             Some(t) => t.send_buf(conn),
             None => &[],
@@ -384,6 +400,9 @@ impl Session {
     }
 
     pub fn sent(&mut self, conn: ConnId, n: usize, now: Time) {
+        if self.incoming_sent(conn, n) {
+            return;
+        }
         if let Some(t) = self
             .routes
             .get(&conn)
@@ -436,12 +455,14 @@ impl Session {
     /// Runs timers; call when `deadline` has passed.
     pub fn tick(&mut self, now: Time) {
         self.now = self.now.max(now);
+        self.expire_incoming(now);
         let memory = self.memory_share();
         let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
         for hash in hashes {
             let t = self.torrents.get_mut(&hash).unwrap();
             t.tick(&mut ctx!(self, now, memory));
-            for (url, req) in t.due_announces(now) {
+            for (url, mut req) in t.due_announces(now) {
+                req.port = self.config.listen.unwrap_or(0);
                 self.trackers
                     .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
             }

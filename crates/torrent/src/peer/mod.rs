@@ -6,6 +6,7 @@ pub(crate) use rate::Rate;
 
 use crate::action::Outbox;
 use crate::id::ConnId;
+use crate::wire::mse::{Cipher, Initiator};
 use crate::wire::{BLOCK, ExtHandshake, Framer, Message};
 use crate::{Bitfield, Time};
 use std::collections::VecDeque;
@@ -48,6 +49,14 @@ pub(crate) struct Peer {
     send: Vec<u8>,
     sent: usize,
     flush_queued: bool,
+    /// The connection was opened encrypted.
+    pub encrypted: bool,
+    /// The peer opened the connection, so our handshake answers its own.
+    pub incoming: bool,
+    /// The encryption handshake while it runs.
+    pub mse: Option<Box<Initiator>>,
+    /// Set when the peer chose RC4 for everything after the handshake.
+    pub cipher: Option<Cipher>,
 
     pub peer_id: [u8; 20],
     pub fast: bool,
@@ -91,6 +100,10 @@ impl Peer {
             send: Vec::new(),
             sent: 0,
             flush_queued: false,
+            encrypted: false,
+            incoming: false,
+            mse: None,
+            cipher: None,
             peer_id: [0; 20],
             fast: false,
             ext: None,
@@ -118,12 +131,22 @@ impl Peer {
     }
 
     pub fn send(&mut self, message: &Message, out: &mut Outbox) {
-        message.write(&mut self.send);
+        self.send_with(out, |buf| message.write(buf));
+    }
+
+    /// Queues what `f` writes, encrypted when the connection is.
+    pub fn send_with(&mut self, out: &mut Outbox, f: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.send.len();
+        f(&mut self.send);
+        if let Some(c) = self.cipher.as_mut() {
+            c.send.apply(&mut self.send[start..]);
+        }
         out.flush(self.conn, &mut self.flush_queued);
     }
 
-    pub fn send_with(&mut self, out: &mut Outbox, f: impl FnOnce(&mut Vec<u8>)) {
-        f(&mut self.send);
+    /// Queues bytes as they are, for the encryption handshake.
+    pub fn send_raw(&mut self, bytes: &[u8], out: &mut Outbox) {
+        self.send.extend_from_slice(bytes);
         out.flush(self.conn, &mut self.flush_queued);
     }
 

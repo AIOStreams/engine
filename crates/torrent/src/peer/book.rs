@@ -28,6 +28,8 @@ struct Entry {
     seed: bool,
     /// It sent pieces that verified.
     good: bool,
+    /// Try it with encryption: it closed on a plaintext handshake.
+    encrypt: bool,
 }
 
 /// Every address heard of for one torrent and which to try next.
@@ -52,6 +54,7 @@ impl PeerBook {
                 attempts: 0,
                 seed,
                 good: false,
+                encrypt: false,
             },
         );
         if seed || origin == Origin::Hint {
@@ -62,18 +65,31 @@ impl PeerBook {
         true
     }
 
-    /// The next address to connect to, now marked in use.
-    pub fn next(&mut self) -> Option<SocketAddr> {
+    /// The next address to connect to, now marked in use, and whether to encrypt.
+    pub fn next(&mut self) -> Option<(SocketAddr, bool)> {
         while let Some(addr) = self.queue.pop_front() {
             if let Some(e) = self.entries.get_mut(&addr)
                 && e.slot == Slot::Queued
             {
                 e.slot = Slot::InUse;
                 e.attempts += 1;
-                return Some(addr);
+                return Some((addr, e.encrypt));
             }
         }
         None
+    }
+
+    /// It closed on a plaintext handshake: tries it once more at once, encrypted.
+    pub fn retry_encrypted(&mut self, addr: SocketAddr) {
+        if let Some(e) = self.entries.get_mut(&addr)
+            && !e.encrypt
+            && e.slot == Slot::InUse
+        {
+            e.encrypt = true;
+            e.slot = Slot::Queued;
+            e.attempts = e.attempts.saturating_sub(1);
+            self.queue.push_front(addr);
+        }
     }
 
     /// A connection to it ended. `reached` means it got as far as a handshake.
@@ -107,6 +123,12 @@ impl PeerBook {
             .iter()
             .filter(|(_, e)| e.good && e.slot != Slot::Banned)
             .map(|(addr, _)| *addr)
+    }
+
+    pub fn is_banned(&self, addr: SocketAddr) -> bool {
+        self.entries
+            .get(&addr)
+            .is_some_and(|e| e.slot == Slot::Banned)
     }
 
     pub fn ban(&mut self, addr: SocketAddr) {
@@ -154,21 +176,21 @@ mod tests {
         assert!(book.add(addr(1), Origin::Tracker, false));
         assert!(book.add(addr(2), Origin::Pex, true));
         assert!(!book.add(addr(1), Origin::Dht, false));
-        assert_eq!(book.next(), Some(addr(2)));
-        assert_eq!(book.next(), Some(addr(1)));
-        assert_eq!(book.next(), None);
+        assert_eq!(book.next().map(|n| n.0), Some(addr(2)));
+        assert_eq!(book.next().map(|n| n.0), Some(addr(1)));
+        assert_eq!(book.next().map(|n| n.0), None);
 
         let t0 = Time::from_millis(1000);
         book.ended(addr(1), false, t0);
         book.tick(t0 + Duration::from_secs(59));
-        assert_eq!(book.next(), None);
+        assert_eq!(book.next().map(|n| n.0), None);
         book.tick(t0 + Duration::from_secs(61));
-        assert_eq!(book.next(), Some(addr(1)));
+        assert_eq!(book.next().map(|n| n.0), Some(addr(1)));
 
         book.ban(addr(2));
         book.ended(addr(2), true, t0);
         book.tick(t0 + Duration::from_secs(3600));
-        assert_eq!(book.next(), None);
+        assert_eq!(book.next().map(|n| n.0), None);
     }
 
     #[test]
@@ -177,11 +199,11 @@ mod tests {
         book.add(addr(1), Origin::Tracker, false);
         let mut now = Time::ZERO;
         for _ in 0..MAX_ATTEMPTS {
-            assert_eq!(book.next(), Some(addr(1)));
+            assert_eq!(book.next().map(|n| n.0), Some(addr(1)));
             book.ended(addr(1), false, now);
             now += Duration::from_secs(3600);
             book.tick(now);
         }
-        assert_eq!(book.next(), None);
+        assert_eq!(book.next().map(|n| n.0), None);
     }
 }

@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::reactor::{Command, Reactor, UDP, WAKER};
+use crate::reactor::{Command, LISTEN, Reactor, UDP, WAKER};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
@@ -7,11 +7,12 @@ use aiostreams_torrent::{
     Config, Counts, Event, FileChoice, InfoHash, Metainfo, Profile, Session, Source, StreamOptions,
     Time, TorrentStats,
 };
-use mio::net::UdpSocket;
+use mio::net::{TcpListener, UdpSocket};
 use mio::{Interest, Poll, Waker};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
@@ -69,7 +70,7 @@ impl Engine {
 
     /// Keeps metainfo, peers that sent good data and how each torrent went in
     /// `state`, so the next run starts warm.
-    pub fn start_with(config: Config, state: Option<PathBuf>) -> io::Result<Engine> {
+    pub fn start_with(mut config: Config, state: Option<PathBuf>) -> io::Result<Engine> {
         let state = state.map(State::open).transpose()?.map(Arc::new);
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
@@ -84,6 +85,16 @@ impl Engine {
             _ => 1,
         };
         let workers = Workers::start(hashers, 2, config.client.clone(), done_tx, waker.clone());
+        let listener = match config.listen {
+            Some(port) => {
+                let mut l = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+                poll.registry()
+                    .register(&mut l, LISTEN, Interest::READABLE)?;
+                config.listen = Some(l.local_addr()?.port());
+                Some(l)
+            }
+            None => None,
+        };
         let session = Session::new(config, random_seed(), Time::ZERO);
         let reactor = Reactor::new(
             poll,
@@ -94,6 +105,7 @@ impl Engine {
             events_tx,
             workers,
             state.clone(),
+            listener,
         );
         let thread = thread::Builder::new()
             .name("torrent-reactor".into())

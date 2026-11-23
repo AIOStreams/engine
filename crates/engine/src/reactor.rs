@@ -4,7 +4,7 @@ use aiostreams_torrent::{
     Action, ConnId, Counts, Event, Failure, InfoHash, Phase, Read, ReaderId, Session, Source,
     StreamFile, StreamId, Time, Verdict,
 };
-use mio::net::{TcpStream, UdpSocket};
+use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
 use std::collections::HashMap;
 use std::io::{ErrorKind, IoSliceMut, Read as _, Write as _};
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const WAKER: Token = Token(0);
 pub(crate) const UDP: Token = Token(1);
-const FIRST_CONN: usize = 2;
+pub(crate) const LISTEN: Token = Token(2);
+const FIRST_CONN: usize = 3;
 /// Reads from one socket before others get a turn.
 const READS_PER_EVENT: usize = 64;
 
@@ -68,6 +69,7 @@ pub(crate) struct Reactor {
     pub events: Sender<Event>,
     pub workers: Workers,
     state: Option<Arc<State>>,
+    listener: Option<TcpListener>,
     conns: HashMap<Token, Conn>,
     tokens: HashMap<ConnId, Token>,
     next_token: usize,
@@ -89,6 +91,7 @@ impl Reactor {
         events: Sender<Event>,
         workers: Workers,
         state: Option<Arc<State>>,
+        listener: Option<TcpListener>,
     ) -> Reactor {
         Reactor {
             poll,
@@ -100,6 +103,7 @@ impl Reactor {
             events,
             workers,
             state,
+            listener,
             conns: HashMap::new(),
             tokens: HashMap::new(),
             next_token: FIRST_CONN,
@@ -135,6 +139,7 @@ impl Reactor {
                 match event.token() {
                     WAKER => {}
                     UDP => self.receive_datagrams(now),
+                    LISTEN => self.accept(now),
                     token => {
                         let readable =
                             event.is_readable() || event.is_read_closed() || event.is_error();
@@ -348,6 +353,46 @@ impl Reactor {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Takes every connection waiting on the listen socket.
+    fn accept(&mut self, now: Time) {
+        let Some(listener) = self.listener.as_ref() else {
+            return;
+        };
+        loop {
+            let (mut stream, addr) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    log::debug!("accept failed: {e}");
+                    return;
+                }
+            };
+            let conn = self.session.accepted(addr, now);
+            let token = Token(self.next_token);
+            self.next_token += 1;
+            if self
+                .poll
+                .registry()
+                .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
+                .is_err()
+            {
+                self.session.closed(conn, now);
+                continue;
+            }
+            let _ = stream.set_nodelay(true);
+            let connected = true;
+            self.conns.insert(
+                token,
+                Conn {
+                    id: conn,
+                    stream,
+                    connected,
+                },
+            );
+            self.tokens.insert(conn, token);
         }
     }
 

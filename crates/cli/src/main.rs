@@ -9,10 +9,17 @@ use aiostreams_torrent_engine::torrent::{Config, Profile};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// The engine every command runs, keeping state in `TORRENT_STATE` when set.
+/// The engine every command runs, keeping state in `TORRENT_STATE` when set,
+/// encrypting every connection when `TORRENT_ENCRYPT` is `first` and taking
+/// connections on `TORRENT_LISTEN`'s port.
 fn start_engine() -> std::io::Result<Engine> {
     let state = std::env::var_os("TORRENT_STATE").map(PathBuf::from);
-    Engine::start_with(Config::new(Profile::Desktop), state)
+    let mut config = Config::new(Profile::Desktop);
+    config.encrypt_first = std::env::var("TORRENT_ENCRYPT").is_ok_and(|v| v == "first");
+    config.listen = std::env::var("TORRENT_LISTEN")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    Engine::start_with(config, state)
 }
 
 fn main() -> ExitCode {

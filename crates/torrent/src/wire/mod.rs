@@ -3,6 +3,7 @@ mod framer;
 mod handshake;
 mod message;
 pub(crate) mod metadata;
+pub(crate) mod mse;
 pub(crate) mod pex;
 
 pub(crate) use extension::{ExtHandshake, UT_METADATA, UT_PEX};

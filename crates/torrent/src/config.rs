@@ -30,6 +30,10 @@ pub struct Config {
     /// Requests we accept in flight from one peer.
     pub reqq: u32,
     pub ipv6: bool,
+    /// Open connections encrypted, rather than only retrying encrypted when a peer closes on plaintext.
+    pub encrypt_first: bool,
+    /// The port peers can connect to us on, when the host listens.
+    pub listen: Option<u16>,
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -83,6 +87,8 @@ impl Config {
                 .collect(),
             reqq: 500,
             ipv6: false,
+            encrypt_first: false,
+            listen: None,
         }
     }
 }

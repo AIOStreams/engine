@@ -11,6 +11,7 @@ use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::{Origin, Peer, PeerBook, State};
 use crate::store::{Chunk, MemoryStore};
 use crate::wire::metadata::{MetadataMessage, PIECE_SIZE};
+use crate::wire::mse;
 use crate::wire::{
     BLOCK, BlockRef, ExtHandshake, Frame, Handshake, Message, UT_METADATA, UT_PEX, pex,
 };
@@ -310,9 +311,13 @@ impl Torrent {
     fn dial(&mut self, ctx: &mut Ctx) {
         let target = self.peer_target(ctx.config, ctx.now);
         while self.peers.len() < target && *ctx.half_open < ctx.config.half_open {
-            let Some(addr) = self.book.next() else { break };
+            let Some((addr, encrypt)) = self.book.next() else {
+                break;
+            };
             let conn = ConnId(ctx.out.id());
-            self.peers.insert(conn, Peer::new(conn, addr, ctx.now));
+            let mut peer = Peer::new(conn, addr, ctx.now);
+            peer.encrypted = encrypt || ctx.config.encrypt_first;
+            self.peers.insert(conn, peer);
             ctx.routes.insert(conn, self.hash);
             *ctx.half_open += 1;
             ctx.out.act(Action::Connect { conn, addr });
@@ -336,7 +341,50 @@ impl Torrent {
             info_hash: self.hash,
             peer_id: *ctx.peer_id,
         };
-        p.send_with(ctx.out, |buf| h.write(buf));
+        if p.encrypted {
+            let mut ia = Vec::new();
+            h.write(&mut ia);
+            let provide = mse::PLAINTEXT | mse::RC4;
+            let (initiator, first) = mse::Initiator::start(self.hash, ia, provide, ctx.rng);
+            p.mse = Some(Box::new(initiator));
+            p.send_raw(&first, ctx.out);
+        } else {
+            p.send_with(ctx.out, |buf| h.write(buf));
+        }
+    }
+
+    /// Takes a connection a peer opened. `unsent` goes out first, as it is; `first` holds
+    /// what the peer sent, its handshake first. False when there is no room for it.
+    pub fn adopt(
+        &mut self,
+        conn: ConnId,
+        addr: SocketAddr,
+        cipher: Option<mse::Cipher>,
+        unsent: &[u8],
+        first: &[u8],
+        ctx: &mut Ctx,
+    ) -> bool {
+        if self.peers.len() >= ctx.config.start_peers || self.book.is_banned(addr) {
+            return false;
+        }
+        let mut p = Peer::new(conn, addr, ctx.now);
+        p.state = State::Handshaking;
+        p.incoming = true;
+        p.encrypted = cipher.is_some();
+        if !unsent.is_empty() {
+            p.send_raw(unsent, ctx.out);
+        }
+        p.cipher = cipher;
+        let space = p.framer.space();
+        if space.len() < first.len() {
+            return false;
+        }
+        space[..first.len()].copy_from_slice(first);
+        p.framer.filled(first.len());
+        self.peers.insert(conn, p);
+        ctx.routes.insert(conn, self.hash);
+        self.process(conn, ctx);
+        true
     }
 
     /// Forgets a connection; `close` asks the driver to close it too.
@@ -364,6 +412,9 @@ impl Torrent {
             }
         }
         self.fetch.forget(conn);
+        if !close && p.state == State::Handshaking && !p.encrypted {
+            self.book.retry_encrypted(p.addr);
+        }
         if p.good_pieces > 0 && p.bad_pieces == 0 {
             self.book.mark_good(p.addr);
         }
@@ -421,6 +472,9 @@ impl Torrent {
             ..
         } = self;
         let p = peers.get_mut(&conn)?;
+        if let Some(mse) = p.mse.as_mut() {
+            return Some([mse.space(), &mut []]);
+        }
         let Some((block, done)) = p.framer.payload() else {
             return Some([p.framer.space(), &mut []]);
         };
@@ -461,6 +515,23 @@ impl Torrent {
             return;
         };
         p.last_recv = ctx.now;
+        if p.mse.is_some() {
+            return self.negotiated(conn, n, ctx);
+        }
+        if let Some(mut cipher) = p.cipher.take() {
+            if let Some([first, then]) = self.recv_bufs(conn) {
+                let k = n.min(first.len());
+                cipher.recv.apply(&mut first[..k]);
+                cipher.recv.apply(&mut then[..n - k]);
+            }
+            let Some(p) = self.peers.get_mut(&conn) else {
+                return;
+            };
+            p.cipher = Some(cipher);
+        }
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
         if let Some((block, done)) = p.framer.payload() {
             let payload = n.min((block.length - done) as usize);
             n -= payload;
@@ -475,6 +546,43 @@ impl Torrent {
         }
         self.process(conn, ctx);
         self.assign_due = true;
+    }
+
+    /// Bytes of the encryption handshake arrived.
+    fn negotiated(&mut self, conn: ConnId, n: usize, ctx: &mut Ctx) {
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        let Some(mse) = p.mse.as_mut() else {
+            return;
+        };
+        match mse.filled(n) {
+            Ok(mse::Step::More) => {}
+            Ok(mse::Step::Send(bytes)) => p.send_raw(&bytes, ctx.out),
+            Ok(mse::Step::Done(done)) => {
+                log::debug!(
+                    "{}: encrypted with {}, {} after",
+                    self.hash,
+                    p.addr,
+                    if done.cipher.is_some() {
+                        "rc4"
+                    } else {
+                        "plaintext"
+                    }
+                );
+                p.mse = None;
+                p.cipher = done.cipher;
+                let space = p.framer.space();
+                let k = done.rest.len().min(space.len());
+                space[..k].copy_from_slice(&done.rest[..k]);
+                p.framer.filled(k);
+                self.process(conn, ctx);
+            }
+            Err(why) => {
+                log::debug!("{}: encryption with {} failed: {why}", self.hash, p.addr);
+                self.remove_peer(conn, true, ctx);
+            }
+        }
     }
 
     pub fn assign_due(&self) -> bool {
@@ -533,6 +641,14 @@ impl Torrent {
             return Ok(());
         };
         self.first_handshake.get_or_insert(ctx.now);
+        if p.incoming {
+            let ours = Handshake {
+                reserved: Handshake::OURS,
+                info_hash: self.hash,
+                peer_id: *ctx.peer_id,
+            };
+            p.send_with(ctx.out, |buf| ours.write(buf));
+        }
         p.peer_id = h.peer_id;
         p.fast = h.fast();
         p.state = State::Active;
