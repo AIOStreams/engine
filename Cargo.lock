@@ -45,6 +45,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiostreams-torrent-sim"
+version = "0.1.0"
+dependencies = [
+ "aiostreams-torrent",
+ "log",
+ "sha1",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
