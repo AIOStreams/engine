@@ -18,6 +18,8 @@ pub struct Scenario {
     /// Bytes played from the start.
     pub play: u64,
     pub buffering: Buffering,
+    pub seek: Option<(u64, u64)>,
+    pub disk: u64,
     pub peers: fn(&mut Rng) -> Vec<Behaviour>,
 }
 
@@ -30,6 +32,8 @@ pub fn all() -> Vec<Scenario> {
         bitrate: 1.5 * MIB,
         play: 96 << 20,
         buffering: Buffering::default(),
+        seek: None,
+        disk: 0,
         peers,
     };
     vec![
@@ -81,6 +85,16 @@ pub fn all() -> Vec<Scenario> {
             1 << 20,
             poison,
         ),
+        Scenario {
+            play: 192 << 20,
+            seek: Some((160 << 20, 16 << 20)),
+            ..base(
+                "rewatch",
+                "healthy, seeking back from 160 MiB to 16 MiB, long out of memory",
+                1 << 20,
+                healthy,
+            )
+        },
     ]
 }
 

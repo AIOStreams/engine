@@ -1,7 +1,7 @@
 use crate::net::Net;
 use crate::socks::Proxy;
 use crate::state;
-use aiostreams_torrent::Chunk;
+use aiostreams_torrent::{Chunk, InfoHash};
 use mio::Waker;
 use sha1::{Digest, Sha1};
 use std::io::{self, Read as _, Write as _};
@@ -40,6 +40,20 @@ pub(crate) enum Done {
     Hashed {
         id: u64,
         digest: [u8; 20],
+    },
+    Restored {
+        torrent: InfoHash,
+        pieces: Vec<u32>,
+        trusted: bool,
+    },
+    Written {
+        torrent: InfoHash,
+        piece: u32,
+        ok: bool,
+    },
+    Loaded {
+        id: u64,
+        result: Result<Vec<u8>, String>,
     },
 }
 

@@ -22,7 +22,8 @@ use world::{Outcome, World};
 /// The same bytes every run, so only the swarm varies with the seed.
 const CONTENT_SEED: u64 = 0x5EED;
 
-const USAGE: &str = "torrent-sim [scenario...] [--seeds N] [--from S] [--tight] | list";
+const USAGE: &str =
+    "torrent-sim [scenario...] [--seeds N] [--from S] [--tight] [--disk MIB] | list";
 
 /// Plays each scenario once per seed, prints how each run went and the means.
 fn main() -> ExitCode {
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
     let mut seeds = 5u64;
     let mut from = 1u64;
     let mut tight = false;
+    let mut disk = 0u64;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse().ok());
@@ -38,6 +40,7 @@ fn main() -> ExitCode {
             "--seeds" => seeds = number().unwrap_or(seeds),
             "--from" => from = number().unwrap_or(from),
             "--tight" => tight = true,
+            "--disk" => disk = number().unwrap_or(0) << 20,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -46,6 +49,9 @@ fn main() -> ExitCode {
         }
     }
     let mut scenarios = scenario::all();
+    for s in &mut scenarios {
+        s.disk = disk;
+    }
     if tight {
         for s in &mut scenarios {
             s.buffering = player::Buffering::tight();
@@ -103,15 +109,23 @@ fn mean(outcomes: &[Outcome]) -> String {
     let unstarted = outcomes.iter().filter(|o| o.start.is_none()).count();
     let unfinished = outcomes.iter().filter(|o| !o.finished).count();
     let bad = outcomes.iter().map(|o| o.bad_bytes).sum::<u64>();
+    let sought = outcomes.iter().any(|o| o.seek_wait.is_some());
     format!(
-        "start {:>5.2} s | rebuffered {:>5.1} s x{:<3.1} | wasted {:>5.1} MiB | hash fails {:.1} | memory {:>5.1} MiB | core {:>4.0} ms{}{}{}",
+        "start {:>5.2} s | rebuffered {:>5.1} s x{:<3.1} | down {:>6.1} MiB wasted {:>5.1} MiB | hash fails {:.1} | memory {:>5.1} MiB | core {:>4.0} ms{}{}{}{}",
         avg(&|o| o.start.unwrap_or(Duration::ZERO).as_secs_f64()),
         avg(&|o| o.stalled.as_secs_f64()),
         avg(&|o| o.stalls as f64),
+        avg(&|o| o.downloaded as f64 / mib),
         avg(&|o| o.wasted as f64 / mib),
         avg(&|o| o.hash_fails as f64),
         avg(&|o| o.peak_memory as f64 / mib),
         avg(&|o| o.engine.as_secs_f64() * 1000.0),
+        if sought {
+            let wait = avg(&|o| o.seek_wait.unwrap_or(Duration::ZERO).as_secs_f64());
+            format!(" | seek {wait:.2} s")
+        } else {
+            String::new()
+        },
         if unstarted > 0 {
             format!(" | {unstarted} never started")
         } else {

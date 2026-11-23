@@ -1,3 +1,4 @@
+mod disk;
 mod dns;
 mod engine;
 mod net;

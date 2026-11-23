@@ -9,7 +9,7 @@ use aiostreams_torrent::{
 };
 use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -21,6 +21,9 @@ const LIMIT: Duration = Duration::from_secs(900);
 const HASH_RATE: f64 = 400.0 * 1024.0 * 1024.0;
 /// Bytes reach the engine in segments of up to this many, at random.
 const SEGMENT: usize = 9000;
+/// A modest flash disk: bytes a second, and the time each read or write starts after.
+const DISK_RATE: f64 = 150.0 * 1024.0 * 1024.0;
+const DISK_LATENCY: Duration = Duration::from_millis(2);
 
 enum Due {
     Connected(ConnId),
@@ -31,6 +34,8 @@ enum Due {
     Serve(usize),
     Leave(usize),
     Hashed(u64, [u8; 20]),
+    Written(u32),
+    Loaded(u64, u32),
     /// The player's turn, unless a later one replaced it.
     Player(u64),
 }
@@ -76,6 +81,7 @@ pub struct Outcome {
     /// Reads failed over bad bytes, each followed by a new reader.
     pub reopens: u32,
     pub peak_memory: u64,
+    pub seek_wait: Option<Duration>,
     /// Real time spent inside the core.
     pub engine: Duration,
 }
@@ -98,6 +104,9 @@ impl fmt::Display for Outcome {
             mib(self.peak_memory),
             self.engine.as_millis(),
         )?;
+        if let Some(wait) = self.seek_wait {
+            write!(f, " | seek {:.2} s", wait.as_secs_f64())?;
+        }
         if !self.finished {
             write!(f, " | DID NOT FINISH")?;
         }
@@ -131,6 +140,9 @@ pub struct World {
     corrupt_events: u32,
     reopens: u32,
     peak_memory: u64,
+    /// Pieces in the disk cache; reads give back the content's own bytes.
+    disk: HashSet<u32>,
+    disk_free: Time,
 }
 
 impl World {
@@ -148,6 +160,7 @@ impl World {
         let mut config = Config::new(Profile::Desktop);
         config.trackers.clear();
         config.dht = false;
+        config.disk = scenario.disk;
         let mut session = Session::new(config, seed, Time::ZERO);
         let meta =
             Metainfo::from_info(content.meta().info_bytes()).expect("the content's metainfo");
@@ -176,7 +189,13 @@ impl World {
             stream,
             peers,
             conns: HashMap::new(),
-            player: Player::new(reader, scenario.bitrate, scenario.play, scenario.buffering),
+            player: Player::new(
+                reader,
+                scenario.bitrate,
+                scenario.play,
+                scenario.buffering,
+                scenario.seek,
+            ),
             turn: 0,
             rng,
             engine: Duration::ZERO,
@@ -184,6 +203,8 @@ impl World {
             corrupt_events: 0,
             reopens: 0,
             peak_memory: 0,
+            disk: HashSet::new(),
+            disk_free: Time::ZERO,
         }
     }
 
@@ -311,6 +332,20 @@ impl World {
                 }
             }
             Due::Hashed(id, digest) => self.core(|s, now| s.hashed(id, digest, now)),
+            Due::Written(piece) => {
+                let hash = self.hash;
+                self.core(|s, _| s.written(hash, piece, true));
+            }
+            Due::Loaded(id, piece) => {
+                let meta = self.content.meta();
+                let data = self.disk.contains(&piece).then(|| {
+                    let mut buf = vec![0u8; meta.piece_size(piece) as usize];
+                    self.content.fill(meta.piece_offset(piece), &mut buf);
+                    buf
+                });
+                let result = data.ok_or_else(|| "not cached".to_string());
+                self.core(|s, now| s.loaded(id, result, now));
+            }
             Due::Player(turn) if turn == self.turn => self.player_turn(),
             Due::Player(_) => {}
         }
@@ -361,6 +396,21 @@ impl World {
                     let took = Duration::from_secs_f64(data.len() as f64 / HASH_RATE);
                     self.schedule(self.now + took, Due::Hashed(id, digest));
                 }
+                Action::Write { piece, data, .. } => {
+                    self.disk.insert(piece);
+                    let at = self.disk_job(data.len());
+                    self.schedule(at, Due::Written(piece));
+                }
+                Action::Load { id, piece, .. } => {
+                    let len = self.content.meta().piece_size(piece) as usize;
+                    let at = self.disk_job(len);
+                    self.schedule(at, Due::Loaded(id, piece));
+                }
+                Action::Discard { pieces, .. } => {
+                    for piece in pieces {
+                        self.disk.remove(&piece);
+                    }
+                }
                 Action::Wake(reader) if reader == self.player.reader => {
                     self.player.pending = false;
                     self.plan_turn(self.now);
@@ -373,6 +423,13 @@ impl World {
                 self.corrupt_events += 1;
             }
         }
+    }
+
+    /// When a disk job of len bytes queued now finishes, jobs running in order.
+    fn disk_job(&mut self, len: usize) -> Time {
+        let took = DISK_LATENCY + Duration::from_secs_f64(len as f64 / DISK_RATE);
+        self.disk_free = self.disk_free.max(self.now) + took;
+        self.disk_free
     }
 
     fn connect(&mut self, conn: ConnId, addr: SocketAddr) {
@@ -451,6 +508,7 @@ impl World {
             corrupt_events: self.corrupt_events,
             reopens: self.reopens,
             peak_memory: self.peak_memory,
+            seek_wait: self.player.seek_wait,
             engine: self.engine,
         }
     }

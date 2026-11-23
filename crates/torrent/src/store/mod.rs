@@ -1,3 +1,7 @@
+mod disk;
+
+pub(crate) use disk::DiskCache;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, Range};

@@ -22,4 +22,7 @@ pub(crate) struct Ctx<'a> {
     pub memory: u64,
     /// False while the host has no network to send on.
     pub online: bool,
+    /// This torrent's share of the disk cache.
+    pub disk: u64,
+    pub loads: &'a mut IdMap<u64, (InfoHash, u32)>,
 }

@@ -41,6 +41,9 @@ pub struct Session {
     /// The latest time any input brought.
     now: Time,
     online: bool,
+    loads: IdMap<u64, (InfoHash, u32)>,
+    /// Each torrent's share of the disk cache.
+    disk_share: u64,
 }
 
 macro_rules! ctx {
@@ -57,6 +60,8 @@ macro_rules! ctx {
             dht_nodes: &mut $self.dht_nodes,
             memory: $memory,
             online: $self.online,
+            disk: $self.disk_share,
+            loads: &mut $self.loads,
         }
     };
 }
@@ -97,6 +102,8 @@ impl Session {
             next_tick: now,
             now,
             online: true,
+            loads: IdMap::default(),
+            disk_share: 0,
         }
     }
 
@@ -106,6 +113,16 @@ impl Session {
 
     pub fn peer_id(&self) -> &[u8; 20] {
         &self.peer_id
+    }
+
+    /// Splits the disk cache evenly between the torrents added, shrinking any that
+    /// now hold more than their share.
+    fn share_disk(&mut self, now: Time) {
+        self.disk_share = self.config.disk / self.torrents.len().max(1) as u64;
+        let memory = self.memory_share();
+        for t in self.torrents.values_mut() {
+            t.fit_disk(self.disk_share, &mut ctx!(self, now, memory));
+        }
     }
 
     fn memory_share(&self) -> u64 {
@@ -121,20 +138,26 @@ impl Session {
     /// Adds a torrent, or merges what `source` brings into the one already added.
     pub fn add(&mut self, source: Source, now: Time) -> InfoHash {
         let hash = source.info_hash;
-        match self.torrents.get_mut(&hash) {
-            Some(t) => t.merge(source, &self.config, now),
-            None => {
-                let t = Torrent::new(source, &self.config, now);
-                if let Some(meta) = t.metainfo() {
-                    self.out.emit(Event::Metadata {
-                        torrent: hash,
-                        name: meta.name().to_string(),
-                        files: meta.files().len(),
-                        piece_length: meta.piece_length(),
-                    });
-                }
-                self.torrents.insert(hash, t);
+        let had_meta = match self.torrents.get_mut(&hash) {
+            Some(t) => {
+                let had = t.metainfo().is_some();
+                t.merge(source, &self.config, now);
+                had
             }
+            None => {
+                self.torrents
+                    .insert(hash, Torrent::new(source, &self.config, now));
+                self.share_disk(now);
+                false
+            }
+        };
+        if !had_meta && let Some(meta) = self.torrents[&hash].metainfo() {
+            self.out.emit(Event::Metadata {
+                torrent: hash,
+                name: meta.name().to_string(),
+                files: meta.files().len(),
+                piece_length: meta.piece_length(),
+            });
         }
         self.next_tick = now;
         hash
@@ -145,7 +168,11 @@ impl Session {
         let Some(mut t) = self.torrents.remove(&hash) else {
             return;
         };
+        self.share_disk(now);
         t.remove_all(&mut ctx!(self, now, memory));
+        if self.config.disk > 0 {
+            self.out.act(Action::CloseCache { torrent: hash });
+        }
         for (url, req) in t.stop_announces() {
             self.trackers
                 .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
@@ -212,6 +239,35 @@ impl Session {
         self.torrents
             .get(&hash)
             .map_or_else(Vec::new, |t| t.good_peers(max))
+    }
+
+    /// A `Write` finished.
+    pub fn written(&mut self, torrent: InfoHash, piece: u32, ok: bool) {
+        if let Some(t) = self.torrents.get_mut(&torrent) {
+            t.written(piece, ok);
+        }
+    }
+
+    /// A `Load` finished: the bytes, or why there are none.
+    pub fn loaded(&mut self, id: u64, data: Result<Vec<u8>, String>, now: Time) {
+        self.now = self.now.max(now);
+        let Some((hash, piece)) = self.loads.remove(&id) else {
+            return;
+        };
+        let memory = self.memory_share();
+        if let Some(t) = self.torrents.get_mut(&hash) {
+            t.loaded(piece, data.ok(), &mut ctx!(self, now, memory));
+        }
+    }
+
+    /// The pieces a torrent's disk cache already holds, once its metadata is known;
+    /// `trusted` when the cache was closed cleanly, else each is hashed before use.
+    pub fn restore_cache(&mut self, torrent: InfoHash, pieces: &[u32], trusted: bool, now: Time) {
+        self.now = self.now.max(now);
+        let memory = self.memory_share();
+        if let Some(t) = self.torrents.get_mut(&torrent) {
+            t.restore_cache(pieces, trusted, &mut ctx!(self, now, memory));
+        }
     }
 
     /// DHT nodes that answered, to hand back to `add_dht_nodes` next run.

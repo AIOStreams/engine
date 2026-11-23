@@ -38,6 +38,9 @@ pub struct Config {
     pub utp: bool,
     /// Open every connection over uTP, to measure it.
     pub utp_only: bool,
+    /// Bytes of verified pieces kept on disk across torrents when the host gives
+    /// the engine somewhere to keep them; none by default.
+    pub disk: u64,
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -95,6 +98,7 @@ impl Config {
             listen: None,
             utp: true,
             utp_only: false,
+            disk: 0,
         }
     }
 }

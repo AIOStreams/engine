@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::disk::Disk;
 use crate::net::{Bind, Net};
 use crate::reactor::{Command, LISTEN, Reactor, WAKER};
 use crate::socks::{self, Proxy, Route};
@@ -63,6 +64,9 @@ pub struct Options {
     /// A SOCKS5 proxy all traffic goes through. Without UDP relaying from it,
     /// there is no DHT and no UDP tracker, rather than any traffic around it.
     pub proxy: Option<Proxy>,
+    /// Where the disk cache of `Config::disk` bytes goes; `cache` in the state
+    /// folder when not given. Without either there is no disk cache.
+    pub cache: Option<PathBuf>,
 }
 
 /// What trackers and the engine's memory say of a torrent.
@@ -93,6 +97,21 @@ impl Engine {
             Profile::Desktop | Profile::Server => 2,
             _ => 1,
         };
+        let cache = options
+            .cache
+            .or_else(|| state.as_ref().map(|s| s.dir().join("cache")));
+        let disk = match cache {
+            Some(dir) if config.disk > 0 => Some(Disk::start(
+                dir,
+                config.disk,
+                done_tx.clone(),
+                waker.clone(),
+            )?),
+            _ => {
+                config.disk = 0;
+                None
+            }
+        };
         let user_agent = config.client.clone();
         let proxy = options.proxy.as_ref();
         let workers = Workers::start(hashers, 2, user_agent, &net, proxy, done_tx, waker.clone());
@@ -119,6 +138,7 @@ impl Engine {
             done_rx,
             events_tx,
             workers,
+            disk,
             state.clone(),
             listener,
         );

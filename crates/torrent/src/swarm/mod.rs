@@ -9,7 +9,7 @@ use crate::ctx::Ctx;
 use crate::discovery::tracker::{AnnounceEvent, AnnounceReply, AnnounceRequest};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::{Origin, Peer, PeerBook, State};
-use crate::store::{Chunk, MemoryStore};
+use crate::store::{Chunk, DiskCache, MemoryStore};
 use crate::wire::metadata::{MetadataMessage, PIECE_SIZE};
 use crate::wire::mse;
 use crate::wire::{
@@ -91,6 +91,11 @@ pub(crate) struct Torrent {
     peers: IdMap<ConnId, Peer>,
     pieces: Option<Pieces>,
     store: MemoryStore,
+    cached: DiskCache,
+    /// Pieces being read back from the disk cache.
+    loading: HashSet<u32>,
+    /// Pieces read back from a cache that wasn't closed cleanly, waiting on their hash.
+    rechecks: HashMap<u32, Arc<Vec<u8>>>,
     streams: Vec<Stream>,
     wants: Vec<Want>,
     /// Pieces of `wants` a reader will reach within seconds.
@@ -124,6 +129,9 @@ impl Torrent {
             peers: IdMap::default(),
             pieces: None,
             store: MemoryStore::default(),
+            cached: DiskCache::default(),
+            loading: HashSet::new(),
+            rechecks: HashMap::new(),
             streams: Vec::new(),
             wants: Vec::new(),
             urgent: HashSet::new(),
@@ -1106,6 +1114,9 @@ impl Torrent {
         let Some(pieces) = self.pieces.as_mut() else {
             return;
         };
+        if let Some(buf) = self.rechecks.remove(&piece) {
+            return self.rechecked(piece, buf, digest, ctx);
+        }
         if !pieces.partial(piece).is_some_and(|p| p.hashing) {
             return;
         }
@@ -1122,6 +1133,7 @@ impl Torrent {
             if let Some(doubts) = self.doubts.remove(&piece) {
                 self.settle(piece, &buf, doubts, ctx);
             }
+            self.cache(piece, &buf, ctx);
             self.store.insert(piece, buf);
             self.on_verified(piece, ctx);
             self.report_readable(ctx);
@@ -1300,7 +1312,9 @@ impl Torrent {
             if let Some(buf) = self.store.remove(piece) {
                 pieces.recycle(buf);
             }
-            pieces.evicted(piece);
+            if !self.cached.contains(piece) {
+                pieces.evicted(piece);
+            }
         }
     }
 
@@ -1325,13 +1339,242 @@ impl Torrent {
         readers
     }
 
+    // Disk cache
+
+    fn cache(&mut self, piece: u32, buf: &Arc<Vec<u8>>, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        let piece_length = meta.piece_length() as u64;
+        let (len, budget) = (buf.len() as u64, ctx.disk);
+        if budget < piece_length
+            || self.cached.contains(piece)
+            || !self.cached.has_room_to_write(len)
+        {
+            return;
+        }
+        let fits = |cached: &DiskCache| (cached.len() as u64 + 1) * piece_length <= budget;
+        if !fits(&self.cached) {
+            self.fit_disk(budget - piece_length, ctx);
+            if !fits(&self.cached) {
+                return;
+            }
+        }
+        self.cached.writing(piece, len);
+        ctx.out.act(Action::Write {
+            torrent: self.hash,
+            piece,
+            data: Chunk::new(buf.clone(), 0..buf.len()),
+        });
+    }
+
+    /// Drops the cached pieces farthest from every reader until the cache fits
+    /// `budget`, keeping each file's head and the torrent's last piece.
+    pub fn fit_disk(&mut self, budget: u64, ctx: &mut Ctx) {
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let piece_length = meta.piece_length() as u64;
+        let mut used = self.cached.len() as u64 * piece_length;
+        if used <= budget {
+            return;
+        }
+        let mut marks: Vec<(u32, u32)> = Vec::new();
+        for s in &self.streams {
+            let Some(f) = s.file else { continue };
+            for pos in s.positions() {
+                let at = f.offset + pos.min(f.length.saturating_sub(1));
+                let to = (at + s.urgent_bytes()).min(f.offset + f.length - 1);
+                marks.push((meta.piece_at(at), meta.piece_at(to)));
+            }
+            marks.push((meta.piece_at(f.offset), meta.piece_at(f.offset)));
+        }
+        let last = meta.piece_count().saturating_sub(1);
+        let distance = |piece: u32| -> u64 {
+            marks
+                .iter()
+                .map(|&(from, to)| match piece {
+                    p if (from..=to).contains(&p) => 0,
+                    p if p > to => (p - to) as u64,
+                    p => (from - p) as u64 * 2,
+                })
+                .min()
+                .unwrap_or(u64::MAX)
+        };
+        let mut held: Vec<(u64, u32)> = self
+            .cached
+            .pieces()
+            .filter(|p| *p != last)
+            .map(|p| (distance(p), p))
+            .filter(|(d, _)| *d > 0)
+            .collect();
+        held.sort_unstable_by(|a, b| b.cmp(a));
+        let mut dropped = Vec::new();
+        for (_, piece) in held {
+            if used <= budget {
+                break;
+            }
+            self.cached.remove(piece);
+            used -= piece_length;
+            dropped.push(piece);
+            if !self.store.contains(piece) {
+                pieces.evicted(piece);
+            }
+        }
+        if !dropped.is_empty() {
+            ctx.out.act(Action::Discard {
+                torrent: self.hash,
+                pieces: dropped,
+            });
+            self.wants_dirty = true;
+        }
+    }
+
+    fn load(&mut self, piece: u32, ctx: &mut Ctx) {
+        if !self.loading.insert(piece) {
+            return;
+        }
+        let id = ctx.out.id();
+        ctx.loads.insert(id, (self.hash, piece));
+        ctx.out.act(Action::Load {
+            id,
+            torrent: self.hash,
+            piece,
+        });
+    }
+
+    pub fn loaded(&mut self, piece: u32, data: Option<Vec<u8>>, ctx: &mut Ctx) {
+        self.loading.remove(&piece);
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        let data = data.filter(|d| d.len() == meta.piece_size(piece) as usize);
+        let Some(data) = data else {
+            return self.uncache(piece, ctx);
+        };
+        let buf = Arc::new(data);
+        if self.cached.doubted.contains(&piece) {
+            let id = ctx.out.id();
+            ctx.jobs.insert(id, (self.hash, piece));
+            ctx.out.act(Action::Hash {
+                id,
+                data: Chunk::new(buf.clone(), 0..buf.len()),
+            });
+            self.rechecks.insert(piece, buf);
+            return;
+        }
+        self.store.insert(piece, buf);
+        self.on_verified(piece, ctx);
+    }
+
+    fn rechecked(&mut self, piece: u32, buf: Arc<Vec<u8>>, digest: [u8; 20], ctx: &mut Ctx) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        if digest != *meta.piece_hash(piece) {
+            log::debug!(
+                "{}: piece {piece} from the cache failed its hash",
+                self.hash
+            );
+            return self.uncache(piece, ctx);
+        }
+        log::debug!(
+            "{}: piece {piece} from the cache passed its hash",
+            self.hash
+        );
+        self.cached.doubted.remove(&piece);
+        self.store.insert(piece, buf);
+        self.on_verified(piece, ctx);
+    }
+
+    fn uncache(&mut self, piece: u32, ctx: &mut Ctx) {
+        if !self.cached.remove(piece) {
+            return;
+        }
+        ctx.out.act(Action::Discard {
+            torrent: self.hash,
+            pieces: vec![piece],
+        });
+        if !self.store.contains(piece)
+            && let Some(pieces) = self.pieces.as_mut()
+        {
+            pieces.evicted(piece);
+        }
+        self.wants_dirty = true;
+        self.assign_due = true;
+    }
+
+    pub fn written(&mut self, piece: u32, ok: bool) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        self.cached.written(meta.piece_size(piece) as u64);
+        if ok || !self.cached.remove(piece) {
+            return;
+        }
+        if !self.store.contains(piece)
+            && let Some(pieces) = self.pieces.as_mut()
+        {
+            pieces.evicted(piece);
+            self.wants_dirty = true;
+        }
+    }
+
+    pub fn restore_cache(&mut self, held: &[u32], trusted: bool, ctx: &mut Ctx) {
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let mut stale = Vec::new();
+        for &piece in held {
+            if piece >= pieces.count() || pieces.partial(piece).is_some() {
+                stale.push(piece);
+                continue;
+            }
+            pieces.have.set(piece);
+            self.cached.restore(piece, trusted);
+        }
+        log::debug!(
+            "{}: {} pieces in the disk cache{}",
+            self.hash,
+            self.cached.len(),
+            if trusted {
+                ""
+            } else {
+                ", each hashed before use"
+            }
+        );
+        let cached = &self.cached;
+        self.waiters.retain(|w| match w.at {
+            Some(at) if cached.contains(meta.piece_at(at)) => {
+                ctx.out.act(Action::Wake(w.reader));
+                false
+            }
+            _ => true,
+        });
+        if !stale.is_empty() {
+            ctx.out.act(Action::Discard {
+                torrent: self.hash,
+                pieces: stale,
+            });
+        }
+        self.fit_disk(ctx.disk, ctx);
+        self.wants_dirty = true;
+        self.assign_due = true;
+        self.report_readable(ctx);
+    }
+
+    /// Whether a verified piece is held in memory or the disk cache.
+    fn holds(&self, piece: u32) -> bool {
+        self.store.contains(piece) || self.cached.contains(piece)
+    }
+
     /// Whether a read at the start of the stream's file would get bytes now.
     fn head_ready(&self, s: &Stream) -> bool {
         let (Some(f), Some(meta)) = (s.file, self.meta.as_ref()) else {
             return false;
         };
         let piece = meta.piece_at(f.offset);
-        if self.store.contains(piece) {
+        if self.holds(piece) {
             return true;
         }
         let block = ((f.offset - meta.piece_offset(piece)) / BLOCK as u64) as u32;
@@ -1423,6 +1666,7 @@ impl Torrent {
         let early = !s.opts.verified_only;
         let mut chunks = Vec::new();
         let mut pos = at;
+        let mut cached = None;
         while pos < end {
             let piece = meta.piece_at(pos);
             let base = meta.piece_offset(piece);
@@ -1432,6 +1676,10 @@ impl Torrent {
                 chunks.push(Chunk::new(buf.clone(), within..(stop - base) as usize));
                 pos = stop;
                 continue;
+            }
+            if self.cached.contains(piece) {
+                cached = Some(piece);
+                break;
             }
             let Some(pieces) = self.pieces.as_mut().filter(|_| early) else {
                 break;
@@ -1455,12 +1703,15 @@ impl Torrent {
                 break;
             }
         }
+        s.delivered += pos - at;
+        if let Some(piece) = cached {
+            self.load(piece, ctx);
+        }
         if chunks.is_empty() {
             wait(&mut self.waiters, reader, Some(at), ctx.now);
             self.assign_due = true;
             return Read::Pending;
         }
-        s.delivered += pos - at;
         self.assign_due = true;
         Read::Data(chunks)
     }
@@ -1743,7 +1994,7 @@ impl Torrent {
         let pos = s.positions()[0].min(f.length);
         let mut at = f.offset + pos;
         let end = f.offset + f.length;
-        while at < end && self.store.contains(meta.piece_at(at)) {
+        while at < end && self.holds(meta.piece_at(at)) {
             at = meta.piece_offset(meta.piece_at(at)) + meta.piece_size(meta.piece_at(at)) as u64;
         }
         Some((pos, at.min(end) - (f.offset + pos)))

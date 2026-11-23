@@ -89,6 +89,10 @@ impl State {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn metainfo_path(&self, hash: InfoHash) -> PathBuf {
         self.dir.join("metainfo").join(format!("{hash}.torrent"))
     }

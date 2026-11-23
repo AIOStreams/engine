@@ -1,3 +1,4 @@
+use crate::disk::{Disk, DiskJob};
 use crate::dns;
 use crate::net::Net;
 use crate::socks::{self, Route};
@@ -82,6 +83,7 @@ pub(crate) struct Reactor {
     pub done: Receiver<Done>,
     pub events: Sender<Event>,
     pub workers: Workers,
+    disk: Option<Disk>,
     state: Option<Arc<State>>,
     listener: Option<TcpListener>,
     conns: HashMap<Token, Conn>,
@@ -105,6 +107,7 @@ impl Reactor {
         done: Receiver<Done>,
         events: Sender<Event>,
         workers: Workers,
+        disk: Option<Disk>,
         state: Option<Arc<State>>,
         listener: Option<TcpListener>,
     ) -> Reactor {
@@ -122,6 +125,7 @@ impl Reactor {
             done,
             events,
             workers,
+            disk,
             state,
             listener,
             conns: HashMap::new(),
@@ -269,6 +273,13 @@ impl Reactor {
                 Done::Resolved { id, addrs } => self.session.resolved(id, &addrs, now),
                 Done::Fetched { id, result } => self.session.fetched(id, result, now),
                 Done::Hashed { id, digest } => self.session.hashed(id, digest, now),
+                Done::Restored {
+                    torrent,
+                    pieces,
+                    trusted,
+                } => self.session.restore_cache(torrent, &pieces, trusted, now),
+                Done::Written { torrent, piece, ok } => self.session.written(torrent, piece, ok),
+                Done::Loaded { id, result } => self.session.loaded(id, result, now),
             }
         }
     }
@@ -308,6 +319,22 @@ impl Reactor {
                 }
                 Action::Get { id, url } => self.workers.run(Job::Get { id, url }),
                 Action::Hash { id, data } => self.workers.run(Job::Hash { id, data }),
+                Action::Write {
+                    torrent,
+                    piece,
+                    data,
+                } => self.cache(DiskJob::Write {
+                    torrent,
+                    piece,
+                    data,
+                }),
+                Action::Load { id, torrent, piece } => {
+                    self.cache(DiskJob::Load { id, torrent, piece })
+                }
+                Action::Discard { torrent, pieces } => {
+                    self.cache(DiskJob::Discard { torrent, pieces })
+                }
+                Action::CloseCache { torrent } => self.cache(DiskJob::Close(torrent)),
                 Action::Wake(reader) => {
                     if let Some(pending) = self.reads.remove(&reader) {
                         self.read(reader, pending, now);
@@ -317,8 +344,18 @@ impl Reactor {
         }
     }
 
+    /// The session only asks for the disk cache when the engine has one.
+    fn cache(&self, job: DiskJob) {
+        if let Some(disk) = &self.disk {
+            disk.run(job);
+        }
+    }
+
     fn forward_events(&mut self) {
         while let Some(event) = self.session.poll_event() {
+            if let Event::Metadata { torrent, .. } = &event {
+                self.cache(DiskJob::Open(*torrent));
+            }
             if let Event::StreamReady { stream, .. } | Event::StreamFailed { stream, .. } = &event
                 && let Some(waits) = self.file_waits.remove(stream)
             {

@@ -42,6 +42,11 @@ pub struct Player {
     rate: f64,
     total: u64,
     buffering: Buffering,
+    /// Once playback reaches the first offset, it jumps to the second.
+    seek: Option<(u64, u64)>,
+    sought: Option<Time>,
+    /// From the seek until playback went on.
+    pub seek_wait: Option<Duration>,
     /// Bytes received, in order from the start.
     pub read: u64,
     /// Bytes played as of `at`.
@@ -58,12 +63,21 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(reader: ReaderId, rate: f64, total: u64, buffering: Buffering) -> Player {
+    pub fn new(
+        reader: ReaderId,
+        rate: f64,
+        total: u64,
+        buffering: Buffering,
+        seek: Option<(u64, u64)>,
+    ) -> Player {
         Player {
             reader,
             rate,
             total,
             buffering,
+            seek,
+            sought: None,
+            seek_wait: None,
             read: 0,
             played: 0.0,
             at: Time::ZERO,
@@ -91,6 +105,17 @@ impl Player {
             }
         }
         self.at = now;
+        if let Some((at, to)) = self.seek
+            && self.played >= at as f64
+        {
+            self.seek = None;
+            self.played = to as f64;
+            self.read = to;
+            self.playing = false;
+            self.pending = false;
+            self.dry_since = None;
+            self.sought = Some(now);
+        }
     }
 
     pub fn finished(&mut self, now: Time) -> bool {
@@ -117,21 +142,20 @@ impl Player {
             return;
         }
         let need = match self.started {
-            None => self.buffering.start,
-            Some(_) => self.buffering.resume,
+            Some(_) if self.sought.is_none() => self.buffering.resume,
+            _ => self.buffering.start,
         };
         let left = self.total as f64 - self.played;
         if self.read as f64 - self.played >= (need * self.rate).min(left) {
             self.playing = true;
             self.at = now;
-            match self.started {
-                None => self.started = Some(now),
-                Some(_) => {
-                    if let Some(since) = self.dry_since.take() {
-                        self.stalls += 1;
-                        self.stalled += now.since(since);
-                    }
-                }
+            if self.started.is_none() {
+                self.started = Some(now);
+            } else if let Some(since) = self.sought.take() {
+                self.seek_wait = Some(now.since(since));
+            } else if let Some(since) = self.dry_since.take() {
+                self.stalls += 1;
+                self.stalled += now.since(since);
             }
         }
     }
@@ -147,6 +171,9 @@ impl Player {
             return None;
         }
         let mut target = self.total as f64;
+        if let Some((at, _)) = self.seek {
+            target = target.min(at as f64);
+        }
         if self.read < self.total {
             target = target.min(self.read as f64);
             if !self.pending {
