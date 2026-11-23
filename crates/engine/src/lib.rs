@@ -2,6 +2,7 @@ mod disk;
 mod dns;
 mod engine;
 mod net;
+mod portmap;
 mod reactor;
 mod socks;
 mod source;

@@ -15,10 +15,11 @@ use std::time::Duration;
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
 /// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
 /// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_ENCRYPT`, `TORRENT_LISTEN`,
-/// `TORRENT_UTP`, `TORRENT_BIND` and `TORRENT_PROXY`.
+/// `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND` and `TORRENT_PROXY`.
 fn start_engine(downloads: Option<PathBuf>) -> std::io::Result<Engine> {
     let options = Options {
         downloads,
+        map_port: std::env::var("TORRENT_MAP_PORT").is_ok_and(|v| v == "1"),
         state: std::env::var_os("TORRENT_STATE").map(PathBuf::from),
         cache: std::env::var_os("TORRENT_CACHE").map(PathBuf::from),
         bind: std::env::var("TORRENT_BIND").ok().map(|b| Bind::parse(&b)),

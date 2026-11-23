@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::disk::{Disk, Folders};
 use crate::net::{Bind, Net};
+use crate::portmap::PortMap;
 use crate::reactor::{Command, LISTEN, LISTEN6, LSD, Reactor, WAKER};
 use crate::socks::{self, Proxy, Route};
 use crate::state::{LastOutcome, State};
@@ -50,6 +51,7 @@ impl Shared {
 pub struct Engine {
     shared: Arc<Shared>,
     can_keep: bool,
+    _port_map: Option<PortMap>,
     state: Option<Arc<State>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
@@ -70,6 +72,8 @@ pub struct Options {
     pub cache: Option<PathBuf>,
     /// Where kept torrents' files are written. Without it nothing can be kept.
     pub downloads: Option<PathBuf>,
+    /// Ask the router to forward the listen port, by NAT-PMP or UPnP. Not with a bind or proxy.
+    pub map_port: bool,
 }
 
 /// What trackers and the engine's memory say of a torrent.
@@ -163,6 +167,11 @@ impl Engine {
         } else {
             None
         };
+        let unrouted = route.is_none() && net.bind().is_none();
+        let port_map = config
+            .listen
+            .filter(|_| options.map_port && unrouted)
+            .map(PortMap::start);
         let mut session = Session::new(config, random_seed(), Time::ZERO);
         if let Some(state) = &state {
             session.add_dht_nodes(state.dht_nodes());
@@ -187,6 +196,7 @@ impl Engine {
         Ok(Engine {
             shared: Arc::new(Shared { commands, waker }),
             can_keep,
+            _port_map: port_map,
             state,
             events,
             thread: Some(thread),
