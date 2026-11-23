@@ -84,6 +84,22 @@ impl Source {
     pub fn info_hash(&self) -> InfoHash {
         self.info_hash
     }
+
+    /// What both sources bring about the same torrent.
+    pub fn merge(mut self, other: Source) -> Source {
+        if other.info_hash != self.info_hash {
+            return self;
+        }
+        for url in other.trackers {
+            self = self.tracker(url);
+        }
+        for addr in other.peers {
+            self = self.peer(addr);
+        }
+        self.metainfo = self.metainfo.or(other.metainfo);
+        self.name = self.name.or(other.name);
+        self
+    }
 }
 
 #[cfg(test)]

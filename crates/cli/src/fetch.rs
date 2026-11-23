@@ -21,6 +21,14 @@ const MARKS: [u64; 10] = [
     2 << 30,
 ];
 
+/// A `.torrent` file's path, a magnet or an info hash.
+fn parse(target: &str) -> Result<Source, Box<dyn Error>> {
+    if std::path::Path::new(target).is_file() {
+        return Ok(Source::torrent(&std::fs::read(target)?)?);
+    }
+    Ok(Source::parse(target)?)
+}
+
 /// Reads a file of a torrent from its start the way a player would, and
 /// prints when each step lands. `--status` adds a line a second.
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -46,25 +54,17 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     let target = target.ok_or("which torrent?")?;
-    let source = if std::path::Path::new(&target).is_file() {
-        Source::torrent(&std::fs::read(&target)?)?
-    } else {
-        Source::parse(&target)?
-    };
-    let source = source.sources(sources);
+    let source = parse(&target)?.sources(&sources);
 
     let start = Instant::now();
     let at = move || format!("[{:>6} ms]", start.elapsed().as_millis());
     let engine = crate::start_engine()?;
+    let opts = StreamOptions {
+        bitrate: rate.map(|r| r as u64),
+        ..Default::default()
+    };
     let hash = engine.add(source)?;
-    let stream = engine.open(
-        hash,
-        choice,
-        StreamOptions {
-            bitrate: rate.map(|r| r as u64),
-            ..Default::default()
-        },
-    )?;
+    let stream = engine.open(hash, choice, opts)?;
     println!("{} added {hash}", at());
     let (name, length) = loop {
         match stream.file(Duration::from_secs(1))? {

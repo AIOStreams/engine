@@ -106,29 +106,27 @@ impl Engine {
         })
     }
 
-    /// Adds a torrent, or merges what `source` brings into one already added,
-    /// with its metainfo and good peers from an earlier run when there are some.
+    /// Adds a torrent, or merges what `source` brings into one already added.
     pub fn add(&self, source: Source) -> Result<InfoHash, Error> {
+        let source = self.remembered(source);
+        self.shared
+            .call(move |session, now| session.add(source, now))
+    }
+
+    /// `source` with the metainfo and good peers an earlier run kept.
+    fn remembered(&self, source: Source) -> Source {
+        let Some(state) = &self.state else {
+            return source;
+        };
         let hash = source.info_hash();
-        let mut sources = Vec::new();
-        if let Some(state) = &self.state {
-            let mut known = state
-                .metainfo(hash)
-                .and_then(|bytes| Source::torrent(&bytes).ok())
-                .filter(|s| s.info_hash() == hash)
-                .unwrap_or_else(|| Source::hash(hash));
-            for peer in state.peers(hash) {
-                known = known.peer(peer);
-            }
-            sources.push(known);
+        let mut known = state
+            .metainfo(hash)
+            .and_then(|bytes| Source::torrent(&bytes).ok())
+            .unwrap_or_else(|| Source::hash(hash));
+        for peer in state.peers(hash) {
+            known = known.peer(peer);
         }
-        sources.push(source);
-        self.shared.call(move |session, now| {
-            for source in sources {
-                session.add(source, now);
-            }
-            hash
-        })
+        source.merge(known)
     }
 
     pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {
