@@ -10,6 +10,13 @@ const NO_METADATA: Duration = Duration::from_secs(10);
 const UNAVAILABLE: Duration = Duration::from_secs(5);
 /// A read waiting longer than this is buffering rather than streaming.
 const BUFFERING: Duration = Duration::from_millis(500);
+/// Seconds held ahead under which a stream struggles, when the end of what is held in order
+/// moves slower than this share of the bitrate.
+const STRUGGLING: f64 = 20.0;
+const SLOW_FILL: f64 = 0.8;
+/// A struggling stream recovers with this many seconds ahead, or once that end keeps pace.
+const RECOVERED: f64 = 30.0;
+const FILL_WINDOW: Duration = Duration::from_secs(4);
 
 /// What a stream is doing, as a player's loading screen would show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +29,8 @@ pub enum Phase {
     Choked,
     Buffering,
     Streaming,
+    /// Streaming, but running short of data ahead.
+    Struggling,
     Failed(Failure),
 }
 
@@ -41,6 +50,8 @@ pub struct StreamStatus {
     pub position: u64,
     /// Bytes held in order from `position`.
     pub buffered: u64,
+    /// `buffered` in seconds, when the bitrate is known.
+    pub runway: Option<f64>,
     pub bitrate: Option<u64>,
     /// Bytes a second, all peers.
     pub down_rate: f64,
@@ -68,6 +79,7 @@ impl Torrent {
             verdict,
             position,
             buffered,
+            runway: s.opts.bitrate.map(|b| buffered as f64 / b as f64),
             bitrate: s.opts.bitrate,
             down_rate: stats.down_rate,
             known_peers: stats.known_peers,
@@ -127,7 +139,12 @@ impl Torrent {
             .filter_map(|w| Some((w.at?, w.since)))
             .find(|(_, since)| now.since(*since) > BUFFERING);
         let Some((at, since)) = waiting else {
-            return (Phase::Streaming, None);
+            let phase = if s.struggling {
+                Phase::Struggling
+            } else {
+                Phase::Streaming
+            };
+            return (phase, None);
         };
         if active == 0 {
             let phase = if self.first_handshake.is_some() {
@@ -152,6 +169,42 @@ impl Torrent {
             return (Phase::Choked, None);
         }
         (Phase::Buffering, None)
+    }
+
+    /// Marks streams running short of data ahead. True when one has just started to.
+    pub(super) fn check_runway(&mut self, now: Time) -> bool {
+        let held: Vec<Option<(u64, u64)>> =
+            self.streams.iter().map(|s| self.buffered(s.id)).collect();
+        let mut started = false;
+        for (s, held) in self.streams.iter_mut().zip(held) {
+            let (Some(f), Some((position, bytes))) = (s.file, held) else {
+                continue;
+            };
+            let rate = s.bitrate() as f64;
+            let runway = bytes as f64 / rate;
+            let end = position + bytes;
+            match s.fill_mark {
+                Some((at, _)) if now.since(at) < FILL_WINDOW => {}
+                Some((at, mark)) => {
+                    s.filling =
+                        (end >= mark).then(|| (end - mark) as f64 / now.since(at).as_secs_f64());
+                    s.fill_mark = Some((now, end));
+                }
+                None => s.fill_mark = Some((now, end)),
+            }
+            let to_end = end >= f.length;
+            let slow = s.filling.is_some_and(|fill| fill < rate * SLOW_FILL);
+            let short = s.delivered > 0 && !to_end && runway < STRUGGLING && slow;
+            let recovered =
+                to_end || runway >= RECOVERED || s.filling.is_none_or(|fill| fill >= rate);
+            if short && !s.struggling {
+                s.struggling = true;
+                started = true;
+            } else if recovered {
+                s.struggling = false;
+            }
+        }
+        started
     }
 
     /// Emits a `Verdict` the first time one holds for each stream.

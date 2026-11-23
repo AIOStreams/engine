@@ -50,6 +50,7 @@ const UNKNOWN_LEFT: u64 = 1 << 34;
 pub(crate) struct Announce {
     url: String,
     next: Time,
+    last: Time,
     fails: u32,
     pending: bool,
     started: bool,
@@ -150,6 +151,7 @@ impl Torrent {
                 self.announces.push(Announce {
                     url: url.clone(),
                     next: now,
+                    last: Time::ZERO,
                     fails: 0,
                     pending: false,
                     started: false,
@@ -213,6 +215,7 @@ impl Torrent {
             };
             due.push((a.url.clone(), self.announce_request(event)));
             self.announces[i].pending = true;
+            self.announces[i].last = now;
         }
         due
     }
@@ -264,6 +267,21 @@ impl Torrent {
         self.lookup_next = now + LOOKUP_EVERY;
     }
 
+    /// Dials up to the starting count, asks trackers again and repeats the DHT lookup.
+    fn widen(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        for a in &mut self.announces {
+            if !a.pending && now.since(a.last) >= MIN_ANNOUNCE {
+                a.next = now;
+            }
+        }
+        if self.lookup.is_none() {
+            self.lookup_next = now;
+        }
+        log::debug!("{}: struggling, looking for more peers", self.hash);
+        self.dial(ctx);
+    }
+
     pub fn add_peers(
         &mut self,
         addrs: impl IntoIterator<Item = SocketAddr>,
@@ -282,7 +300,7 @@ impl Torrent {
     /// Peers to hold: many while a stream starts or a reader waits, fewer once data flows.
     fn peer_target(&self, config: &Config, now: Time) -> usize {
         let waiting = self.waiters.iter().any(|w| now.since(w.since) > WAITING);
-        if self.starting() || waiting {
+        if self.starting() || waiting || self.streams.iter().any(|s| s.struggling) {
             config.start_peers
         } else {
             config.steady_peers
@@ -1335,6 +1353,9 @@ impl Torrent {
             for p in self.peers.values_mut() {
                 p.rate.sample(elapsed);
                 p.resize_pipeline();
+            }
+            if self.check_runway(now) {
+                self.widen(ctx);
             }
         }
         if self.meta.is_none() {

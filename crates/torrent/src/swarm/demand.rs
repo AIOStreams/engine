@@ -48,6 +48,11 @@ pub(crate) struct Stream {
     pub verdict: Option<Verdict>,
     /// The file's end has been fetched once.
     pub tail_done: bool,
+    pub struggling: bool,
+    /// Where data held in order ended, and when, to measure how fast that end moves.
+    pub fill_mark: Option<(Time, u64)>,
+    /// Bytes a second the end of the data held in order moved over the last window.
+    pub filling: Option<f64>,
 }
 
 /// A piece some reader is waiting for or will soon reach.
@@ -75,6 +80,9 @@ impl Stream {
             corrupted: Vec::new(),
             verdict: None,
             tail_done: false,
+            struggling: false,
+            fill_mark: None,
+            filling: None,
         }
     }
 
