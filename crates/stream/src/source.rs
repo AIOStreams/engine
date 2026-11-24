@@ -22,6 +22,9 @@ pub trait Source: Send + Sync {
 }
 
 pub trait Reader: Send {
+    /// Where the request ends, so a reader that fetches ahead can stop there.
+    fn bound(&mut self, _end: u64) {}
+
     /// Waits for bytes at `offset` and hands up to `max` of them to `sink`, in
     /// order. Returns how many; zero at the end of the file.
     fn read(

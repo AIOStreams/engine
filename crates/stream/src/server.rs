@@ -312,6 +312,7 @@ fn respond(
         return Ok(keep);
     }
     let mut reader = source.open()?;
+    reader.bound(end + 1);
     let mut offset = start;
     while offset <= end {
         let max = (end + 1 - offset).min(CHUNK as u64) as usize;
