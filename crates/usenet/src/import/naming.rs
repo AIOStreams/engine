@@ -2,7 +2,7 @@
 //! else the yEnc name every article repeats, an exact PAR2 length, or the PAR2 hash of its
 //! first bytes; and the PAR2 index those come from.
 
-use super::store::PostedView;
+use crate::store::PostedView;
 use super::{Import, Want};
 use crate::archive::names;
 use crate::archive::rar::{self, Version};

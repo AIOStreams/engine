@@ -1,0 +1,410 @@
+//! Reading an imported file for a player: its bytes in order from wherever the player
+//! asks, fetched ahead as far as the player's own pace justifies. Plain, archived and
+//! nested files read alike, through their layout's posted runs. No I/O: the caller fetches
+//! what `poll_fetch` asks for and hands the articles to `fetched`.
+
+use crate::archive::crypto::Keys;
+use crate::archive::rar::{self, Walk};
+use crate::archive::{Crypt, Stop};
+use crate::article::Article;
+use crate::fetch::FetchError;
+use crate::layout::Layout;
+use crate::nzb::Nzb;
+use crate::store::{Posted, Store, View};
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Articles fetched ahead before the player has taken any bytes.
+const FLOOR: u64 = 4;
+/// A volume's start that shows its first block.
+const HEAD: u64 = 64 << 10;
+
+/// Bytes the import placed by the geometry of the volumes around them rather than read
+/// from their own volume: none is served before that volume's head shows them there.
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// The posted bytes it vouches for.
+    pub covers: Layout,
+    /// The volume whose head shows them.
+    pub volume: Layout,
+    pub expect: Expect,
+}
+
+/// The first block a checked volume's head must show: a continuation of `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expect {
+    pub name: String,
+    /// Where its bytes start in the volume, and how many there are.
+    pub data: u64,
+    pub len: u64,
+    /// The volume's ordinal, which RAR 5 heads state.
+    pub number: Option<u32>,
+}
+
+/// Bytes of the file a check must pass before they are served.
+struct Guard {
+    start: u64,
+    end: u64,
+    check: usize,
+}
+
+/// What reading an import's files needs: its NZB, the password's keys, and each posted
+/// file's article grid as far as the import learned it.
+pub struct Release {
+    pub nzb: Nzb,
+    pub(crate) keys: Keys,
+    pub(crate) files: Vec<Posted>,
+}
+
+impl Release {
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+}
+
+/// Bytes of a file being read: a view into an article, or bytes assembled for the reader.
+#[derive(Debug, Clone)]
+pub enum Chunk {
+    Article(Arc<Article>, Range<usize>),
+    Owned(Vec<u8>),
+}
+
+impl Chunk {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Chunk::Article(a, range) => &a.data[range.clone()],
+            Chunk::Owned(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Read {
+    Data(Vec<Chunk>),
+    /// Nothing in hand yet; the articles are on their way.
+    Pending,
+    End,
+    Failed(Stop),
+}
+
+/// One article of a posted file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Part {
+    pub file: u32,
+    pub segment: u32,
+}
+
+/// One request's reads of one file.
+pub struct Reader {
+    layout: Layout,
+    size: u64,
+    /// Where the request ends: nothing past it is fetched.
+    end: u64,
+    store: Store,
+    /// Decoded bytes of a typical article of the file.
+    article: u64,
+    /// Articles in flight at most; as many again may wait in hand, out of order.
+    window: u64,
+    pos: u64,
+    /// Bytes handed out since the last seek.
+    consumed: u64,
+    /// Decoded bytes of the articles in hand.
+    held: u64,
+    in_flight: BTreeSet<Part>,
+    cancelled: Vec<Part>,
+    checks: Vec<Check>,
+    passed: Vec<bool>,
+    guards: Vec<Guard>,
+}
+
+impl Reader {
+    pub fn new(release: &Release, layout: Layout, checks: Vec<Check>, window: u32) -> Reader {
+        let store = Store {
+            files: release.files.iter().map(Posted::grid).collect(),
+        };
+        let mut runs = Vec::new();
+        posted_runs(&layout, 0, 1, &mut runs);
+        let article = runs
+            .first()
+            .and_then(|&(file, ..)| {
+                let posted = &store.files[file as usize];
+                posted.part.or(posted.hint).or_else(|| {
+                    let f = &release.nzb.files[file as usize];
+                    Some(release.nzb.segments.get(f.segments.start).bytes as u64)
+                })
+            })
+            .unwrap_or(1 << 20)
+            .max(1);
+        let guards = guards(&layout, &checks);
+        Reader {
+            passed: vec![false; checks.len()],
+            checks,
+            guards,
+            size: layout.size(),
+            end: layout.size(),
+            layout,
+            store,
+            article,
+            window: window.max(1) as u64,
+            pos: 0,
+            consumed: 0,
+            held: 0,
+            in_flight: BTreeSet::new(),
+            cancelled: Vec::new(),
+        }
+    }
+
+    /// Ends the request at `end`, so nothing past it is fetched.
+    pub fn bound(&mut self, end: u64) {
+        self.end = end.min(self.size);
+    }
+
+    /// Up to `max` bytes from `offset`, as far as they are in hand.
+    pub fn read(&mut self, offset: u64, max: u64, keys: &Keys) -> Read {
+        if offset != self.pos {
+            self.seek(offset);
+        }
+        if self.pos >= self.end {
+            // What is still on its way was for bytes no one will ask for.
+            self.cancelled.extend(std::mem::take(&mut self.in_flight));
+            return Read::End;
+        }
+        let mut limit = self.end;
+        for g in 0..self.guards.len() {
+            let Guard { start, end, check } = self.guards[g];
+            if self.passed[check] || end <= self.pos {
+                continue;
+            }
+            if start > self.pos {
+                limit = limit.min(start);
+                continue;
+            }
+            match verify(&self.store, &self.checks[check], keys) {
+                Ok(()) => self.passed[check] = true,
+                Err(Stop::Need(_)) => return Read::Pending,
+                Err(stop) => return Read::Failed(stop),
+            }
+        }
+        match self.store.view(&self.layout, self.pos, max.min(limit - self.pos), keys) {
+            Ok(chunks) => {
+                let n: u64 = chunks.iter().map(|c| c.bytes().len() as u64).sum();
+                self.pos += n;
+                self.consumed += n;
+                Read::Data(chunks)
+            }
+            Err(Stop::Need(_)) => Read::Pending,
+            Err(stop) => Read::Failed(stop),
+        }
+    }
+
+    /// The articles to fetch now, in order from the position: at most a window of them
+    /// in flight, and what is in flight and in hand together no more than the request
+    /// has taken since its last seek, between a few articles and two windows. The
+    /// article at the position is always fetched, so what is held ahead of it can't
+    /// stall the read. Drops what the read-ahead no longer covers.
+    pub fn poll_fetch(&mut self) -> Vec<Part> {
+        let plan = self.plan(self.horizon());
+        self.keep(&plan);
+        let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(self.consumed));
+        let mut used = self.held + self.in_flight.len() as u64 * self.article;
+        let mut out = Vec::new();
+        let mut head = true;
+        for part in plan {
+            let posted = &self.store.files[part.file as usize];
+            if posted.articles.contains_key(&part.segment) {
+                continue;
+            }
+            let first = std::mem::replace(&mut head, false);
+            if self.in_flight.contains(&part) || posted.failed.contains_key(&part.segment) {
+                continue;
+            }
+            if !first && (self.in_flight.len() as u64 >= self.window || used >= budget) {
+                break;
+            }
+            self.in_flight.insert(part);
+            used += self.article;
+            out.push(part);
+        }
+        out
+    }
+
+    /// An article no longer wanted after a seek.
+    pub fn poll_cancel(&mut self) -> Option<Part> {
+        self.cancelled.pop()
+    }
+
+    pub fn fetched(&mut self, part: Part, result: Result<Arc<Article>, FetchError>) {
+        let wanted = self.in_flight.remove(&part);
+        let posted = &mut self.store.files[part.file as usize];
+        match result {
+            Ok(article) => {
+                // Its range teaches the grid even when the article is no longer wanted.
+                let len = article.data.len() as u64;
+                if let Some(old) = posted.articles.get(&part.segment) {
+                    self.held -= old.data.len() as u64;
+                }
+                posted.learn(part.segment, article);
+                self.held += len;
+            }
+            Err(error) if wanted => {
+                posted.failed.insert(part.segment, error);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn seek(&mut self, offset: u64) {
+        self.pos = offset;
+        self.consumed = 0;
+        let first: HashSet<Part> = self.plan(FLOOR * self.article).into_iter().collect();
+        let stale: Vec<Part> = self.in_flight.iter().filter(|p| !first.contains(p)).copied().collect();
+        for part in stale {
+            self.in_flight.remove(&part);
+            self.cancelled.push(part);
+        }
+    }
+
+    fn horizon(&self) -> u64 {
+        (2 * self.window + 1) * self.article
+    }
+
+    /// Drops the articles in hand that `plan` doesn't cover.
+    fn keep(&mut self, plan: &[Part]) {
+        let keep: HashSet<&Part> = plan.iter().collect();
+        let mut dropped = 0;
+        for (file, posted) in self.store.files.iter_mut().enumerate() {
+            posted.articles.retain(|&segment, a| {
+                let stay = keep.contains(&Part { file: file as u32, segment });
+                if !stay {
+                    dropped += a.data.len() as u64;
+                }
+                stay
+            });
+        }
+        self.held -= dropped;
+    }
+
+    /// The articles holding the next `span` bytes from the position, in order, up to
+    /// the request's end. A file whose articles' lengths are unknown ends the plan at its
+    /// first guessed article: where the rest lie depends on what that one shows.
+    fn plan(&self, span: u64) -> Vec<Part> {
+        let span = span.min(self.end.saturating_sub(self.pos));
+        let mut runs = Vec::new();
+        // The heads that vouch for placed bytes come before those bytes.
+        for g in &self.guards {
+            if !self.passed[g.check] && g.start < self.pos + span && g.end > self.pos {
+                posted_runs(&self.checks[g.check].volume, 0, HEAD, &mut runs);
+            }
+        }
+        posted_runs(&self.layout, self.pos, span, &mut runs);
+        let mut out: Vec<Part> = Vec::new();
+        for (file, start, len) in runs {
+            let posted = &self.store.files[file as usize];
+            let first = posted.segment_at(start);
+            if posted.part.or(posted.hint).is_none() && !posted.articles.contains_key(&first) {
+                if out.last() != Some(&Part { file, segment: first }) {
+                    out.push(Part { file, segment: first });
+                }
+                break;
+            }
+            let last = posted.segment_at(start + len.max(1) - 1).max(first);
+            for segment in first..=last {
+                let part = Part { file, segment };
+                // Runs in order can meet inside one article.
+                if out.last() != Some(&part) {
+                    out.push(part);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether a checked volume's head shows the block where the import placed it.
+fn verify(store: &Store, check: &Check, keys: &Keys) -> Result<(), Stop> {
+    let head = rar::head(&View { store, layout: &check.volume, keys }, Walk::First, keys)?;
+    let e = &check.expect;
+    let fits = head.blocks.first().is_some_and(|b| b.continued && b.name == e.name && b.data == e.data && b.len == e.len)
+        && e.number.is_none_or(|n| head.number == Some(n));
+    if fits { Ok(()) } else { Err(Stop::Bad("a volume isn't laid out as the import placed it")) }
+}
+
+/// Where each check's posted bytes sit in the file: over its posted runs, or over a
+/// decrypted file's, a cipher block either side.
+fn guards(layout: &Layout, checks: &[Check]) -> Vec<Guard> {
+    let (pieces, skip, pad) = match layout {
+        Layout::Pieces(pieces) => (pieces, 0, 0),
+        Layout::Decrypt(d) => match &d.cipher {
+            Layout::Pieces(pieces) => {
+                let skip = match d.crypt {
+                    Crypt::SevenZip { plain_offset, .. } => plain_offset,
+                    _ => 0,
+                };
+                (pieces, skip, 16)
+            }
+            _ => return Vec::new(),
+        },
+        Layout::Slice(..) => return Vec::new(),
+    };
+    let size = layout.size();
+    let mut out = Vec::new();
+    for (check, c) in checks.iter().enumerate() {
+        let Layout::Pieces(covers) = &c.covers else { continue };
+        let mut base = 0;
+        for p in pieces {
+            for cover in covers.iter().filter(|cover| cover.file == p.file) {
+                let from = p.offset.max(cover.offset);
+                let to = (p.offset + p.len).min(cover.offset + cover.len);
+                if from < to {
+                    let start = (base + from - p.offset).saturating_sub(skip + pad);
+                    let end = (base + to - p.offset).saturating_sub(skip).saturating_add(pad).min(size);
+                    if start < end {
+                        out.push(Guard { start, end, check });
+                    }
+                }
+            }
+            base += p.len;
+        }
+    }
+    out
+}
+
+/// The posted byte runs `(file, offset, len)` that bytes `[start, start + len)` of
+/// `layout` are read from; for a decrypted file, its cipher blocks and the block before.
+fn posted_runs(layout: &Layout, start: u64, len: u64, out: &mut Vec<(u32, u64, u64)>) {
+    let end = start.saturating_add(len).min(layout.size());
+    if start >= end {
+        return;
+    }
+    match layout {
+        Layout::Pieces(pieces) | Layout::Slice(_, pieces) => {
+            let mut base = 0;
+            for p in pieces {
+                let p_end = base + p.len;
+                if start < p_end && end > base {
+                    let from = start.max(base) - base;
+                    let to = end.min(p_end) - base;
+                    match layout {
+                        Layout::Slice(parent, _) => posted_runs(parent, p.offset + from, to - from, out),
+                        _ => out.push((p.file, p.offset + from, to - from)),
+                    }
+                }
+                base = p_end;
+                if base >= end {
+                    break;
+                }
+            }
+        }
+        Layout::Decrypt(d) => {
+            let skip = match d.crypt {
+                Crypt::SevenZip { plain_offset, .. } => plain_offset,
+                _ => 0,
+            };
+            let c0 = (skip + start) / 16 * 16;
+            let c1 = ((skip + end).div_ceil(16) * 16).min(d.cipher.size());
+            let from = c0.saturating_sub(16);
+            posted_runs(&d.cipher, from, c1.saturating_sub(from), out);
+        }
+    }
+}

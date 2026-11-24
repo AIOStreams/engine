@@ -3,7 +3,7 @@
 
 use super::Want;
 use super::rarset::{Failure, Solved, Volume};
-use super::store::{Store, View};
+use crate::store::{Store, View};
 use crate::archive::crypto::Keys;
 use crate::archive::sevenz;
 use crate::archive::{Entry, Run, Stop};

@@ -7,7 +7,7 @@
 //! read whole when that costs less.
 
 use super::Want;
-use super::store::{PostedView, Store, View};
+use crate::store::{PostedView, Store, View};
 use crate::archive::crypto::Keys;
 use crate::archive::rar::{self, Block, Head, Tail, Version, Walk};
 use crate::archive::{Crypt, Entry, Need, Run, Source, Stop};
@@ -243,6 +243,11 @@ impl RarSet {
             // Unread or unreadable: the ends may still show the copies.
             _ => (Version::Five, false),
         }
+    }
+
+    /// RAR 5 heads state each volume's ordinal.
+    pub fn numbered(&self) -> bool {
+        self.version().0 == Version::Five
     }
 
     fn tail(&mut self, v: usize, store: &Store, keys: &Keys) -> Poll<Result<Tail, Stop>> {

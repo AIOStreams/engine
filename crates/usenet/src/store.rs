@@ -1,14 +1,18 @@
-//! The articles an import holds, and its posted files' bytes as far as they go: each read
-//! either returns the bytes or names the range still to fetch.
+//! Articles in hand, and posted files' bytes as far as they go: each read either returns
+//! the bytes or names the range still to fetch. Imports and readers both read through it.
 
 use crate::archive::crypto::{Keys, decrypt_cbc};
 use crate::archive::{Crypt, Need, Source, Stop};
 use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::layout::{Decrypt, Layout};
+use crate::read::Chunk;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The most a view of a slice or a decrypted file assembles at once.
+const ASSEMBLED: u64 = 256 << 10;
 
 /// What is known of one posted file.
 #[derive(Debug, Default)]
@@ -22,6 +26,8 @@ pub(crate) struct Posted {
     pub claim: Option<u64>,
     /// Decoded bytes per article, all but the last.
     pub part: Option<u64>,
+    /// A sibling's part length, a guess until an article of this file shows its own.
+    pub hint: Option<u64>,
     pub yenc_name: Option<String>,
 }
 
@@ -35,6 +41,20 @@ impl Posted {
 
     pub fn size(&self) -> Option<u64> {
         self.size.or(self.claim)
+    }
+
+    /// The grid and size learned, without the articles.
+    pub fn grid(&self) -> Posted {
+        Posted {
+            segments: self.segments,
+            articles: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            size: self.size,
+            claim: self.claim,
+            part: self.part,
+            hint: self.hint,
+            yenc_name: None,
+        }
     }
 
     pub fn learn(&mut self, segment: u32, article: Arc<Article>) {
@@ -85,8 +105,11 @@ impl Posted {
                 return segment;
             }
         }
-        let guess = match self.part {
-            Some(part) if part > 0 => (at / part).min(self.segments as u64 - 1) as u32,
+        let last = self.segments as u64 - 1;
+        let guess = match (self.part.or(self.hint), self.size()) {
+            (Some(part), _) if part > 0 => (at / part).min(last) as u32,
+            // No grid yet: the file spread evenly over its articles.
+            (_, Some(size)) if size > 0 => ((at as u128 * self.segments as u128 / size as u128) as u64).min(last) as u32,
             _ => 0,
         };
         // A post whose parts aren't one length: step from the guess toward the byte.
@@ -199,6 +222,52 @@ impl Store {
             }
             Layout::Decrypt(d) => self.read_decrypted(d, start, end - start, keys).map(Cow::Owned),
         }
+    }
+
+    /// Up to `max` bytes of `layout` from `start`, as far as they are in hand without a
+    /// gap: views of the articles for posted runs, assembled bytes for slices and
+    /// decryption. Names what to fetch when not even the first byte is in hand.
+    pub fn view(&self, layout: &Layout, start: u64, max: u64, keys: &Keys) -> Result<Vec<Chunk>, Stop> {
+        let end = start.saturating_add(max).min(layout.size());
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let Layout::Pieces(pieces) = layout else {
+            let bytes = self.read(layout, start, (end - start).min(ASSEMBLED), keys)?;
+            return Ok(vec![Chunk::Owned(bytes.into_owned())]);
+        };
+        let mut out = Vec::new();
+        let mut at = start;
+        let mut base = 0;
+        'pieces: for p in pieces {
+            let p_end = base + p.len;
+            if at < p_end {
+                let posted = &self.files[p.file as usize];
+                let mut q = p.offset + (at - base);
+                let q_end = p.offset + (end.min(p_end) - base);
+                while q < q_end {
+                    let Some(a) = posted.articles.get(&posted.segment_at(q)) else { break 'pieces };
+                    let from = a.range.map_or(0, |r| r.0);
+                    let held = from + a.data.len() as u64;
+                    if q < from || q >= held {
+                        break 'pieces;
+                    }
+                    let to = q_end.min(held);
+                    out.push(Chunk::Article(a.clone(), (q - from) as usize..(to - from) as usize));
+                    at += to - q;
+                    q = to;
+                }
+            }
+            base = p_end;
+            if at >= end {
+                break;
+            }
+        }
+        if out.is_empty() {
+            // The read names the range to fetch, or that it is gone.
+            self.read(layout, start, 1, keys)?;
+        }
+        Ok(out)
     }
 
     /// Plaintext from a CBC stream: each 16-byte block decrypts with the one before it as

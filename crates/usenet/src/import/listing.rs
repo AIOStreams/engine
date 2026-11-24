@@ -1,11 +1,13 @@
 //! What the import found: the listing, the files typed by their bytes, and the best file
 //! to play.
 
-use super::{DEAD_MIN, MAGIC_BYTES};
+use super::grouping::SetKind;
 use super::rarset::Failure;
+use super::{DEAD_MIN, MAGIC_BYTES};
 use super::{Import, Want};
 use crate::archive::names;
-use crate::archive::{Reason, Stop};
+use crate::archive::{Entry, Reason, Stop};
+use crate::read::{Check, Expect};
 use crate::fetch::FetchError;
 use crate::filetype::{self, FileType};
 use crate::layout::{Layout, Piece};
@@ -44,6 +46,8 @@ pub struct Inner {
     pub reason: Option<Reason>,
     /// Where its bytes are, for files that can be streamed.
     pub layout: Option<Layout>,
+    /// What vouches for the bytes of `layout` the import placed rather than read.
+    pub checks: Vec<Check>,
 }
 
 impl Inner {
@@ -208,6 +212,7 @@ impl Import {
                 kind,
                 reason: None,
                 layout: Some(Layout::Pieces(pieces)),
+                checks: Vec::new(),
             });
         }
         for s in 0..self.sets.len() {
@@ -237,6 +242,7 @@ impl Import {
                         kind: filetype::detect(&[], None),
                         reason: Some(if f == Failure::BadPassword { Reason::BadPassword } else { Reason::Encrypted }),
                         layout: None,
+                        checks: Vec::new(),
                     });
                 }
             }
@@ -257,6 +263,42 @@ impl Import {
         });
     }
 
+    /// Checks for the runs of entry `e` of set `s` that the import placed by geometry,
+    /// and for those of the archives the set's volumes are inside. 7z volumes are raw
+    /// splits with no headers of their own; the end header's CRC vouched for them.
+    fn checks(&self, s: usize, e: &Entry) -> Vec<Check> {
+        let mut out = Vec::new();
+        if let SetKind::Rar(rar) = &self.sets[s].kind {
+            for r in e.runs.iter().filter(|r| r.inferred) {
+                let volume = &rar.volumes[r.member as usize].layout;
+                let run = Piece {
+                    file: 0,
+                    offset: r.offset,
+                    len: r.len,
+                    inferred: true,
+                };
+                out.push(Check {
+                    covers: volume.slice(&[run]),
+                    volume: volume.clone(),
+                    expect: Expect {
+                        name: e.name.clone(),
+                        data: r.offset,
+                        len: r.len,
+                        number: (rar.numbered() && r.member > 0).then_some(r.member),
+                    },
+                });
+            }
+        }
+        if let Some((p, entries)) = &self.sets[s].parent
+            && let Some(outer) = self.sets[*p].kind.solved()
+        {
+            for &i in entries {
+                out.extend(self.checks(*p, &outer.entries[i]));
+            }
+        }
+        out
+    }
+
     /// Set `s`'s files, with the files of archives inside it in place of their volumes.
     fn list_set(&self, s: usize) -> Vec<Inner> {
         let Some(solved) = self.sets[s].kind.solved() else { return Vec::new() };
@@ -273,6 +315,7 @@ impl Import {
                 kind,
                 reason,
                 layout: reason.is_none().then(|| self.entry_layout(s, e)),
+                checks: if reason.is_none() { self.checks(s, e) } else { Vec::new() },
             });
         }
         for (n, nested) in self.sets.iter().enumerate() {

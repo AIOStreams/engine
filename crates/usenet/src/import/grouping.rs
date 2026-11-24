@@ -5,7 +5,7 @@
 use super::naming::is_par2;
 use super::rarset::{self, RarSet, Volume};
 use super::sevenset::SevenSet;
-use super::store::PostedView;
+use crate::store::PostedView;
 use super::{Import, Want};
 use crate::archive::Entry;
 use crate::archive::names::{self, Candidate, Kind};

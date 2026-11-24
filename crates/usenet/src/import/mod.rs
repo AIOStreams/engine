@@ -9,7 +9,6 @@ mod listing;
 mod naming;
 mod rarset;
 mod sevenset;
-mod store;
 
 pub use listing::{Inner, Listed, Listing};
 
@@ -21,10 +20,11 @@ use crate::filetype::FileType;
 use crate::layout::Layout;
 use crate::nzb::Nzb;
 use crate::par2::Index;
+use crate::read::Release;
 use grouping::Set;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use store::{Posted, Store};
+use crate::store::{Posted, Store};
 
 /// Decoded bytes kept of an article fetched only to see what a file is: enough for every
 /// magic check (ISO 9660's at 0x9001) and PAR2's 16 KiB hash.
@@ -143,6 +143,37 @@ impl Import {
     /// The listing, once nothing more is needed.
     pub fn listing(&self) -> Option<&Listing> {
         self.listing.as_ref()
+    }
+
+    /// What reading the files needs, with each posted file's grid as far as the import
+    /// learned it. A file no article showed the grid of takes its siblings' part length
+    /// as a guess: where its own size and article count admit it, or, its size unknown,
+    /// where a file with that grid was posted like it.
+    pub fn into_release(self) -> Release {
+        let mut files: Vec<Posted> = self.store.files.iter().map(Posted::grid).collect();
+        let mut parts: HashMap<u64, usize> = HashMap::new();
+        for part in files.iter().filter_map(|f| f.part) {
+            *parts.entry(part).or_default() += 1;
+        }
+        let common = parts.into_iter().max_by_key(|&(part, n)| (n, part)).map(|(part, _)| part);
+        let gridded: Vec<(usize, u64)> = (0..files.len())
+            .filter(|&i| files[i].part == common)
+            .map(|i| (self.nzb.files[i].segments.len(), self.nzb.files[i].encoded_size))
+            .collect();
+        for (i, f) in files.iter_mut().enumerate().filter(|(_, f)| f.part.is_none()) {
+            let n = f.segments as u64;
+            let nzb = &self.nzb.files[i];
+            let alike = || gridded.iter().any(|&(s, e)| s == nzb.segments.len() && e.abs_diff(nzb.encoded_size) * 100 <= e);
+            f.hint = common.filter(|&part| match f.size() {
+                Some(size) => part * (n - 1) < size && size <= part * n,
+                None => alike(),
+            });
+        }
+        Release {
+            nzb: self.nzb,
+            keys: self.keys,
+            files,
+        }
     }
 
     /// The best playable file so far, once its place is known and its first bytes are in
