@@ -1,15 +1,18 @@
 mod fetch;
+mod import;
 
 use std::error::Error;
 use usenet_engine::usenet::fetch::ProviderConfig;
 
 pub const USAGE: &str = "       engine usenet fetch <file.nzb> --provider PREFIX... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1]
+       engine usenet import <file.nzb> --provider PREFIX... [--password P] [--layout]
          PREFIX names environment variables: PREFIX_HOST, _PORT, _TLS, _USER, _PASS, _CONNS,
          _BACKUP, _SKIP_VERIFY and _PIPELINE";
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args.first().map(String::as_str) {
         Some("fetch") => fetch::run(&args[1..]),
+        Some("import") => import::run(&args[1..]),
         _ => Err(format!("usage:\n{USAGE}").into()),
     }
 }
