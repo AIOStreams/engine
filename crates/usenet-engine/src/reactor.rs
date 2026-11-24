@@ -49,7 +49,7 @@ pub(crate) enum Command {
     OpenReader { id: u64, release: u64, target: u64, layout: Layout, checks: Vec<Check>, window: u32 },
     DropTarget(u64),
     Bound { reader: u64, end: u64 },
-    Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Read> },
+    Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Answer> },
     DropReader(u64),
     Size { release: u64, file: u32, reply: SyncSender<Sized> },
     Warm { release: u64, layout: Layout },
@@ -91,7 +91,13 @@ pub enum Event {
 struct Waiting {
     offset: u64,
     max: u64,
-    reply: SyncSender<Read>,
+    reply: SyncSender<Answer>,
+}
+
+/// A read's answer, with the file's padded ranges as they stand.
+pub(crate) struct Answer {
+    pub read: Read,
+    pub padded: Vec<(u64, u64)>,
 }
 
 /// The one thread that owns the session and its sockets.
@@ -247,7 +253,8 @@ impl Reactor {
                         self.pump(reader, now);
                     }
                     None => {
-                        let _ = reply.try_send(Read::Failed(Stop::Bad("the reader is closed")));
+                        let read = Read::Failed(Stop::Bad("the reader is closed"));
+                        let _ = reply.try_send(Answer { read, padded: Vec::new() });
                     }
                 },
                 Ok(Command::DropReader(id)) => self.drop_reader(id),
@@ -348,8 +355,9 @@ impl Reactor {
             if let Some(waiting) = open.waiting.take() {
                 match open.reader.read(waiting.offset, waiting.max, release.keys()) {
                     Read::Pending => open.waiting = Some(waiting),
-                    answer => {
-                        let _ = waiting.reply.try_send(answer);
+                    read => {
+                        let padded = self.targets.get(&open.target).map(|d| d.padded().to_vec()).unwrap_or_default();
+                        let _ = waiting.reply.try_send(Answer { read, padded });
                     }
                 }
             }

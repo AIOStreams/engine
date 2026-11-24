@@ -2,13 +2,14 @@
 //! which fetches ahead of it and answers its reads as the articles land.
 
 use crate::engine::{Engine, Shared};
-use crate::reactor::Command;
+use crate::reactor::{Answer, Command};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use stream::FileInfo;
+use usenet::ebml::{Fill, Plan};
 use usenet::layout::Layout;
 use usenet::read::{Check, Read, Release};
 
@@ -31,6 +32,8 @@ pub struct Stream {
     layout: Layout,
     checks: Vec<Check>,
     window: u32,
+    /// Matroska Voids placed over lost bytes, when they are rewritten.
+    voids: Option<Arc<Mutex<Plan>>>,
 }
 
 impl Engine {
@@ -59,6 +62,7 @@ impl Opened {
             layout,
             checks,
             window: WINDOW,
+            voids: None,
         }
     }
 
@@ -93,6 +97,11 @@ impl Stream {
         self.window = window.clamp(1, 256);
     }
 
+    /// Serves lost bytes of this Matroska file as Void elements a demuxer skips.
+    pub fn fill_matroska(&mut self) {
+        self.voids = Some(Arc::default());
+    }
+
     pub fn size(&self) -> u64 {
         self.layout.size()
     }
@@ -123,6 +132,13 @@ impl stream::Source for Stream {
         Ok(Box::new(Reader {
             release: self.release.clone(),
             id,
+            size: self.layout.size(),
+            filling: self.voids.clone().map(|voids| Filling {
+                voids,
+                fill: None,
+                input: 0,
+                output: 0,
+            }),
         }))
     }
 }
@@ -138,14 +154,22 @@ pub struct Reader {
     // Keeps the release in the reactor for as long as the reader reads it.
     release: Arc<Opened>,
     id: u64,
+    size: u64,
+    filling: Option<Filling>,
 }
 
-impl stream::Reader for Reader {
-    fn bound(&mut self, end: u64) {
-        self.release.shared.send(Command::Bound { reader: self.id, end });
-    }
+/// A Matroska file's bytes going through the Void rewriter, which may hold some back
+/// until it sees how far damage reaches.
+struct Filling {
+    voids: Arc<Mutex<Plan>>,
+    fill: Option<Fill>,
+    /// The next byte to ask the reactor for, and the next to hand the player.
+    input: u64,
+    output: u64,
+}
 
-    fn read(&mut self, offset: u64, max: usize, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<usize> {
+impl Reader {
+    fn ask(&self, offset: u64, max: usize) -> io::Result<Answer> {
         let (reply, answer) = sync_channel(1);
         let sent = self.release.shared.send(Command::Read {
             reader: self.id,
@@ -157,7 +181,72 @@ impl stream::Reader for Reader {
             return Err(io::Error::other(crate::Error::Stopped));
         }
         match answer.recv_timeout(DEADLINE) {
-            Ok(Read::Data(chunks)) => {
+            Ok(Answer { read: Read::Failed(stop), .. }) => Err(io::Error::other(format!("{stop:?}"))),
+            Ok(Answer { read: Read::Pending, .. }) => Err(io::Error::other("read left pending")),
+            Ok(answer) => Ok(answer),
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "no articles in time")),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(crate::Error::Stopped)),
+        }
+    }
+
+    fn read_filled(&mut self, f: &mut Filling, offset: u64, max: usize, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<usize> {
+        if f.fill.is_none() || offset != f.output {
+            f.fill = Some(Fill::new(offset, self.size));
+            (f.input, f.output) = (offset, offset);
+        }
+        let fill = f.fill.as_mut().expect("made above");
+        let mut failed = None;
+        let mut sent = 0;
+        // Until something goes out: a Void being decided holds its bytes back.
+        loop {
+            let answer = self.ask(f.input, max)?;
+            let mut voids = f.voids.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = |bytes: &[u8]| {
+                if failed.is_none()
+                    && let Err(e) = sink(bytes)
+                {
+                    failed = Some(e);
+                }
+                sent += bytes.len();
+            };
+            let ended = match answer.read {
+                Read::Data(chunks) => {
+                    for chunk in &chunks {
+                        fill.feed(chunk.bytes(), &answer.padded, &mut voids, &mut out);
+                        f.input += chunk.bytes().len() as u64;
+                    }
+                    false
+                }
+                _ => {
+                    fill.finish(&mut out);
+                    true
+                }
+            };
+            if sent > 0 || ended {
+                break;
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        f.output += sent as u64;
+        Ok(sent)
+    }
+}
+
+impl stream::Reader for Reader {
+    fn bound(&mut self, end: u64) {
+        self.release.shared.send(Command::Bound { reader: self.id, end });
+    }
+
+    fn read(&mut self, offset: u64, max: usize, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<usize> {
+        if let Some(mut filling) = self.filling.take() {
+            let read = self.read_filled(&mut filling, offset, max, sink);
+            self.filling = Some(filling);
+            return read;
+        }
+        match self.ask(offset, max)?.read {
+            Read::Data(chunks) => {
                 let mut n = 0;
                 for chunk in &chunks {
                     sink(chunk.bytes())?;
@@ -165,11 +254,7 @@ impl stream::Reader for Reader {
                 }
                 Ok(n)
             }
-            Ok(Read::End) => Ok(0),
-            Ok(Read::Failed(stop)) => Err(io::Error::other(format!("{stop:?}"))),
-            Ok(Read::Pending) => Err(io::Error::other("read left pending")),
-            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "no articles in time")),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(crate::Error::Stopped)),
+            _ => Ok(0),
         }
     }
 }
