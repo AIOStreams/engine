@@ -79,6 +79,15 @@ impl Release {
         self.files[file as usize].segments
     }
 
+    /// The article holding a file's first byte, which a player asks for first.
+    pub fn first_part(&self, layout: &Layout) -> Option<Part> {
+        let mut runs = Vec::new();
+        posted_runs(layout, 0, 1, &mut runs);
+        let &(file, offset, _) = runs.first()?;
+        let segment = self.files[file as usize].segment_at(offset);
+        Some(Part { file, segment })
+    }
+
     /// Learns a posted file's grid and size from one of its articles, without keeping it.
     pub fn learn(&mut self, part: Part, article: Arc<Article>) {
         let posted = &mut self.files[part.file as usize];
