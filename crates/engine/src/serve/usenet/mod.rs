@@ -1,0 +1,254 @@
+//! The usenet half of the control API: providers pushed by the parent, NZBs imported on
+//! the request's thread, and their files served.
+
+mod config;
+mod files;
+mod health;
+
+use super::api::{Failure, json, param, parse};
+use config::Config;
+use files::describe;
+use health::{Health, watch};
+use super::streams::Streams;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::Duration;
+use stream::{Reply, Request};
+use torrent_engine::torrent::url::percent_decode;
+use usenet_engine::usenet::fetch::ProviderConfig;
+use usenet_engine::usenet::filetype::FileType;
+use usenet_engine::usenet::census::Snapshot;
+use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
+use usenet_engine::usenet::import::{Listed, Listing};
+use usenet_engine::usenet::layout::Layout;
+use usenet_engine::usenet::nzb::{ContentHash, Nzb};
+use usenet_engine::usenet::read::Check;
+use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
+
+type Releases = Arc<Mutex<HashMap<ContentHash, Arc<Held>>>>;
+type Healths = Arc<Mutex<HashMap<ContentHash, Health>>>;
+
+#[derive(Default)]
+pub struct Usenet {
+    running: Mutex<Option<Running>>,
+    releases: Releases,
+    pub streams: Streams<(ContentHash, String)>,
+    health: Healths,
+}
+
+struct Running {
+    engine: Arc<Engine>,
+    config: Config,
+}
+
+/// An imported release in memory, until it is deleted or the configuration changes.
+struct Held {
+    listing: Listing,
+    took: Duration,
+    kept: bool,
+    password: Option<String>,
+    release: Arc<Opened>,
+}
+
+impl Usenet {
+    pub fn route(&self, request: &Request, parts: &[&str], query: &str) -> Result<Reply, Failure> {
+        match (request.method.as_str(), parts) {
+            ("PUT", ["config"]) => {
+                self.configure(parse(&request.body)?)?;
+                Ok(json(200, &()))
+            }
+            ("GET", ["stats"]) => {
+                let engine = self.engine()?;
+                let providers: Vec<Value> = engine
+                    .counters()
+                    .map_err(failure)?
+                    .into_iter()
+                    .map(|(id, c)| {
+                        json!({
+                            "id": id,
+                            "articles": c.articles,
+                            "bytes": c.bytes,
+                            "missing": c.missing,
+                            "undecodable": c.undecodable,
+                            "errors": c.errors,
+                            "zeroed": c.zeroed,
+                        })
+                    })
+                    .collect();
+                let memory = engine.memory();
+                Ok(json(
+                    200,
+                    &json!({
+                        "memory": { "held": memory.held(), "budget": memory.budget() },
+                        "releases": self.releases.lock().unwrap().len(),
+                        "streams": self.streams.count(),
+                        "providers": providers,
+                    }),
+                ))
+            }
+            ("POST", ["releases"]) => {
+                let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
+                let (hash, held) = self.add(&request.body, password)?;
+                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
+            }
+            ("GET", ["releases", hash]) => {
+                let hash = release_hash(hash)?;
+                let held = self.held(hash)?;
+                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
+            }
+            ("DELETE", ["releases", hash]) => {
+                let hash = release_hash(hash)?;
+                self.health.lock().unwrap().remove(&hash);
+                self.streams.close(|(h, _)| *h == hash);
+                self.releases.lock().unwrap().remove(&hash);
+                if let Ok(engine) = self.engine() {
+                    engine.forget(hash);
+                }
+                Ok(json(200, &()))
+            }
+            ("GET" | "HEAD", ["releases", hash, "files", selector]) => {
+                let hash = release_hash(hash)?;
+                let held = self.held(hash)?;
+                let key = (hash, decode(selector, false));
+                // Found before the streams are locked: finding a file may fetch its size.
+                let file = match self.streams.find(&key) {
+                    Some(_) => None,
+                    None => Some(held.file(&key.1)?),
+                };
+                let (window, fill) = self.stream_settings();
+                let shared = self.streams.get(key, || {
+                    let file = file.ok_or(Failure(409, "the stream just closed".into()))?;
+                    let mut stream = held.release.stream(file.name, file.layout, file.checks);
+                    stream.set_window(window);
+                    if fill && file.matroska {
+                        stream.fill_matroska();
+                    }
+                    Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
+                })?;
+                Ok(Reply::Source(shared))
+            }
+            // Checks the release's articles again, all or `samples` of them.
+            ("POST", ["releases", hash, "check"]) => {
+                let hash = release_hash(hash)?;
+                let held = self.held(hash)?;
+                let samples = param(query, "samples").and_then(|s| s.parse().ok());
+                let engine = self.engine()?;
+                let mut health = self.health.lock().unwrap();
+                let h = health.entry(hash).or_default();
+                if let Some((running, _)) = h.census.take() {
+                    engine.cancel_census(running);
+                }
+                h.census = Some((engine.census(&held.release, held.listing.targets(), samples), samples.is_some()));
+                Ok(json(202, &()))
+            }
+            ("POST", ["releases", hash, "files", selector, "warm"]) => {
+                let held = self.held(release_hash(hash)?)?;
+                held.release.warm(held.file(&decode(selector, false))?.layout);
+                Ok(json(200, &()))
+            }
+            _ => Err(Failure(404, "no such endpoint".into())),
+        }
+    }
+
+    pub fn stop(&self) {
+        self.streams.clear();
+        self.releases.lock().unwrap().clear();
+        self.running.lock().unwrap().take();
+    }
+
+    fn engine(&self) -> Result<Arc<Engine>, Failure> {
+        let running = self.running.lock().unwrap();
+        let running = running.as_ref().ok_or(Failure(409, "no usenet configuration".into()))?;
+        Ok(running.engine.clone())
+    }
+
+    /// The read-ahead window, and whether Matroska damage is rewritten, for new streams.
+    fn stream_settings(&self) -> (u32, bool) {
+        let running = self.running.lock().unwrap();
+        let config = running.as_ref().map(|r| &r.config);
+        (
+            config.and_then(|c| c.prefetch_segments).unwrap_or(WINDOW),
+            config.and_then(|c| c.matroska_hole_fill).unwrap_or(true),
+        )
+    }
+
+    /// Imports an NZB, or answers with the release already imported with that password.
+    fn add(&self, body: &[u8], password: Option<String>) -> Result<(ContentHash, Arc<Held>), Failure> {
+        let engine = self.engine()?;
+        let nzb = Nzb::parse(body).map_err(|e| Failure::bad(&e.to_string()))?;
+        let hash = nzb.hash;
+        if let Some(held) = self.releases.lock().unwrap().get(&hash).filter(|h| h.password == password) {
+            return Ok((hash, held.clone()));
+        }
+        let added = engine.add(nzb, body, password.as_deref()).map_err(failure)?;
+        Ok((hash, self.hold(&engine, added)?))
+    }
+
+    /// A release in memory, or kept by the engine from before.
+    fn held(&self, hash: ContentHash) -> Result<Arc<Held>, Failure> {
+        if let Some(held) = self.releases.lock().unwrap().get(&hash) {
+            return Ok(held.clone());
+        }
+        let engine = self.engine()?;
+        let added = engine.stored(hash).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
+        self.hold(&engine, added)
+    }
+
+    fn hold(&self, engine: &Arc<Engine>, added: Added) -> Result<Arc<Held>, Failure> {
+        let hash = added.hash;
+        {
+            let mut health = self.health.lock().unwrap();
+            let h = health.entry(hash).or_default();
+            h.missing = Runs::from(&added.release.holes);
+            if let Some(id) = added.census {
+                h.census = Some((id, false));
+            }
+        }
+        let held = Arc::new(Held {
+            password: added.release.keys().password().map(str::to_string),
+            listing: added.listing,
+            took: added.took,
+            kept: added.kept,
+            release: engine.open(added.release),
+        });
+        // A configuration change while importing stopped the engine this was opened on.
+        let current = self.running.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(&r.engine, engine));
+        if !current {
+            return Err(Failure(409, "the usenet configuration changed during the import".into()));
+        }
+        // Streams of the import with another password.
+        self.streams.close(|(h, _)| *h == hash);
+        self.releases.lock().unwrap().insert(hash, held.clone());
+        if let Some(layout) = held.best() {
+            held.release.warm(layout);
+        }
+        Ok(held)
+    }
+}
+
+fn failure(e: Error) -> Failure {
+    let status = match e {
+        Error::Nzb(_) => 400,
+        Error::Fetch(_) => 502,
+        Error::TimedOut => 504,
+        Error::Stopped => 503,
+    };
+    Failure(status, e.to_string())
+}
+
+fn release_hash(text: &str) -> Result<ContentHash, Failure> {
+    text.parse().map_err(|_| Failure::bad("bad release hash"))
+}
+
+/// `plus` reads `+` as a space, as a query does and a path doesn't.
+fn decode(text: &str, plus: bool) -> String {
+    String::from_utf8_lossy(&percent_decode(text, plus)).into_owned()
+}
+
+fn short(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
