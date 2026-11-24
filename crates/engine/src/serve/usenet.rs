@@ -29,7 +29,7 @@ struct Running {
     config: Config,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
     providers: Vec<Provider>,
@@ -37,6 +37,9 @@ struct Config {
     memory: Option<usize>,
     /// Articles a stream's read-ahead may keep in flight.
     prefetch_segments: Option<u32>,
+    /// Seconds a player may take no bytes before its connection is dropped, for every
+    /// stream served; zero for never.
+    stream_idle_timeout: Option<u64>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -119,8 +122,15 @@ impl Usenet {
     }
 
     fn configure(&self, config: Config) -> Result<(), Failure> {
+        if let Some(seconds) = config.stream_idle_timeout {
+            stream::set_stall(Duration::from_secs(seconds));
+        }
         let mut running = self.running.lock().unwrap();
-        if running.as_ref().is_some_and(|r| r.config == config) {
+        if let Some(running) = running.as_mut()
+            && running.config.providers == config.providers
+            && running.config.memory == config.memory
+        {
+            running.config = config;
             return Ok(());
         }
         // A change restarts the engine: its pools can't be swapped in place yet.
