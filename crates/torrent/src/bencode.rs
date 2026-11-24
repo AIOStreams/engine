@@ -242,8 +242,8 @@ impl DictWriter<'_> {
         self
     }
 
-    pub fn bytes(&mut self, key: &str, v: &[u8]) -> &mut Self {
-        write_bytes(self.out, key.as_bytes());
+    pub fn bytes(&mut self, key: impl AsRef<[u8]>, v: &[u8]) -> &mut Self {
+        write_bytes(self.out, key.as_ref());
         write_bytes(self.out, v);
         self
     }

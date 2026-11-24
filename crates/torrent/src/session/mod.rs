@@ -1,4 +1,4 @@
-use crate::action::{Action, Event, Failure, Outbox, Read};
+use crate::action::{Action, Digest, Event, Failure, Outbox, Read};
 use crate::config::Config;
 use crate::discovery::dht::Dht;
 use crate::discovery::lsd;
@@ -707,7 +707,7 @@ impl Session {
         }
     }
 
-    pub fn hashed(&mut self, id: u64, digest: [u8; 20], now: Time) {
+    pub fn hashed(&mut self, id: u64, digest: Digest, now: Time) {
         self.now = self.now.max(now);
         let Some((hash, piece)) = self.jobs.remove(&id) else {
             return;

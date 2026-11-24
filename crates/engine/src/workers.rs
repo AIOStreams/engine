@@ -1,9 +1,8 @@
 use crate::net::Net;
 use crate::socks::Proxy;
 use crate::state;
-use aiostreams_torrent::{Chunk, InfoHash};
+use aiostreams_torrent::{Chunk, Digest, InfoHash};
 use mio::Waker;
-use sha1::{Digest, Sha1};
 use std::io::{self, Read as _, Write as _};
 use std::net::TcpStream;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -37,6 +36,7 @@ pub(crate) enum Job {
     Hash {
         id: u64,
         data: Chunk,
+        tree: Option<u32>,
     },
     Write {
         path: PathBuf,
@@ -55,7 +55,7 @@ pub(crate) enum Done {
     },
     Hashed {
         id: u64,
-        digest: [u8; 20],
+        digest: Digest,
     },
     Restored {
         torrent: InfoHash,
@@ -155,9 +155,9 @@ fn work(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, waker: &Waker, agent: 
             _ => return,
         };
         let result = match job {
-            Job::Hash { id, data } => Done::Hashed {
+            Job::Hash { id, data, tree } => Done::Hashed {
                 id,
-                digest: Sha1::digest(&*data).into(),
+                digest: Digest::of(&data, tree),
             },
             Job::Resolve { id, host, port } => {
                 let addrs = (host.as_str(), port)

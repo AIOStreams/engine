@@ -4,10 +4,9 @@ use crate::player::Player;
 use crate::rng::Rng;
 use crate::scenario::Scenario;
 use aiostreams_torrent::{
-    Action, Config, ConnId, Event, Failure, FileChoice, InfoHash, Metainfo, Read, Session, Source,
-    StreamId, StreamOptions, Time,
+    Action, Config, ConnId, Digest, Event, Failure, FileChoice, InfoHash, Metainfo, Read, Session,
+    Source, StreamId, StreamOptions, Time,
 };
-use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
@@ -33,7 +32,7 @@ enum Due {
     Choke(usize, ConnId),
     Serve(usize),
     Leave(usize),
-    Hashed(u64, [u8; 20]),
+    Hashed(u64, Digest),
     Written(u32),
     Loaded(u64, u32),
     /// The player's turn, unless a later one replaced it.
@@ -412,8 +411,8 @@ impl World {
                         self.peers[i].detach();
                     }
                 }
-                Action::Hash { id, data } => {
-                    let digest: [u8; 20] = Sha1::digest(&data[..]).into();
+                Action::Hash { id, data, tree } => {
+                    let digest = Digest::of(&data, tree);
                     let took = Duration::from_secs_f64(data.len() as f64 / HASH_RATE);
                     self.schedule(self.now + took, Due::Hashed(id, digest));
                 }

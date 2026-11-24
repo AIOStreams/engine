@@ -1,8 +1,10 @@
 use crate::InfoHash;
 use crate::discovery::tracker::Counts;
 use crate::id::{ConnId, ReaderId, StreamId};
+use crate::metainfo::merkle;
 use crate::store::Chunk;
 use crate::swarm::status::Verdict;
+use sha1::{Digest as _, Sha1};
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
@@ -27,8 +29,12 @@ pub enum Action {
         url: String,
         range: Option<(u64, u64)>,
     },
-    /// SHA-1 of the data, then call `hashed`.
-    Hash { id: u64, data: Chunk },
+    /// `Digest::of` the data, then call `hashed`.
+    Hash {
+        id: u64,
+        data: Chunk,
+        tree: Option<u32>,
+    },
     /// Open the torrent's disk store, then call `restore_cache` with the pieces it
     /// holds: the torrent's own files in the host's download folder when `keep`, else
     /// the cache. Store actions must run in the order given.
@@ -51,6 +57,23 @@ pub enum Action {
     CloseCache { torrent: InfoHash },
     /// A read that was pending can be retried.
     Wake(ReaderId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Digest {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl Digest {
+    /// SHA-1, or with `tree`, the v2 merkle root over the data's blocks padded with zero
+    /// leaves to that many.
+    pub fn of(data: &[u8], tree: Option<u32>) -> Digest {
+        match tree {
+            None => Digest::Sha1(Sha1::digest(data).into()),
+            Some(leaves) => Digest::Sha256(merkle::data_root(data, leaves)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +108,11 @@ pub enum Event {
     /// without waiting for them.
     Readable {
         stream: StreamId,
+    },
+    /// A v2 torrent from peers has the last of its files' piece hashes, so its metainfo
+    /// is whole.
+    PieceLayers {
+        torrent: InfoHash,
     },
     /// Every piece of the files kept has been written.
     Completed {

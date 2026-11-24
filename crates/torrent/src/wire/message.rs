@@ -7,6 +7,17 @@ pub(crate) struct BlockRef {
     pub length: u32,
 }
 
+/// Hashes from one layer of a v2 file's tree: `length` of them from `index` of layer
+/// `base` (0 being the blocks), with the uncles proving them up to layer `proof`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HashAsk {
+    pub root: [u8; 32],
+    pub base: u32,
+    pub index: u32,
+    pub length: u32,
+    pub proof: u32,
+}
+
 /// Every message but `piece`, whose payload the framer hands over separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Message {
@@ -26,6 +37,9 @@ pub(crate) enum Message {
     Reject(BlockRef),
     AllowedFast(u32),
     Extended(u8, Vec<u8>),
+    HashRequest(HashAsk),
+    Hashes(HashAsk, Vec<[u8; 32]>),
+    HashReject(HashAsk),
     Unknown(u8),
 }
 
@@ -65,6 +79,26 @@ impl Message {
                 Some((ext, payload)) => Message::Extended(*ext, payload.to_vec()),
                 None => return Err(Error::Protocol("empty extended message")),
             },
+            21..=23 => {
+                let hashes = body
+                    .get(48..)
+                    .ok_or(Error::Protocol("bad message length"))?;
+                if (id == 22 && hashes.len() % 32 != 0) || (id != 22 && !hashes.is_empty()) {
+                    return Err(Error::Protocol("bad message length"));
+                }
+                let ask = HashAsk {
+                    root: body[..32].try_into().unwrap(),
+                    base: u32_at(32),
+                    index: u32_at(36),
+                    length: u32_at(40),
+                    proof: u32_at(44),
+                };
+                match id {
+                    21 => Message::HashRequest(ask),
+                    22 => Message::Hashes(ask, hashes.as_chunks().0.to_vec()),
+                    _ => Message::HashReject(ask),
+                }
+            }
             other => Message::Unknown(other),
         })
     }
@@ -109,9 +143,22 @@ impl Message {
                 out.push(*id);
                 out.extend_from_slice(payload);
             }
+            Message::HashRequest(ask) => write_ask(out, 21, ask, &[]),
+            Message::Hashes(ask, hashes) => write_ask(out, 22, ask, hashes),
+            Message::HashReject(ask) => write_ask(out, 23, ask, &[]),
             Message::Unknown(_) => {}
         }
     }
+}
+
+fn write_ask(out: &mut Vec<u8>, id: u8, ask: &HashAsk, hashes: &[[u8; 32]]) {
+    out.extend_from_slice(&(49 + 32 * hashes.len() as u32).to_be_bytes());
+    out.push(id);
+    out.extend_from_slice(&ask.root);
+    for v in [ask.base, ask.index, ask.length, ask.proof] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(hashes.as_flattened());
 }
 
 pub(crate) fn write_piece(out: &mut Vec<u8>, piece: u32, offset: u32, data: &[u8]) {
@@ -141,6 +188,13 @@ mod tests {
             offset: 16384,
             length: 16384,
         };
+        let ask = HashAsk {
+            root: [9; 32],
+            base: 5,
+            index: 512,
+            length: 512,
+            proof: 3,
+        };
         for m in [
             Message::Choke,
             Message::Unchoke,
@@ -157,6 +211,9 @@ mod tests {
             Message::Reject(b),
             Message::AllowedFast(9),
             Message::Extended(1, b"d1:ai1ee".to_vec()),
+            Message::HashRequest(ask),
+            Message::Hashes(ask, vec![[3; 32], [4; 32]]),
+            Message::HashReject(ask),
         ] {
             let mut out = Vec::new();
             m.write(&mut out);

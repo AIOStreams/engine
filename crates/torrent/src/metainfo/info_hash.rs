@@ -3,7 +3,8 @@ use crate::url::hex;
 use std::fmt;
 use std::str::FromStr;
 
-/// A v1 info hash: the SHA-1 of the bencoded info dictionary.
+/// The SHA-1 of the bencoded info dictionary, or for a pure v2 torrent its SHA-256 cut to
+/// 20 bytes, as the wire, trackers and the DHT use it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InfoHash([u8; 20]);
 
@@ -16,16 +17,17 @@ impl InfoHash {
         &self.0
     }
 
+    /// 40 hex digits, or 64 for a v2 hash.
     pub fn from_hex(s: &str) -> Option<InfoHash> {
         let b = s.as_bytes();
-        if b.len() != 40 {
+        if b.len() != 40 && b.len() != 64 {
             return None;
         }
-        let mut out = [0u8; 20];
-        for (i, pair) in b.chunks_exact(2).enumerate() {
-            out[i] = hex(pair[0])? << 4 | hex(pair[1])?;
+        let mut out = [0u8; 32];
+        for (i, [high, low]) in b.as_chunks().0.iter().enumerate() {
+            out[i] = hex(*high)? << 4 | hex(*low)?;
         }
-        Some(InfoHash(out))
+        Some(InfoHash(out[..20].try_into().unwrap()))
     }
 
     /// The 32-character form some magnet links use.

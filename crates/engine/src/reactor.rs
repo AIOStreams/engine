@@ -356,7 +356,7 @@ impl Reactor {
                     self.workers.run(Job::Resolve { id, host, port })
                 }
                 Action::Get { id, url, range } => self.workers.run(Job::Get { id, url, range }),
-                Action::Hash { id, data } => self.workers.run(Job::Hash { id, data }),
+                Action::Hash { id, data, tree } => self.workers.run(Job::Hash { id, data, tree }),
                 Action::OpenCache { torrent, keep } => {
                     let meta = keep.then(|| self.session.metainfo(torrent)).flatten();
                     if let Some(disk) = &self.disk {
@@ -492,10 +492,11 @@ impl Reactor {
             return;
         };
         match event {
-            Event::Metadata { torrent, .. } => {
+            Event::Metadata { torrent, .. } | Event::PieceLayers { torrent } => {
                 let path = state.metainfo_path(*torrent);
+                let fuller = matches!(event, Event::PieceLayers { .. });
                 if let Some(meta) = self.session.metainfo(*torrent)
-                    && !path.exists()
+                    && (fuller || !path.exists())
                 {
                     let bytes = meta.to_torrent();
                     self.workers.run(Job::Write { path, bytes });

@@ -1,5 +1,6 @@
 pub(crate) mod demand;
 mod keep;
+mod layers;
 mod metadata;
 pub(crate) mod pieces;
 mod schedule;
@@ -7,10 +8,11 @@ pub(crate) mod status;
 mod upload;
 mod web;
 
-use crate::action::{Action, Event, Failure, Read};
+use crate::action::{Action, Digest, Event, Failure, Read};
 use crate::ctx::Ctx;
 use crate::discovery::tracker::{AnnounceEvent, AnnounceReply, AnnounceRequest};
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
+use crate::metainfo::Check;
 use crate::peer::{Origin, Peer, PeerBook, State};
 use crate::store::{Chunk, DiskCache, MemoryStore};
 use crate::wire::holepunch::{Holepunch, Refusal};
@@ -24,6 +26,7 @@ use crate::{Config, FileChoice, InfoHash, Metainfo, Source, Time};
 use demand::{FileSpan, Reader, Stream, StreamOptions, Want};
 use keep::Keep;
 pub use keep::{KeptProgress, Totals};
+use layers::Layers;
 use metadata::MetadataFetch;
 use pieces::{Delivery, Pieces, Sent, Write};
 use std::collections::{HashMap, HashSet};
@@ -130,6 +133,9 @@ pub(crate) struct Torrent {
     loading: HashSet<u32>,
     /// Pieces read back from a cache that wasn't closed cleanly, waiting on their hash.
     rechecks: HashMap<u32, Arc<Vec<u8>>>,
+    /// Pieces to check once their v2 hashes come from peers.
+    unhashed: HashSet<u32>,
+    layers: Layers,
     streams: Vec<Stream>,
     wants: Vec<Want>,
     /// Pieces of `wants` a reader will reach within seconds.
@@ -173,6 +179,8 @@ impl Torrent {
             last_used: now,
             loading: HashSet::new(),
             rechecks: HashMap::new(),
+            unhashed: HashSet::new(),
+            layers: Layers::default(),
             streams: Vec::new(),
             wants: Vec::new(),
             urgent: HashSet::new(),
@@ -269,6 +277,8 @@ impl Torrent {
         self.store = MemoryStore::default();
         self.loading.clear();
         self.rechecks.clear();
+        self.unhashed.clear();
+        self.layers = Layers::default();
         self.doubts.clear();
         self.close_cache(ctx);
         self.wants_dirty = true;
@@ -537,6 +547,7 @@ impl Torrent {
             }
         }
         self.fetch.forget(conn);
+        self.layers.forget(conn);
         if let Some(web) = &p.web {
             if p.bad_pieces > 0 {
                 self.web.drop(&web.url);
@@ -877,6 +888,7 @@ impl Torrent {
         }
         p.am_interested = true;
         p.send(&Message::Interested, ctx.out);
+        self.ask_layers(ctx);
         Ok(())
     }
 
@@ -884,6 +896,18 @@ impl Torrent {
         match m {
             Message::Request(b) => return Ok(self.on_request(conn, b, ctx)),
             Message::Cancel(b) => return Ok(self.on_cancel(conn, b)),
+            Message::HashRequest(ask) => {
+                self.on_hash_request(conn, ask, ctx);
+                return Ok(());
+            }
+            Message::Hashes(ask, hashes) => {
+                self.on_hashes(conn, ask, hashes, ctx);
+                return Ok(());
+            }
+            Message::HashReject(ask) => {
+                self.on_hash_reject(conn, ask, ctx);
+                return Ok(());
+            }
             _ => {}
         }
         let count = self.pieces.as_ref().map(|p| p.count());
@@ -968,6 +992,9 @@ impl Torrent {
             | Message::Suggest(_)
             | Message::HaveNone
             | Message::AllowedFast(_)
+            | Message::HashRequest(_)
+            | Message::Hashes(..)
+            | Message::HashReject(_)
             | Message::Unknown(_) => {}
         }
         Ok(())
@@ -1117,7 +1144,9 @@ impl Torrent {
 
     fn on_info(&mut self, info: Vec<u8>, ctx: &mut Ctx) {
         match Metainfo::from_info(&info) {
-            Ok(meta) if meta.info_hash() == self.hash => self.set_meta(Arc::new(meta), ctx),
+            Ok(meta) if meta.matches(self.hash) => {
+                self.set_meta(Arc::new(meta.known_as(self.hash)), ctx)
+            }
             _ => {
                 log::debug!(
                     "{}: metadata from peers did not match the info hash",
@@ -1166,6 +1195,7 @@ impl Torrent {
             w.at.is_some()
         });
         self.wants_dirty = true;
+        self.ask_layers(ctx);
     }
 
     fn resolve_streams(&mut self, ctx: &mut Ctx) {
@@ -1334,19 +1364,51 @@ impl Torrent {
     }
 
     fn verify(&mut self, piece: u32, ctx: &mut Ctx) {
-        let Some(partial) = self.pieces.as_ref().and_then(|p| p.partial(piece)) else {
+        let Some(pieces) = self.pieces.as_ref() else {
             return;
         };
+        let Some(partial) = pieces.partial(piece) else {
+            return;
+        };
+        match pieces.meta.piece_check(piece) {
+            Some(check) => self.hash(piece, partial.buf.clone(), check, ctx),
+            None => {
+                self.unhashed.insert(piece);
+            }
+        }
+    }
+
+    fn hash(&self, piece: u32, buf: Arc<Vec<u8>>, check: Check, ctx: &mut Ctx) {
         let id = ctx.out.id();
         ctx.jobs.insert(id, (self.hash, piece));
-        let len = partial.buf.len();
+        let (len, tree) = match check {
+            Check::Sha1(_) => (buf.len(), None),
+            Check::Merkle { leaves, len, .. } => (buf.len().min(len as usize), Some(leaves)),
+        };
         ctx.out.act(Action::Hash {
             id,
-            data: Chunk::new(partial.buf.clone(), 0..len),
+            data: Chunk::new(buf, 0..len),
+            tree,
         });
     }
 
-    pub fn hashed(&mut self, piece: u32, digest: [u8; 20], ctx: &mut Ctx) {
+    /// Checks the pieces that waited for hashes from peers, now that more are in.
+    fn check_unhashed(&mut self, ctx: &mut Ctx) {
+        let Some(meta) = self.meta.clone() else {
+            return;
+        };
+        for piece in std::mem::take(&mut self.unhashed) {
+            match (self.rechecks.get(&piece), meta.piece_check(piece)) {
+                (Some(buf), Some(check)) => self.hash(piece, buf.clone(), check, ctx),
+                (Some(_), None) => {
+                    self.unhashed.insert(piece);
+                }
+                (None, _) => self.verify(piece, ctx),
+            }
+        }
+    }
+
+    pub fn hashed(&mut self, piece: u32, digest: Digest, ctx: &mut Ctx) {
         let Some(pieces) = self.pieces.as_mut() else {
             return;
         };
@@ -1356,7 +1418,11 @@ impl Torrent {
         if !pieces.partial(piece).is_some_and(|p| p.hashing) {
             return;
         }
-        if digest == *pieces.meta.piece_hash(piece) {
+        if pieces
+            .meta
+            .piece_check(piece)
+            .is_some_and(|c| c.matches(&digest))
+        {
             let Some((buf, senders)) = pieces.verified(piece) else {
                 return;
             };
@@ -1805,12 +1871,12 @@ impl Torrent {
         };
         let buf = Arc::new(data);
         if self.cached.doubted.contains(&piece) {
-            let id = ctx.out.id();
-            ctx.jobs.insert(id, (self.hash, piece));
-            ctx.out.act(Action::Hash {
-                id,
-                data: Chunk::new(buf.clone(), 0..buf.len()),
-            });
+            match meta.piece_check(piece) {
+                Some(check) => self.hash(piece, buf.clone(), check, ctx),
+                None => {
+                    self.unhashed.insert(piece);
+                }
+            }
             self.rechecks.insert(piece, buf);
             return;
         }
@@ -1819,11 +1885,11 @@ impl Torrent {
         self.serve_all(ctx);
     }
 
-    fn rechecked(&mut self, piece: u32, buf: Arc<Vec<u8>>, digest: [u8; 20], ctx: &mut Ctx) {
+    fn rechecked(&mut self, piece: u32, buf: Arc<Vec<u8>>, digest: Digest, ctx: &mut Ctx) {
         let Some(meta) = self.meta.as_ref() else {
             return;
         };
-        if digest != *meta.piece_hash(piece) {
+        if !meta.piece_check(piece).is_some_and(|c| c.matches(&digest)) {
             log::debug!(
                 "{}: piece {piece} from the cache failed its hash",
                 self.hash
@@ -2262,6 +2328,7 @@ impl Torrent {
             }
         }
         self.fetch_web(ctx);
+        self.ask_layers(ctx);
         if now.since(self.trimmed) >= TRIM_EVERY {
             self.trimmed = now;
             self.trim(ctx);
