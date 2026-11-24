@@ -281,16 +281,23 @@ impl Api {
     }
 }
 
-impl Handler for Api {
-    fn handle(&self, request: &Request) -> Reply {
-        if !self.authorised(request) {
-            return Failure(401, "wrong token".into()).reply();
-        }
+impl Api {
+    /// Answers a request that needs no token, such as one handed over with its socket.
+    pub fn answer(&self, request: &Request) -> Reply {
         let Some(engine) = self.engine.upgrade() else {
             return Failure(503, "stopping".into()).reply();
         };
         self.route(&engine, request)
             .unwrap_or_else(|failure| failure.reply())
+    }
+}
+
+impl Handler for Api {
+    fn handle(&self, request: &Request) -> Reply {
+        if !self.authorised(request) {
+            return Failure(401, "wrong token".into()).reply();
+        }
+        self.answer(request)
     }
 }
 
