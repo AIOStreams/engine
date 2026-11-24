@@ -60,6 +60,11 @@ impl Opened {
         }
     }
 
+    /// Fetches the article holding a file's first byte, so a player's first read finds it.
+    pub fn warm(&self, layout: Layout) {
+        self.shared.send(Command::Warm { release: self.id, layout });
+    }
+
     /// A posted file's exact size, from its first or last article when the import didn't
     /// learn it; `None` when neither shows it.
     pub fn posted_size(&self, file: u32) -> Result<Option<u64>, crate::Error> {

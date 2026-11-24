@@ -48,6 +48,7 @@ pub(crate) enum Command {
     Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Read> },
     DropReader(u64),
     Size { release: u64, file: u32, reply: SyncSender<Sized> },
+    Warm { release: u64, layout: Layout },
     Stop,
 }
 
@@ -230,6 +231,18 @@ impl Reactor {
                         let _ = reply.try_send(Ok(None));
                     }
                 },
+                // Fetched into memory for a player who may come; nothing waits for it.
+                Ok(Command::Warm { release, layout }) => {
+                    if let Some(r) = self.releases.get(&release)
+                        && let Some(part) = r.first_part(&layout)
+                    {
+                        let request = Request {
+                            priority: Priority::Low,
+                            ..request(r, part)
+                        };
+                        self.session.fetch(request, now);
+                    }
+                }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
             }
