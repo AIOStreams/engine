@@ -102,9 +102,14 @@ impl Usenet {
             ("GET" | "HEAD", ["releases", hash, "files", selector]) => {
                 let hash = release_hash(hash)?;
                 let held = self.held(hash)?;
-                let selector = decode(selector, false);
-                let shared = self.streams.get((hash, selector.clone()), || {
-                    let (name, layout, checks) = held.file(&selector).ok_or(Failure(404, "no such file".into()))?;
+                let key = (hash, decode(selector, false));
+                // Found before the streams are locked: finding a file may fetch its size.
+                let file = match self.streams.find(&key) {
+                    Some(_) => None,
+                    None => Some(held.file(&key.1)?),
+                };
+                let shared = self.streams.get(key, || {
+                    let (name, layout, checks) = file.ok_or(Failure(409, "the stream just closed".into()))?;
                     let mut stream = held.release.stream(name, layout, checks);
                     stream.set_window(held.window);
                     Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
@@ -219,26 +224,36 @@ impl Usenet {
 
 impl Held {
     /// A posted file by its index, or a file inside an archive by its path.
-    fn file(&self, selector: &str) -> Option<(String, Layout, Vec<Check>)> {
+    fn file(&self, selector: &str) -> Result<(String, Layout, Vec<Check>), Failure> {
         if let Ok(index) = selector.parse::<u32>()
             && let Some(f) = self.listing.files.iter().find(|f| f.index == index && servable(f))
         {
+            let size = match f.exact {
+                true => f.size,
+                false => match self.release.posted_size(index).map_err(failure)? {
+                    Some(size) => size,
+                    None => return Err(Failure(409, "no article shows the file's size".into())),
+                },
+            };
             let name = f.name.as_deref().map_or_else(|| format!("file{index}"), short);
-            return Some((name, Layout::posted(f.index, f.size), Vec::new()));
+            return Ok((name, Layout::posted(f.index, size), Vec::new()));
         }
         let inner = self
             .listing
             .files
             .iter()
             .flat_map(|f| &f.inner)
-            .find(|i| i.path == selector && i.streamable())?;
-        Some((short(&inner.path), inner.layout.clone()?, inner.checks.clone()))
+            .find(|i| i.path == selector && i.streamable());
+        match inner.and_then(|i| Some((short(&i.path), i.layout.clone()?, i.checks.clone()))) {
+            Some(file) => Ok(file),
+            None => Err(Failure(404, "no such file".into())),
+        }
     }
 }
 
-/// A posted file served as it is: not an archive's, and its size exact.
+/// A posted file served as it is: not an archive's.
 fn servable(f: &Listed) -> bool {
-    f.inner.is_empty() && f.exact && f.error.is_none()
+    f.inner.is_empty() && f.error.is_none()
 }
 
 fn describe(hash: ContentHash, held: &Held) -> Value {
