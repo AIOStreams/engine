@@ -1,10 +1,11 @@
 use super::streams::Streams;
+use super::usenet::Usenet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use stream::{Handler, Reply, Request};
-use torrent_engine::torrent::{self, InfoHash, Metainfo, Source, TorrentStats};
+use torrent_engine::torrent::{self, FileChoice, InfoHash, Metainfo, Source, StreamOptions, TorrentStats};
 use torrent_engine::{Engine, Error};
 
 /// The longest a request may wait for a torrent's metadata.
@@ -15,7 +16,8 @@ const SCRAPE_WITHIN: Duration = Duration::from_secs(5);
 pub struct Api {
     engine: Weak<Engine>,
     token: String,
-    pub streams: Streams,
+    pub streams: Streams<(InfoHash, usize)>,
+    pub usenet: Usenet,
     metadata: Mutex<()>,
     arrived: Condvar,
 }
@@ -107,6 +109,7 @@ impl Api {
             engine,
             token,
             streams: Streams::default(),
+            usenet: Usenet::default(),
             metadata: Mutex::new(()),
             arrived: Condvar::new(),
         }
@@ -170,7 +173,7 @@ impl Api {
             }
             ("DELETE", ["torrents", hash]) => {
                 let hash = info_hash(hash)?;
-                self.streams.close_torrent(hash);
+                self.streams.close(|(h, _)| *h == hash);
                 match param(query, "files") {
                     Some("1") => engine.delete(hash)?,
                     _ => engine.remove(hash)?,
@@ -197,13 +200,21 @@ impl Api {
             }
             ("GET" | "HEAD", ["torrents", hash, "files", index]) => {
                 let index = index.parse().map_err(|_| Failure::bad("bad file index"))?;
-                Reply::Source(self.streams.get(engine, info_hash(hash)?, index)?)
+                let hash = info_hash(hash)?;
+                Reply::Source(self.streams.get((hash, index), || {
+                    let options = StreamOptions {
+                        verified_only: false,
+                        ..StreamOptions::default()
+                    };
+                    let stream = engine.open(hash, FileChoice::Index(index), options)?;
+                    Ok::<Box<dyn stream::Source>, Error>(Box::new(stream))
+                })?)
             }
             ("GET", ["torrents", hash, "files", index, "stats"]) => {
                 let index = index.parse().map_err(|_| Failure::bad("bad file index"))?;
                 let shared = self
                     .streams
-                    .find(info_hash(hash)?, index)
+                    .find(&(info_hash(hash)?, index))
                     .ok_or(Failure(404, "not streaming".into()))?;
                 json(200, &stream::Source::stats(&*shared))
             }
@@ -232,6 +243,7 @@ impl Api {
                     .collect();
                 json(200, &scraped)
             }
+            (_, ["usenet", rest @ ..]) => return self.usenet.route(request, rest, query),
             _ => return Err(Failure(404, "no such endpoint".into())),
         })
     }
@@ -283,10 +295,10 @@ impl Handler for Api {
 }
 
 /// A status and why, answered as `{"error": why}`.
-struct Failure(u16, String);
+pub(super) struct Failure(pub(super) u16, pub(super) String);
 
 impl Failure {
-    fn bad(why: &str) -> Failure {
+    pub(super) fn bad(why: &str) -> Failure {
         Failure(400, why.into())
     }
 
@@ -355,17 +367,17 @@ fn info_hash(text: &str) -> Result<InfoHash, Failure> {
     Ok(Source::parse(text)?.info_hash())
 }
 
-fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Failure> {
+pub(super) fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|e| Failure(400, e.to_string()))
 }
 
-fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query
         .split('&')
         .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
 }
 
-fn json(status: u16, value: &impl Serialize) -> Reply {
+pub(super) fn json(status: u16, value: &impl Serialize) -> Reply {
     Reply::Body {
         status,
         content_type: "application/json",

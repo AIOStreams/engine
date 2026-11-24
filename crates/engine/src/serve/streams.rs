@@ -1,23 +1,21 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stream::{FileInfo, Reader, Source, Stats};
-use torrent_engine::torrent::{FileChoice, InfoHash, StreamOptions};
-use torrent_engine::{Engine, Error, Stream};
 
 /// How long a stream stays open with nothing reading it, for the player's next request.
 const IDLE: Duration = Duration::from_secs(60);
 
 /// One stream for each file asked for, shared by every request for it.
-#[derive(Default)]
-pub struct Streams {
-    open: Mutex<HashMap<(InfoHash, usize), Arc<Shared>>>,
+pub struct Streams<K> {
+    open: Mutex<HashMap<K, Arc<Shared>>>,
 }
 
 pub struct Shared {
-    stream: Stream,
+    stream: Box<dyn Source>,
     activity: Arc<Activity>,
 }
 
@@ -26,31 +24,35 @@ struct Activity {
     last: Mutex<Instant>,
 }
 
-impl Streams {
-    pub fn get(&self, engine: &Engine, hash: InfoHash, file: usize) -> Result<Arc<Shared>, Error> {
-        let mut open = self.open.lock().unwrap();
-        if let Some(shared) = open.get(&(hash, file)) {
+impl<K> Default for Streams<K> {
+    fn default() -> Streams<K> {
+        Streams {
+            open: Mutex::default(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> Streams<K> {
+    /// The stream for `key`, opened with `open` when there is none.
+    pub fn get<E>(&self, key: K, open: impl FnOnce() -> Result<Box<dyn Source>, E>) -> Result<Arc<Shared>, E> {
+        let mut streams = self.open.lock().unwrap();
+        if let Some(shared) = streams.get(&key) {
             shared.activity.touch();
             return Ok(shared.clone());
         }
-        let options = StreamOptions {
-            verified_only: false,
-            ..StreamOptions::default()
-        };
-        let stream = engine.open(hash, FileChoice::Index(file), options)?;
         let shared = Arc::new(Shared {
-            stream,
+            stream: open()?,
             activity: Arc::new(Activity {
                 readers: AtomicUsize::new(0),
                 last: Mutex::new(Instant::now()),
             }),
         });
-        open.insert((hash, file), shared.clone());
+        streams.insert(key, shared.clone());
         Ok(shared)
     }
 
-    pub fn find(&self, hash: InfoHash, file: usize) -> Option<Arc<Shared>> {
-        self.open.lock().unwrap().get(&(hash, file)).cloned()
+    pub fn find(&self, key: &K) -> Option<Arc<Shared>> {
+        self.open.lock().unwrap().get(key).cloned()
     }
 
     pub fn count(&self) -> usize {
@@ -62,8 +64,8 @@ impl Streams {
         self.open.lock().unwrap().retain(|_, s| s.activity.busy());
     }
 
-    pub fn close_torrent(&self, hash: InfoHash) {
-        self.open.lock().unwrap().retain(|(h, _), _| *h != hash);
+    pub fn close(&self, mut matching: impl FnMut(&K) -> bool) {
+        self.open.lock().unwrap().retain(|k, _| !matching(k));
     }
 
     pub fn clear(&self) {
@@ -83,11 +85,11 @@ impl Activity {
 
 impl Source for Shared {
     fn info(&self, timeout: Duration) -> io::Result<FileInfo> {
-        Source::info(&self.stream, timeout)
+        self.stream.info(timeout)
     }
 
     fn open(&self) -> io::Result<Box<dyn Reader>> {
-        let reader = Source::open(&self.stream)?;
+        let reader = self.stream.open()?;
         self.activity.readers.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Counted {
             reader,
@@ -96,7 +98,7 @@ impl Source for Shared {
     }
 
     fn stats(&self) -> Option<Stats> {
-        Source::stats(&self.stream)
+        self.stream.stats()
     }
 }
 
@@ -107,6 +109,10 @@ struct Counted {
 }
 
 impl Reader for Counted {
+    fn bound(&mut self, end: u64) {
+        self.reader.bound(end);
+    }
+
     fn read(
         &mut self,
         offset: u64,
