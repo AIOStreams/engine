@@ -72,7 +72,8 @@ pub struct Options {
     pub cache: Option<PathBuf>,
     /// Where kept torrents' files are written. Without it nothing can be kept.
     pub downloads: Option<PathBuf>,
-    /// Ask the router to forward the listen port, by NAT-PMP or UPnP, on a direct route.
+    /// Ask the router to forward the listen port and open its IPv6 firewall to it, on a
+    /// direct route.
     pub map_port: bool,
 }
 
@@ -141,7 +142,7 @@ impl Engine {
         let port_map = config
             .listen
             .filter(|_| options.map_port && route.is_direct())
-            .map(PortMap::start);
+            .map(|port| PortMap::start(port, config.ipv6));
         let mut session = Session::new(config, random_seed(), Time::ZERO);
         if let Some(state) = &state {
             session.add_dht_nodes(state.dht_nodes());

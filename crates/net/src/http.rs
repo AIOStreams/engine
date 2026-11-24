@@ -1,7 +1,8 @@
 use crate::bind::Opener;
 use crate::route::Route;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, Read as _, Write as _};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
@@ -31,6 +32,51 @@ pub(crate) fn agent(route: &Route, user_agent: String, timeout: Duration) -> ure
             let connector = ().chain(bound).chain(RustlsConnector::default());
             ureq::Agent::with_parts(config, connector, DefaultResolver::default())
         }
+    }
+}
+
+/// To `to` alone, from `local`, whatever host a request names: for a router that only
+/// acts for the address a request comes from.
+pub(crate) fn pinned(local: IpAddr, to: SocketAddr, timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .proxy(None)
+        .build();
+    let connector = ().chain(Pinned { local, to, timeout });
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+#[derive(Debug)]
+struct Pinned {
+    local: IpAddr,
+    to: SocketAddr,
+    timeout: Duration,
+}
+
+impl<In: Transport> Connector<In> for Pinned {
+    type Out = Either<In, BoundStream>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(chained) = chained {
+            return Ok(Some(Either::A(chained)));
+        }
+        let socket = Socket::new(
+            Domain::for_address(self.to),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        socket.bind(&SockAddr::from(SocketAddr::new(self.local, 0)))?;
+        socket.connect_timeout(&SockAddr::from(self.to), self.timeout)?;
+        let c = details.config;
+        let buffers = LazyBuffers::new(c.input_buffer_size(), c.output_buffer_size());
+        Ok(Some(Either::B(BoundStream {
+            stream: socket.into(),
+            buffers,
+        })))
     }
 }
 

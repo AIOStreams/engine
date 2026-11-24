@@ -99,11 +99,7 @@ impl Opener {
 
     /// Whether the host has a global IPv6 address and traffic isn't tied to one network.
     pub fn has_v6(&self) -> bool {
-        self.bind.is_none()
-            && interfaces().iter().any(|i| match i.addr {
-                if_addrs::IfAddr::V6(ref v6) => v6.ip.segments()[0] & 0xe000 == 0x2000,
-                _ => false,
-            })
+        self.bind.is_none() && !global_v6().is_empty()
     }
 
     pub fn udp6(&self, port: u16) -> io::Result<mio::net::UdpSocket> {
@@ -216,6 +212,17 @@ pub(crate) fn local_v4() -> Vec<Ipv4Addr> {
         .into_iter()
         .filter_map(|i| match i.addr {
             if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(v4.ip),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The host's global IPv6 addresses.
+pub(crate) fn global_v6() -> Vec<Ipv6Addr> {
+    interfaces()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V6(v6) if v6.ip.segments()[0] & 0xe000 == 0x2000 => Some(v6.ip),
             _ => None,
         })
         .collect()

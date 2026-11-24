@@ -27,7 +27,7 @@ socket2 = { version = "0.6", features = ["all"] }
 sha1 = "0.11"
 sha2 = "0.11"
 ureq = { version = "3.5", features = ["socks-proxy"] }
-windows-sys = { version = "0.61", features = ["Win32_System_Ioctl", "Win32_System_IO", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Ioctl", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [profile.release]
 lto = true
