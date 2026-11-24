@@ -1,5 +1,6 @@
 use crate::range::Range;
 use crate::source::Source;
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -14,6 +15,11 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a kept-alive connection may sit without a request.
 const IDLE: Duration = Duration::from_secs(60);
 const CHUNK: usize = 1 << 20;
+/// Silence before probing a connection's peer, and between probes.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// See `set_stall`; an hour unless set.
+static STALL_MS: AtomicU64 = AtomicU64::new(3_600_000);
 const MAX_HEAD: usize = 16 * 1024;
 /// The largest request body taken, enough for a `.torrent` file.
 const MAX_BODY: usize = 16 << 20;
@@ -175,12 +181,33 @@ impl Request {
     }
 }
 
-fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) -> io::Result<()> {
+/// Sets how long a player may take no bytes before its connection is dropped, with the
+/// fetches its request had under way; zero for never.
+pub fn set_stall(stall: Duration) {
+    STALL_MS.store(stall.as_millis() as u64, Ordering::Relaxed);
+}
+
+fn prepare(conn: &TcpStream) -> io::Result<()> {
     conn.set_nodelay(true)?;
     conn.set_read_timeout(Some(IDLE))?;
+    let stall = STALL_MS.load(Ordering::Relaxed);
+    conn.set_write_timeout((stall > 0).then(|| Duration::from_millis(stall)))?;
+    let keepalive = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE);
+    SockRef::from(conn).set_tcp_keepalive(&keepalive)
+}
+
+/// Resets a connection a response failed on: closing it would queue a FIN behind the
+/// bytes a stalled player never took.
+fn reset(conn: &TcpStream, e: io::Error) -> io::Error {
+    let _ = SockRef::from(conn).set_linger(Some(Duration::ZERO));
+    e
+}
+
+fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) -> io::Result<()> {
+    prepare(&conn)?;
     let mut input = BufReader::new(conn.try_clone()?);
     while let Some(request) = read_request(&mut input)? {
-        if !respond(&mut conn, &request, routes, handler)? {
+        if !respond(&mut conn, &request, routes, handler).map_err(|e| reset(&conn, e))? {
             return Ok(());
         }
     }
@@ -191,8 +218,7 @@ fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) ->
 /// with `reply`; when that is a source, the requests after it on the connection for the
 /// same path too. Any other request closes the connection.
 pub fn serve_handed(mut conn: TcpStream, first: Request, reply: Reply) -> io::Result<()> {
-    conn.set_nodelay(true)?;
-    conn.set_read_timeout(Some(IDLE))?;
+    prepare(&conn)?;
     let source = match reply {
         Reply::Source(source) => source,
         Reply::Body {
@@ -215,9 +241,10 @@ pub fn serve_handed(mut conn: TcpStream, first: Request, reply: Reply) -> io::Re
     let path = request.path.clone();
     loop {
         let keep = match request.method.as_str() {
-            "OPTIONS" => options(&mut conn, request.keep_alive)?,
-            _ => send(&mut conn, &request, &*source)?,
-        };
+            "OPTIONS" => options(&mut conn, request.keep_alive),
+            _ => send(&mut conn, &request, &*source),
+        }
+        .map_err(|e| reset(&conn, e))?;
         if !keep {
             return Ok(());
         }
