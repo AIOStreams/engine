@@ -1,13 +1,11 @@
 use crate::Error;
 use crate::disk::{Disk, Folders};
-use crate::net::{Bind, Net};
-use crate::portmap::PortMap;
-use crate::reactor::{Command, LISTEN, LISTEN6, LSD, Reactor, WAKER};
-use crate::socks::{self, Proxy, Route};
+use crate::reactor::{Command, Reactor, WAKER};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
 use crate::workers::Workers;
-use mio::{Interest, Poll, Waker};
+use mio::{Poll, Waker};
+use net::{PortMap, Route, Sockets};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -20,6 +18,9 @@ use torrent::{
     Config, Counts, Event, FileChoice, InfoHash, LSD_GROUP, Metainfo, Profile, Session, Source,
     StreamOptions, Time, TorrentStats,
 };
+
+/// For HTTP trackers and web seeds.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) struct Shared {
     commands: Sender<Command>,
@@ -63,16 +64,15 @@ pub struct Options {
     /// Where metainfo, peers that sent good data and how each torrent went are kept
     /// between runs, so the next run starts warm.
     pub state: Option<PathBuf>,
-    pub bind: Option<Bind>,
-    /// A SOCKS5 proxy all traffic goes through. Without UDP relaying from it,
-    /// there is no DHT and no UDP tracker, rather than any traffic around it.
-    pub proxy: Option<Proxy>,
+    /// How traffic leaves; straight out when not given. Through a proxy that relays
+    /// no datagrams there is no DHT and no UDP tracker, rather than traffic around it.
+    pub route: Option<Arc<Route>>,
     /// Where the disk cache of `Config::disk` bytes goes; `cache` in the state
     /// folder when not given. Without either there is no disk cache.
     pub cache: Option<PathBuf>,
     /// Where kept torrents' files are written. Without it nothing can be kept.
     pub downloads: Option<PathBuf>,
-    /// Ask the router to forward the listen port, by NAT-PMP or UPnP. Not with a bind or proxy.
+    /// Ask the router to forward the listen port, by NAT-PMP or UPnP, on a direct route.
     pub map_port: bool,
 }
 
@@ -93,8 +93,7 @@ impl Engine {
 
     pub fn start_with(mut config: Config, options: Options) -> io::Result<Engine> {
         let state = options.state.map(State::open).transpose()?.map(Arc::new);
-        let net = Net::new(options.bind);
-        let route = options.proxy.as_ref().map(|p| route(p, &net)).transpose()?;
+        let route = options.route.unwrap_or_else(|| Arc::new(Route::direct()));
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let (commands, command_rx) = channel();
@@ -129,48 +128,19 @@ impl Engine {
             }
             _ => None,
         };
-        let user_agent = config.client.clone();
-        let proxy = options.proxy.as_ref();
-        let workers = Workers::start(hashers, 2, user_agent, &net, proxy, done_tx, waker.clone());
-        config.ipv6 &= route.is_none() && net.has_v6();
-        let mut listeners = [None, None];
+        let http = route.http(config.client.clone(), HTTP_TIMEOUT);
+        let workers = Workers::start(hashers, 2, http, done_tx, waker.clone());
+        config.ipv6 &= route.has_v6();
+        let mut sockets = Sockets::new(poll.registry(), route.clone(), waker.clone(), config.ipv6)?;
         if let Some(port) = config.listen {
-            let mut l = net.listener(port)?;
-            poll.registry()
-                .register(&mut l, LISTEN, Interest::READABLE)?;
-            let port = l.local_addr()?.port();
-            config.listen = Some(port);
-            listeners[0] = Some(l);
-            if config.ipv6 {
-                match net.listener6(port) {
-                    Ok(mut l) => {
-                        poll.registry()
-                            .register(&mut l, LISTEN6, Interest::READABLE)?;
-                        listeners[1] = Some(l);
-                    }
-                    Err(e) => log::debug!("no IPv6 listener: {e}"),
-                }
-            }
+            config.listen = Some(sockets.listen(port)?);
         }
-        let lsd = if config.lsd && route.is_none() && net.bind().is_none() {
-            match net.multicast(LSD_GROUP) {
-                Ok(mut socket) => {
-                    poll.registry()
-                        .register(&mut socket, LSD, Interest::READABLE)?;
-                    Some(socket)
-                }
-                Err(e) => {
-                    log::debug!("not listening for local peers: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let unrouted = route.is_none() && net.bind().is_none();
+        if config.lsd {
+            sockets.join_local(LSD_GROUP);
+        }
         let port_map = config
             .listen
-            .filter(|_| options.map_port && unrouted)
+            .filter(|_| options.map_port && route.is_direct())
             .map(PortMap::start);
         let mut session = Session::new(config, random_seed(), Time::ZERO);
         if let Some(state) = &state {
@@ -179,16 +149,13 @@ impl Engine {
         let reactor = Reactor::new(
             poll,
             session,
-            net,
-            route,
+            sockets,
             command_rx,
             done_rx,
             events_tx,
             workers,
             disk,
             state.clone(),
-            listeners,
-            lsd,
         );
         let thread = thread::Builder::new()
             .name("torrent-reactor".into())
@@ -321,26 +288,6 @@ impl Drop for Engine {
             let _ = thread.join();
         }
     }
-}
-
-/// Reaches the proxy and asks it to relay datagrams.
-fn route(proxy: &Proxy, net: &Net) -> io::Result<Route> {
-    let addr = proxy.resolve()?;
-    let relay = match net
-        .connect_blocking(addr, socks::SETUP)
-        .and_then(|stream| proxy.associate(stream))
-    {
-        Ok(relay) => Some(relay),
-        Err(e) => {
-            log::warn!("the proxy relays no UDP ({e}): no DHT and no UDP trackers");
-            None
-        }
-    };
-    Ok(Route {
-        addr,
-        auth: proxy.auth.clone(),
-        relay,
-    })
 }
 
 fn random_seed() -> u64 {

@@ -13,7 +13,7 @@ const RETRY: Duration = Duration::from_secs(600);
 
 /// Asks the router to forward the listen port, by NAT-PMP or else UPnP, renews the
 /// lease while the engine runs, and removes it on the way out.
-pub(crate) struct PortMap {
+pub struct PortMap {
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -22,7 +22,7 @@ impl PortMap {
     pub fn start(port: u16) -> PortMap {
         let (stop, stopped) = channel();
         let thread = thread::Builder::new()
-            .name("torrent-portmap".into())
+            .name("net-portmap".into())
             .spawn(move || run(port, &stopped))
             .ok();
         PortMap {

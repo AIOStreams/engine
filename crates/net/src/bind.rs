@@ -2,7 +2,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// Where the engine's traffic must leave from, such as a VPN's interface. While
+/// Where all traffic must leave from, such as a VPN's interface. While
 /// it is gone nothing leaves at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bind {
@@ -23,13 +23,13 @@ impl Bind {
 
 /// Opens sockets the way the host asked.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Net {
+pub(crate) struct Opener {
     bind: Option<Bind>,
 }
 
-impl Net {
-    pub fn new(bind: Option<Bind>) -> Net {
-        Net { bind }
+impl Opener {
+    pub fn new(bind: Option<Bind>) -> Opener {
+        Opener { bind }
     }
 
     pub fn bind(&self) -> Option<&Bind> {
@@ -168,7 +168,7 @@ impl Net {
         Ok(mio::net::TcpListener::from_std(socket.into()))
     }
 
-    /// A blocking connection for HTTP trackers, bound the same way.
+    /// A blocking connection, bound the same way.
     pub fn connect_blocking(
         &self,
         addr: SocketAddr,

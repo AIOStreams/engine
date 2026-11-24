@@ -4,12 +4,23 @@ mod signals;
 mod torrent;
 mod usage;
 
+use net::{Bind, Proxy, Route};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// `ENGINE_STATE`: where an engine keeps what it learns between runs, in a folder of its own.
 fn state(engine: &str) -> Option<PathBuf> {
     std::env::var_os("ENGINE_STATE").map(|s| PathBuf::from(s).join(engine))
+}
+
+/// `ENGINE_BIND` and `ENGINE_PROXY`: how all traffic leaves.
+fn route() -> std::io::Result<Arc<Route>> {
+    let bind = std::env::var("ENGINE_BIND").ok().map(|b| Bind::parse(&b));
+    let proxy = std::env::var("ENGINE_PROXY")
+        .ok()
+        .and_then(|p| Proxy::parse(&p));
+    Ok(Arc::new(Route::new(bind, proxy)?))
 }
 
 /// A size such as `512M`, `20G` or `1T`; a bare number is bytes.

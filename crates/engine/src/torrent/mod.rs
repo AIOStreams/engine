@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use torrent_engine::torrent::{Config, Profile, Source};
-use torrent_engine::{Bind, Engine, Options, Proxy, load_blocklist};
+use torrent_engine::{Engine, Options, load_blocklist};
 
 pub const USAGE: &str = "       engine torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
        engine torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
@@ -25,10 +25,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// The torrent engine, set up from the environment: `ENGINE_STATE`, `ENGINE_BIND`,
-/// `ENGINE_PROXY`, and `ENGINE_TORRENT_` followed by `CACHE`, `DISK`, `MEMORY`, `UPLOAD`
-/// (a size a second, or `unlimited`), `SEED_RATIO`, `SEED_TIME` (seconds), `SEED_CACHED=1`,
-/// `ENCRYPT`, `LISTEN`, `UTP`, `MAP_PORT=1` and `BLOCKLIST` (a file or address).
+/// The torrent engine, set up from the environment: `ENGINE_STATE`, the route, and
+/// `ENGINE_TORRENT_` followed by `CACHE`, `DISK`, `MEMORY`, `UPLOAD` (a size a second,
+/// or `unlimited`), `SEED_RATIO`, `SEED_TIME` (seconds), `SEED_CACHED=1`, `ENCRYPT`,
+/// `LISTEN`, `UTP`, `MAP_PORT=1` and `BLOCKLIST` (a file or address).
 pub fn start(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<Engine> {
     let var = |name: &str| std::env::var(format!("ENGINE_TORRENT_{name}")).ok();
     let options = Options {
@@ -36,10 +36,7 @@ pub fn start(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<En
         map_port: var("MAP_PORT").is_some_and(|v| v == "1"),
         state: crate::state("torrent"),
         cache: var("CACHE").map(PathBuf::from),
-        bind: std::env::var("ENGINE_BIND").ok().map(|b| Bind::parse(&b)),
-        proxy: std::env::var("ENGINE_PROXY")
-            .ok()
-            .and_then(|p| Proxy::parse(&p)),
+        route: Some(crate::route()?),
     };
     let mut config = Config::new(profile);
     config.disk = var("DISK").and_then(|s| parse_size(&s)).unwrap_or(0);

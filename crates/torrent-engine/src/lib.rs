@@ -1,11 +1,7 @@
 mod blocklist;
 mod disk;
-mod dns;
 mod engine;
-mod net;
-mod portmap;
 mod reactor;
-mod socks;
 mod source;
 mod state;
 mod stats;
@@ -17,8 +13,6 @@ pub use ::stream::Stats;
 pub use ::torrent;
 pub use blocklist::load_blocklist;
 pub use engine::{Engine, Options, Scrape};
-pub use net::Bind;
-pub use socks::Proxy;
 pub use state::{LastOutcome, Outcome};
 
 use std::fmt;

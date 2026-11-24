@@ -4,13 +4,6 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 
-/// A proxy in use: where to reach it, and its relay for datagrams when it gave one.
-pub(crate) struct Route {
-    pub addr: SocketAddr,
-    pub auth: Option<(String, String)>,
-    /// The connection that keeps the relay open, and the relay's address.
-    pub relay: Option<(TcpStream, SocketAddr)>,
-}
 use std::time::Duration;
 
 const VERSION: u8 = 5;

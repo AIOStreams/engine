@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/host", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim"]
+members = ["crates/engine", "crates/host", "crates/net", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ repository = "https://github.com/AIOStreams/engine"
 publish = false
 
 [workspace.dependencies]
+net = { path = "crates/net" }
 stream = { path = "crates/stream" }
 torrent = { path = "crates/torrent" }
 torrent-engine = { path = "crates/torrent-engine" }
