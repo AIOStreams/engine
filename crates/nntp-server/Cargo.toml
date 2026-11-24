@@ -1,0 +1,19 @@
+[package]
+name = "nntp-server"
+description = "An NNTP server for tests and benchmarks: replays recorded articles or posts local files, with injected latency, limits and faults"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nntp-server"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha1.workspace = true
+webpki-roots = "1"
