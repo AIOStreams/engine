@@ -1,0 +1,370 @@
+//! One provider account: its settings, the work queued for its connections, and what it
+//! has shown of its health and speed.
+
+use super::{FlightId, Priority};
+use crate::Time;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+/// Idle work may fill this share of the connections; the rest stays free for arrivals.
+const IDLE_SHARE: f64 = 0.75;
+/// A throttled connection ceiling rises by one this often.
+const THROTTLE_STEP: Duration = Duration::from_secs(5);
+const DIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// A provider that signed in before and then refused sign-in is retried after this,
+/// growing five-fold up to five minutes.
+const AUTH_RETRY: Duration = Duration::from_secs(60);
+const AUTH_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
+const ADDRESS_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub tls_skip_verify: bool,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+    pub connections: usize,
+    /// Lower goes first.
+    pub priority: i32,
+    /// Asked only after the primaries.
+    pub backup: bool,
+    /// Commands in flight per connection.
+    pub pipeline: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Auth {
+    Fine,
+    /// Never signed in: the credentials are wrong until the settings change.
+    Refused,
+    /// Signed in before; tried again after `until`.
+    Cooling { until: Time, wait: Duration },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub articles: u64,
+    pub bytes: u64,
+    pub missing: u64,
+    pub undecodable: u64,
+    pub errors: u64,
+}
+
+pub struct Provider {
+    pub config: ProviderConfig,
+    /// Connections open or opening.
+    pub conns: Vec<u64>,
+    pub addrs: Vec<SocketAddr>,
+    addrs_at: Time,
+    /// A lookup in progress, and the connections waiting for it.
+    pub resolving: Option<u64>,
+    pub awaiting_address: Vec<u64>,
+    queues: [VecDeque<(FlightId, Time)>; 3],
+    low_odds: u32,
+    low_credit: u32,
+    /// The connection ceiling, lowered when the server says the account is full.
+    pub allowed: usize,
+    throttle_step_at: Option<Time>,
+    tripped_until: Time,
+    failures: u32,
+    auth: Auth,
+    signed_in_before: bool,
+    dial_after: Time,
+    service_ms: f64,
+    miss_rate: f64,
+    /// Bytes per millisecond of one transfer.
+    throughput: f64,
+    /// Commands on its connections, and how many of them are idle-class work.
+    pub in_flight: usize,
+    pub idle_in_flight: usize,
+    pub counters: Counters,
+    pub last_dial_error: Option<String>,
+}
+
+impl Provider {
+    pub fn new(config: ProviderConfig, streaming_priority: f64) -> Provider {
+        let allowed = config.connections.max(1);
+        Provider {
+            config,
+            conns: Vec::new(),
+            addrs: Vec::new(),
+            addrs_at: Time::ZERO,
+            resolving: None,
+            awaiting_address: Vec::new(),
+            queues: Default::default(),
+            low_odds: ((1.0 - streaming_priority.clamp(0.0, 1.0)) * 100.0).round() as u32,
+            low_credit: 0,
+            allowed,
+            throttle_step_at: None,
+            tripped_until: Time::ZERO,
+            failures: 0,
+            auth: Auth::Fine,
+            signed_in_before: false,
+            dial_after: Time::ZERO,
+            service_ms: 0.0,
+            miss_rate: 0.0,
+            throughput: 0.0,
+            in_flight: 0,
+            idle_in_flight: 0,
+            counters: Counters::default(),
+            last_dial_error: None,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.config.pipeline.max(1)
+    }
+
+    pub fn addresses_fresh(&self, now: Time) -> bool {
+        !self.addrs.is_empty() && now.since(self.addrs_at) < ADDRESS_TTL
+    }
+
+    pub fn set_addresses(&mut self, addrs: &[SocketAddr], now: Time) {
+        self.addrs = addrs.to_vec();
+        self.addrs_at = now;
+    }
+
+    pub fn queue(&mut self, flight: FlightId, priority: Priority, now: Time) {
+        self.queues[priority as usize].push_back((flight, now));
+    }
+
+    /// Puts back work that was taken but couldn't be sent.
+    pub fn queue_front(&mut self, flight: FlightId, priority: Priority, now: Time) {
+        self.queues[priority as usize].push_front((flight, now));
+    }
+
+    /// Takes a flight out of the queues; false when it wasn't queued here.
+    pub fn unqueue(&mut self, flight: FlightId) -> bool {
+        for queue in &mut self.queues {
+            if let Some(i) = queue.iter().position(|(f, _)| *f == flight) {
+                queue.remove(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Empties the queues, for work to go elsewhere.
+    pub fn drain(&mut self) -> Vec<FlightId> {
+        self.queues
+            .iter_mut()
+            .flat_map(|q| q.drain(..).map(|(f, _)| f))
+            .collect()
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queues.iter().map(VecDeque::len).sum()
+    }
+
+    /// High and Low work queued before `before`.
+    pub fn waited_since(&self, before: Time) -> Vec<FlightId> {
+        self.queues[..2]
+            .iter()
+            .flatten()
+            .filter(|(_, at)| *at < before)
+            .map(|(f, _)| *f)
+            .collect()
+    }
+
+    /// The oldest queued High or Low work's time.
+    pub fn oldest_queued(&self) -> Option<Time> {
+        self.queues[..2].iter().filter_map(|q| q.front().map(|(_, at)| *at)).min()
+    }
+
+    /// Commands idle work may have on the connections now: its share, less the rest.
+    fn idle_room(&self) -> usize {
+        let share = ((self.allowed * self.depth()) as f64 * IDLE_SHARE).floor() as usize;
+        let busy = self.in_flight - self.idle_in_flight + self.queues[0].len() + self.queues[1].len();
+        share.saturating_sub(busy)
+    }
+
+    /// The next work for a free connection slot. When playback and other work both
+    /// wait, the other work gets its share of turns so it isn't starved.
+    pub fn next(&mut self) -> Option<(FlightId, Priority)> {
+        let (high, low) = (!self.queues[0].is_empty(), !self.queues[1].is_empty());
+        let class = if high && low && self.low_odds > 0 {
+            self.low_credit += self.low_odds;
+            if self.low_credit >= 100 {
+                self.low_credit -= 100;
+                Priority::Low
+            } else {
+                Priority::High
+            }
+        } else if high {
+            Priority::High
+        } else if low {
+            Priority::Low
+        } else if !self.queues[2].is_empty() && self.idle_in_flight < self.idle_room() {
+            Priority::Idle
+        } else {
+            return None;
+        };
+        self.queues[class as usize].pop_front().map(|(f, _)| (f, class))
+    }
+
+    /// Connections to open for the work waiting, counting those already open or opening.
+    pub fn dials_wanted(&self, now: Time) -> usize {
+        if !self.can_dial(now) {
+            return 0;
+        }
+        let idle = self.queues[2]
+            .len()
+            .min(self.idle_room().saturating_sub(self.idle_in_flight));
+        let waiting = self.queues[0].len() + self.queues[1].len() + idle;
+        if waiting == 0 {
+            return 0;
+        }
+        if matches!(self.auth, Auth::Cooling { .. }) {
+            // One connection tests whether sign-in works again.
+            return 1usize.saturating_sub(self.conns.len());
+        }
+        let want = (self.in_flight + waiting).div_ceil(self.depth()).min(self.allowed);
+        want.saturating_sub(self.conns.len())
+    }
+
+    fn can_dial(&self, now: Time) -> bool {
+        now >= self.dial_after && !self.auth_blocked(now)
+    }
+
+    /// Whether work must not wait for this provider now: sign-in refused, or cooling
+    /// down after it was.
+    pub fn auth_blocked(&self, now: Time) -> bool {
+        match self.auth {
+            Auth::Fine => false,
+            Auth::Refused => true,
+            Auth::Cooling { until, .. } => now < until,
+        }
+    }
+
+    pub fn tripped(&self, now: Time) -> bool {
+        self.auth_blocked(now) || now < self.tripped_until
+    }
+
+    pub fn throttled(&self) -> bool {
+        self.allowed < self.config.connections.max(1)
+    }
+
+    /// Command slots free on the connections it may have.
+    pub fn free_slots(&self, now: Time) -> usize {
+        if self.tripped(now) {
+            return 0;
+        }
+        (self.allowed * self.depth()).saturating_sub(self.in_flight)
+    }
+
+    pub fn signed_in(&mut self) {
+        self.signed_in_before = true;
+        self.auth = Auth::Fine;
+        self.failures = 0;
+        self.last_dial_error = None;
+    }
+
+    /// Sign-in was refused: wrong credentials if it never worked, else a cool-down.
+    pub fn sign_in_refused(&mut self, why: &str, now: Time) {
+        self.last_dial_error = Some(why.to_string());
+        self.auth = match self.auth {
+            _ if !self.signed_in_before => {
+                if self.auth != Auth::Refused {
+                    log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.id);
+                }
+                Auth::Refused
+            }
+            Auth::Cooling { wait, .. } => {
+                let wait = (wait * 5).min(AUTH_RETRY_CAP);
+                Auth::Cooling { until: now + wait, wait }
+            }
+            _ => {
+                log::warn!("{}: sign-in refused after working; retrying in a minute: {why}", self.config.id);
+                Auth::Cooling { until: now + AUTH_RETRY, wait: AUTH_RETRY }
+            }
+        };
+    }
+
+    /// The server says the account has no more connections: hold the ceiling at what is
+    /// open, then raise it a step at a time.
+    pub fn limit_reached(&mut self, open: usize, now: Time) {
+        if !self.throttled() {
+            log::info!("{}: connection limit reached at {open}; holding there", self.config.id);
+        }
+        self.allowed = self.allowed.min(open.max(1));
+        self.throttle_step_at.get_or_insert(now + THROTTLE_STEP);
+        self.dial_after = now + DIAL_BACKOFF;
+    }
+
+    /// A dial or transfer failed for a reason other than the article; true when that
+    /// trips the provider.
+    pub fn failed(&mut self, why: &str, threshold: u32, cooldown: Duration, now: Time) -> bool {
+        self.counters.errors += 1;
+        self.failures += 1;
+        self.dial_after = self.dial_after.max(now + DIAL_BACKOFF);
+        // A sign-in retry that failed some other way waits longer too.
+        if let Auth::Cooling { wait, .. } = self.auth {
+            let wait = (wait * 5).min(AUTH_RETRY_CAP);
+            self.auth = Auth::Cooling { until: now + wait, wait };
+        }
+        if self.failures < threshold.max(1) {
+            return false;
+        }
+        if now >= self.tripped_until {
+            log::warn!("{}: {} failures in a row, resting {cooldown:?}: {why}", self.config.id, self.failures);
+        }
+        self.tripped_until = now + cooldown;
+        true
+    }
+
+    pub fn dial_failed(&mut self, why: &str) {
+        self.last_dial_error = Some(why.to_string());
+    }
+
+    pub fn transfer_ok(&mut self, bytes: u64, took: Duration) {
+        self.failures = 0;
+        let ms = took.as_secs_f64() * 1000.0;
+        self.service_ms = if self.service_ms == 0.0 { ms } else { self.service_ms * 0.8 + ms * 0.2 };
+        if bytes > 0 && ms > 0.0 {
+            let rate = bytes as f64 / ms;
+            self.throughput = if self.throughput == 0.0 { rate } else { self.throughput * 0.8 + rate * 0.2 };
+        }
+        self.miss_rate *= 0.8;
+    }
+
+    pub fn answered_missing(&mut self) {
+        self.miss_rate = self.miss_rate * 0.8 + 0.2;
+    }
+
+    /// Raises a throttled connection ceiling a step when due.
+    pub fn tick(&mut self, now: Time) {
+        if let Some(at) = self.throttle_step_at
+            && now >= at
+        {
+            self.allowed = (self.allowed + 1).min(self.config.connections.max(1));
+            self.throttle_step_at = self.throttled().then_some(now + THROTTLE_STEP);
+        }
+    }
+
+    /// When something changes without a reply: a throttle step, a sign-in retry, the
+    /// breaker resetting, or a dial waiting out its backoff.
+    pub fn next_timer(&self, now: Time) -> Time {
+        let mut next = self.throttle_step_at.unwrap_or(Time::NEVER);
+        if let Auth::Cooling { until, .. } = self.auth
+            && until > now
+        {
+            next = next.min(until);
+        }
+        if self.tripped_until > now {
+            next = next.min(self.tripped_until);
+        }
+        if self.dial_after > now && self.queued() > 0 {
+            next = next.min(self.dial_after);
+        }
+        next
+    }
+
+    /// Miss rate, bytes a millisecond, and milliseconds an article takes.
+    pub fn measures(&self) -> (f64, f64, f64) {
+        (self.miss_rate, self.throughput, self.service_ms)
+    }
+}
