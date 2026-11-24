@@ -4,6 +4,7 @@ pub mod archive;
 pub mod article;
 pub mod fetch;
 pub mod filetype;
+pub mod holes;
 pub mod import;
 pub mod layout;
 pub mod memory;

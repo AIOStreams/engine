@@ -10,9 +10,10 @@ use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::layout::Layout;
 use crate::nzb::Nzb;
-use crate::store::{Grid, Posted, Store, View};
+use crate::holes::{Kind, Lost, Run};
+use crate::store::{Grid, Posted, Store, View, ZEROS};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -56,6 +57,8 @@ pub struct Release {
     pub nzb: Nzb,
     pub(crate) keys: Keys,
     pub(crate) files: Vec<Posted>,
+    /// Articles found missing on every provider.
+    pub holes: Vec<Run>,
 }
 
 /// What a release's files need besides its NZB, kept between runs.
@@ -63,6 +66,8 @@ pub struct Release {
 pub struct Saved {
     pub password: Option<String>,
     grids: Vec<Grid>,
+    #[serde(default)]
+    pub holes: Vec<Run>,
 }
 
 impl Release {
@@ -99,6 +104,7 @@ impl Release {
         Saved {
             password: self.keys.password().map(str::to_string),
             grids: self.files.iter().map(Posted::saved).collect(),
+            holes: self.holes.clone(),
         }
     }
 
@@ -112,16 +118,19 @@ impl Release {
         Ok(Release {
             keys: Keys::new(saved.password.as_deref()),
             files: saved.grids.into_iter().map(Posted::restored).collect(),
+            holes: saved.holes,
             nzb,
         })
     }
 }
 
-/// Bytes of a file being read: a view into an article, or bytes assembled for the reader.
+/// Bytes of a file being read: a view into an article, bytes assembled for the reader,
+/// or zeros where an article is lost.
 #[derive(Debug, Clone)]
 pub enum Chunk {
     Article(Arc<Article>, Range<usize>),
     Owned(Vec<u8>),
+    Zeros(usize),
 }
 
 impl Chunk {
@@ -129,6 +138,7 @@ impl Chunk {
         match self {
             Chunk::Article(a, range) => &a.data[range.clone()],
             Chunk::Owned(bytes) => bytes,
+            Chunk::Zeros(n) => &ZEROS[..*n],
         }
     }
 }
@@ -170,6 +180,11 @@ pub struct Reader {
     checks: Vec<Check>,
     passed: Vec<bool>,
     guards: Vec<Guard>,
+    /// Lost articles waiting for the owner to pad or give up on.
+    lost: Vec<Lost>,
+    /// Articles that timed out everywhere once, with the count of articles received then.
+    timed_out: HashMap<Part, u64>,
+    received: u64,
 }
 
 impl Reader {
@@ -206,6 +221,9 @@ impl Reader {
             held: 0,
             in_flight: BTreeSet::new(),
             cancelled: Vec::new(),
+            lost: Vec::new(),
+            timed_out: HashMap::new(),
+            received: 0,
         }
     }
 
@@ -270,7 +288,7 @@ impl Reader {
                 continue;
             }
             let first = std::mem::replace(&mut head, false);
-            if self.in_flight.contains(&part) || posted.failed.contains_key(&part.segment) {
+            if self.in_flight.contains(&part) || posted.failed.contains_key(&part.segment) || posted.padded.contains_key(&part.segment) {
                 continue;
             }
             if !first && (self.in_flight.len() as u64 >= self.window || used >= budget) {
@@ -291,7 +309,7 @@ impl Reader {
     pub fn fetched(&mut self, part: Part, result: Result<Arc<Article>, FetchError>) {
         let wanted = self.in_flight.remove(&part);
         let posted = &mut self.store.files[part.file as usize];
-        match result {
+        let (kind, error) = match result {
             Ok(article) => {
                 // Its range teaches the grid even when the article is no longer wanted.
                 let len = article.data.len() as u64;
@@ -300,12 +318,66 @@ impl Reader {
                 }
                 posted.learn(part.segment, article);
                 self.held += len;
+                self.received += 1;
+                return;
             }
-            Err(error) if wanted => {
+            Err(_) if !wanted => return,
+            Err(error @ FetchError::Missing { everywhere: true }) => (Kind::Missing, error),
+            Err(error @ FetchError::Undecodable { everywhere: true, .. }) => (Kind::Undecodable, error),
+            // A first timeout everywhere is asked again; a second, while other articles
+            // keep arriving, means this one won't.
+            Err(error @ FetchError::Unavailable { timed_out: true, .. }) => match self.timed_out.get(&part) {
+                None => {
+                    self.timed_out.insert(part, self.received);
+                    return;
+                }
+                Some(&then) if self.received > then => (Kind::Unreachable, error),
+                Some(_) => {
+                    posted.failed.insert(part.segment, error);
+                    return;
+                }
+            },
+            Err(error) => {
                 posted.failed.insert(part.segment, error);
+                return;
             }
-            Err(_) => {}
+        };
+        posted.failed.insert(part.segment, error);
+        match self.lost_at(part, kind) {
+            Some(lost) => self.lost.push(lost),
+            None => log::debug!("lost article {}:{} can't be placed to pad", part.file, part.segment),
         }
+    }
+
+    /// An article lost, to pad or give up on: the owner answers with `pad`, or leaves the
+    /// reads that reach it failing.
+    pub fn poll_lost(&mut self) -> Option<Lost> {
+        self.lost.pop()
+    }
+
+    /// Where an article sits, in its posted file and in the file read, to pad it.
+    pub fn lost_at(&self, part: Part, kind: Kind) -> Option<Lost> {
+        let posted = self.store.files[part.file as usize].range_of(part.segment)?;
+        let target = target_range(&self.layout, part.file, posted.0, posted.1)?;
+        Some(Lost {
+            file: part.file,
+            segment: part.segment,
+            kind,
+            posted,
+            target,
+        })
+    }
+
+    /// Serves a lost article's bytes as zeros.
+    pub fn pad(&mut self, lost: &Lost) {
+        let part = Part {
+            file: lost.file,
+            segment: lost.segment,
+        };
+        self.in_flight.remove(&part);
+        let posted = &mut self.store.files[lost.file as usize];
+        posted.failed.remove(&lost.segment);
+        posted.padded.insert(lost.segment, lost.posted);
     }
 
     fn seek(&mut self, offset: u64) {
@@ -422,6 +494,42 @@ fn guards(layout: &Layout, checks: &[Check]) -> Vec<Guard> {
         }
     }
     out
+}
+
+/// Where bytes `[from, to)` of a posted file land in `layout`, as far as it reads
+/// them; for a decrypted file, the plaintext blocks those cipher bytes spoil, which
+/// reach one block further.
+fn target_range(layout: &Layout, file: u32, from: u64, to: u64) -> Option<(u64, u64)> {
+    let place = |pieces: &[crate::layout::Piece], hit: &dyn Fn(&crate::layout::Piece) -> Option<(u64, u64)>| {
+        let mut base = 0;
+        for p in pieces {
+            if let Some((a, b)) = hit(p) {
+                let (a, b) = (a.max(p.offset), b.min(p.offset + p.len));
+                if a < b {
+                    return Some((base + a - p.offset, base + b - p.offset));
+                }
+            }
+            base += p.len;
+        }
+        None
+    };
+    match layout {
+        Layout::Pieces(pieces) => place(pieces, &|p| (p.file == file).then_some((from, to))),
+        Layout::Slice(parent, pieces) => {
+            let (a, b) = target_range(parent, file, from, to)?;
+            place(pieces, &|_| Some((a, b)))
+        }
+        Layout::Decrypt(d) => {
+            let (a, b) = target_range(&d.cipher, file, from, to)?;
+            let skip = match d.crypt {
+                Crypt::SevenZip { plain_offset, .. } => plain_offset,
+                _ => 0,
+            };
+            let start = (a / 16 * 16).saturating_sub(skip);
+            let end = (b.div_ceil(16) * 16 + 16).saturating_sub(skip).min(d.size);
+            (start < end).then_some((start, end))
+        }
+    }
 }
 
 /// The posted byte runs `(file, offset, len)` that bytes `[start, start + len)` of

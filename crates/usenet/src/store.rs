@@ -30,7 +30,12 @@ pub(crate) struct Posted {
     /// A sibling's part length, a guess until an article of this file shows its own.
     pub hint: Option<u64>,
     pub yenc_name: Option<String>,
+    /// Lost articles served as zeros, with the bytes each covers.
+    pub padded: BTreeMap<u32, (u64, u64)>,
 }
+
+/// What padded bytes are served from.
+pub(crate) static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
 
 /// What `Posted` learned of a file's articles, kept between runs.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -119,6 +124,20 @@ impl Posted {
         }
     }
 
+    /// An article's bytes in the file, where the grid places them.
+    pub fn range_of(&self, segment: u32) -> Option<(u64, u64)> {
+        if let Some(a) = self.articles.get(&segment) {
+            return Some(a.range.unwrap_or((0, a.size)));
+        }
+        let part = self.part.or(self.hint).filter(|&p| p > 0)?;
+        let from = segment as u64 * part;
+        let to = match segment + 1 == self.segments {
+            true => self.size()?,
+            false => from + part,
+        };
+        (from < to).then_some((from, to))
+    }
+
     /// The segment holding byte `at`: one in hand that covers it, else where the grid
     /// puts it.
     pub fn segment_at(&self, at: u64) -> u32 {
@@ -170,6 +189,18 @@ impl Posted {
                 start: at,
                 len: end - at,
             };
+            if let Some(&(from, to)) = self.padded.get(&segment)
+                && at >= from
+                && at < to
+            {
+                let to = end.min(to);
+                while at < to {
+                    let n = (to - at).min(ZEROS.len() as u64);
+                    parts.push(&ZEROS[..n as usize]);
+                    at += n;
+                }
+                continue;
+            }
             let Some(a) = self.articles.get(&segment) else {
                 return Err(match self.failed.get(&segment) {
                     Some(_) => Stop::Missing(need),
@@ -269,7 +300,21 @@ impl Store {
                 let mut q = p.offset + (at - base);
                 let q_end = p.offset + (end.min(p_end) - base);
                 while q < q_end {
-                    let Some(a) = posted.articles.get(&posted.segment_at(q)) else { break 'pieces };
+                    let segment = posted.segment_at(q);
+                    if let Some(&(from, to)) = posted.padded.get(&segment)
+                        && q >= from
+                        && q < to
+                    {
+                        let to = q_end.min(to);
+                        while q < to {
+                            let n = (to - q).min(ZEROS.len() as u64);
+                            out.push(Chunk::Zeros(n as usize));
+                            at += n;
+                            q += n;
+                        }
+                        continue;
+                    }
+                    let Some(a) = posted.articles.get(&segment) else { break 'pieces };
                     let from = a.range.map_or(0, |r| r.0);
                     let held = from + a.data.len() as u64;
                     if q < from || q >= held {

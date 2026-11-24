@@ -17,6 +17,7 @@ use crate::archive::crypto::Keys;
 use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::filetype::FileType;
+use crate::holes::Runs;
 use crate::layout::Layout;
 use crate::nzb::Nzb;
 use crate::par2::Index;
@@ -169,10 +170,19 @@ impl Import {
                 None => alike(),
             });
         }
+        let mut holes = Runs::default();
+        for (i, posted) in self.store.files.iter().enumerate() {
+            for (&segment, error) in &posted.failed {
+                if matches!(error, FetchError::Missing { everywhere: true }) {
+                    holes.add(i as u32, segment, 1);
+                }
+            }
+        }
         Release {
             nzb: self.nzb,
             keys: self.keys,
             files,
+            holes: holes.runs().to_vec(),
         }
     }
 
