@@ -8,13 +8,13 @@ mod health;
 use super::api::{Failure, json, param, parse};
 use config::Config;
 use files::describe;
-use health::{Health, watch};
+use health::{Health, Notify, watch};
 use super::streams::Streams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 use stream::{Reply, Request};
@@ -38,6 +38,7 @@ pub struct Usenet {
     releases: Releases,
     pub streams: Streams<(ContentHash, String)>,
     health: Healths,
+    notify: OnceLock<Notify>,
 }
 
 struct Running {
@@ -152,6 +153,11 @@ impl Usenet {
             }
             _ => Err(Failure(404, "no such endpoint".into())),
         }
+    }
+
+    /// Where changes to releases' standing go, for engines started from now on.
+    pub fn notify_with(&self, notify: Notify) {
+        let _ = self.notify.set(notify);
     }
 
     pub fn stop(&self) {

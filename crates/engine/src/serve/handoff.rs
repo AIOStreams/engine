@@ -1,6 +1,7 @@
 //! Sockets handed over on the IPC channel by the process that started this one, each
 //! with a request it read and the engine path that answers it, so the bytes go straight
-//! from here to the player. Its `{"type":"closed","id":...}` message says when one ends.
+//! from here to the player. Its `{"type":"closed","id":...}` message says when one ends;
+//! other news for the parent goes the same way.
 
 use super::api::Api;
 use super::channel::Channel;
@@ -27,7 +28,7 @@ struct Handed {
     headers: Vec<(String, String)>,
 }
 
-struct Handoff {
+pub struct Handoff {
     channel: Channel,
     sending: Mutex<()>,
     /// Sockets open per server the parent took them from, as Node keeps count.
@@ -41,16 +42,17 @@ struct Server {
     closing: bool,
 }
 
-pub fn start(channel: Channel, api: Arc<Api>) -> io::Result<()> {
+pub fn start(channel: Channel, api: Arc<Api>) -> io::Result<Arc<Handoff>> {
     let handoff = Arc::new(Handoff {
         channel,
         sending: Mutex::new(()),
         servers: Mutex::default(),
     });
-    thread::Builder::new()
-        .name("engine-handoff".into())
-        .spawn(move || handoff.run(&api))?;
-    Ok(())
+    thread::Builder::new().name("engine-handoff".into()).spawn({
+        let handoff = handoff.clone();
+        move || handoff.run(&api)
+    })?;
+    Ok(handoff)
 }
 
 impl Handoff {
@@ -145,7 +147,7 @@ impl Handoff {
         }
     }
 
-    fn send(&self, message: &Value) {
+    pub fn send(&self, message: &Value) {
         let mut line = message.to_string();
         line.push('\n');
         let _held = self.sending.lock().unwrap();

@@ -110,25 +110,6 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) 
             })
         })
         .collect();
-    let damage = health.map(|h| {
-        json!({
-            "verdict": h.verdict,
-            "why": h.why,
-            "holes": h.missing.runs().iter().map(|r| [r.file, r.start, r.count]).collect::<Vec<_>>(),
-            "lost": h.lost,
-            "unplayable": h.unplayable,
-            "suspect": h.suspect(),
-            "zeroed": h.zeroed.total(),
-            "checking": h.census.is_some(),
-            "checked": h.checked.as_ref().map(|c| json!({
-                "sampled": c.sampled,
-                "total": c.total,
-                "missing": c.missing,
-                "complete": c.complete,
-                "fallback": c.fallback,
-            })),
-        })
-    });
     json!({
         "hash": hash.to_string(),
         "importMs": held.took.as_millis() as u64,
@@ -136,7 +117,27 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) 
         "streamable": listing.streamable,
         "dead": listing.dead,
         "unavailable": listing.unavailable,
-        "damage": damage,
+        "damage": health.map(damage),
         "files": files,
+    })
+}
+
+pub(super) fn damage(h: &Health) -> Value {
+    json!({
+        "verdict": h.verdict,
+        "why": h.why,
+        "holes": h.missing.runs().iter().map(|r| [r.file, r.start, r.count]).collect::<Vec<_>>(),
+        "lost": h.lost,
+        "unplayable": h.unplayable,
+        "suspect": h.suspect(),
+        "zeroed": h.zeroed.total(),
+        "checking": h.census.is_some(),
+        "checked": h.checked.as_ref().map(|c| json!({
+            "sampled": c.sampled,
+            "total": c.total,
+            "missing": c.missing,
+            "complete": c.complete,
+            "fallback": c.fallback,
+        })),
     })
 }

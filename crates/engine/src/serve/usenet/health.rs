@@ -1,9 +1,13 @@
 //! What playing and checking each release have found, from the engine's events.
 
+use super::files::damage;
 use super::*;
 
 /// All-zero articles in a row that make a release suspect.
 const SUSPECT_RUN: u32 = 2;
+
+/// Where a release's standing goes when it changes: the parent, over its IPC channel.
+pub type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// What playing and checking a release have found missing.
 #[derive(Default)]
@@ -26,81 +30,108 @@ pub(super) struct Health {
     pub(super) zeroed: Runs,
 }
 
+type Standing = (Option<Verdict>, Option<&'static str>, Vec<String>, bool, bool);
+
 impl Health {
     /// Runs of all-zero articles: what a post of a torrent's missing pieces holds.
     pub(super) fn suspect(&self) -> bool {
         self.zeroed.longest() >= SUSPECT_RUN
     }
-}
 
-/// Gathers what the engine reports about each release, keeping missing articles with it.
-pub(super) fn watch(events: Receiver<Event>, releases: &Releases, health: &Healths, engine: &Weak<Engine>) {
-    for event in events {
-        let mut all = health.lock().unwrap();
-        let (release, found) = match event {
-            Event::Zeroed { release, file, segment } => {
-                all.entry(release).or_default().zeroed.add(file, segment, 1);
-                continue;
+    /// What the parent decides on: whether to offer the release, and why not.
+    fn standing(&self) -> Standing {
+        (self.verdict, self.why, self.unplayable.clone(), self.suspect(), self.census.is_some())
+    }
+
+    /// Takes in what an event found, giving back the articles it found missing.
+    fn take(&mut self, event: Event, releases: &Releases, engine: &Weak<Engine>) -> Vec<Run> {
+        match event {
+            Event::Zeroed { file, segment, .. } => {
+                self.zeroed.add(file, segment, 1);
+                Vec::new()
             }
-            Event::Hole { release, file, segment, kind, failed } => {
-                let h = all.entry(release).or_default();
-                h.played = true;
-                h.verdict = match failed {
+            Event::Hole { file, segment, kind, failed, .. } => {
+                self.played = true;
+                self.verdict = match failed {
                     Some(_) => Some(Verdict::Failed),
-                    None => h.verdict.or(Some(Verdict::Degraded)),
+                    None => self.verdict.or(Some(Verdict::Degraded)),
                 };
-                h.why = h.why.or(failed);
+                self.why = self.why.or(failed);
                 if kind != Kind::Missing {
-                    h.lost += 1;
-                    continue;
+                    self.lost += 1;
+                    return Vec::new();
                 }
-                (release, vec![Run { file, start: segment, count: 1 }])
+                vec![Run { file, start: segment, count: 1 }]
             }
             Event::Census { id, release, snapshot, judgement } => {
-                let h = all.entry(release).or_default();
-                let spot = match h.census {
+                let spot = match self.census {
                     Some((running, spot)) if running == id => spot,
                     // Superseded by another census of the release.
-                    _ => continue,
+                    _ => return Vec::new(),
                 };
-                h.census = None;
+                self.census = None;
                 // A spot check that finds damage asks for a full census before any verdict.
                 if spot && snapshot.missing > 0 {
                     let held = releases.lock().unwrap().get(&release).cloned();
                     if let (Some(held), Some(engine)) = (held, engine.upgrade()) {
-                        h.census = Some((engine.census(&held.release, held.listing.targets(), None), false));
+                        self.census = Some((engine.census(&held.release, held.listing.targets(), None), false));
                     }
-                    continue;
+                    return Vec::new();
                 }
                 if judgement.verdict.is_some() {
-                    h.unplayable = judgement.failed;
+                    self.unplayable = judgement.failed;
                 }
                 match judgement.verdict {
                     Some(Verdict::Failed) => {
-                        h.verdict = Some(Verdict::Failed);
-                        h.why = h.why.or(Some("missing on every provider"));
+                        self.verdict = Some(Verdict::Failed);
+                        self.why = self.why.or(Some("missing on every provider"));
                     }
-                    Some(Verdict::Degraded) => h.verdict = h.verdict.max(Some(Verdict::Degraded)),
-                    Some(Verdict::Clean) if !h.played && h.verdict == Some(Verdict::Degraded) => h.verdict = Some(Verdict::Clean),
-                    Some(Verdict::Clean) => h.verdict = h.verdict.or(Some(Verdict::Clean)),
+                    Some(Verdict::Degraded) => self.verdict = self.verdict.max(Some(Verdict::Degraded)),
+                    Some(Verdict::Clean) if !self.played && self.verdict == Some(Verdict::Degraded) => {
+                        self.verdict = Some(Verdict::Clean)
+                    }
+                    Some(Verdict::Clean) => self.verdict = self.verdict.or(Some(Verdict::Clean)),
                     None => {}
                 }
                 let found = snapshot.holes.clone();
-                h.checked = Some(snapshot);
-                (release, found)
+                self.checked = Some(snapshot);
+                found
             }
+        }
+    }
+}
+
+/// Gathers what the engine reports about each release, keeping missing articles with it
+/// and telling the parent when a release's standing changes.
+pub(super) fn watch(
+    events: Receiver<Event>,
+    releases: &Releases,
+    health: &Healths,
+    engine: &Weak<Engine>,
+    notify: Option<Notify>,
+) {
+    for event in events {
+        let release = match &event {
+            Event::Hole { release, .. } | Event::Census { release, .. } | Event::Zeroed { release, .. } => *release,
         };
+        let mut all = health.lock().unwrap();
         let h = all.entry(release).or_default();
-        let before = h.missing.total();
+        let before = h.standing();
+        let found = h.take(event, releases, engine);
+        let total = h.missing.total();
         for r in &found {
             h.missing.add(r.file, r.start, r.count);
         }
-        if h.missing.total() != before {
-            let runs = h.missing.runs().to_vec();
-            drop(all);
-            if let Some(engine) = engine.upgrade() {
-                engine.keep_holes(release, &runs);
-            }
+        let runs = (h.missing.total() != total).then(|| h.missing.runs().to_vec());
+        let message = (notify.is_some() && h.standing() != before).then(|| {
+            json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h) })
+        });
+        drop(all);
+        if let (Some(runs), Some(engine)) = (runs, engine.upgrade()) {
+            engine.keep_holes(release, &runs);
+        }
+        if let (Some(message), Some(notify)) = (message, &notify) {
+            notify(message);
         }
     }
 }

@@ -103,9 +103,10 @@ impl Usenet {
         let engine = Arc::new(Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?);
         if let Some(events) = engine.take_events() {
             let (releases, health, engine) = (self.releases.clone(), self.health.clone(), Arc::downgrade(&engine));
+            let notify = self.notify.get().cloned();
             let watching = thread::Builder::new()
                 .name("usenet-events".into())
-                .spawn(move || watch(events, &releases, &health, &engine));
+                .spawn(move || watch(events, &releases, &health, &engine, notify));
             if let Err(e) = watching {
                 log::warn!("no thread for the usenet engine's events: {e}");
             }

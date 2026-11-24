@@ -14,7 +14,8 @@ const SCRAPE_WITHIN: Duration = Duration::from_secs(5);
 
 /// The control API, for the process that started this one.
 pub struct Api {
-    engine: Weak<Engine>,
+    /// None when the torrent engine is off.
+    engine: Option<Weak<Engine>>,
     token: String,
     pub streams: Streams<(InfoHash, usize)>,
     pub usenet: Usenet,
@@ -104,7 +105,7 @@ struct ScrapeRequest {
 }
 
 impl Api {
-    pub fn new(engine: Weak<Engine>, token: String) -> Api {
+    pub fn new(engine: Option<Weak<Engine>>, token: String) -> Api {
         Api {
             engine,
             token,
@@ -133,11 +134,22 @@ impl Api {
                 == 0
     }
 
-    fn route(&self, engine: &Engine, request: &Request) -> Result<Reply, Failure> {
+    fn route(&self, request: &Request) -> Result<Reply, Failure> {
         let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        if let ["usenet", rest @ ..] = parts.as_slice() {
+            return self.usenet.route(request, rest, query);
+        }
+        let engine = match &self.engine {
+            Some(engine) => engine.upgrade().ok_or(Failure(503, "stopping".into()))?,
+            None => return Err(Failure(503, "the torrent engine is off".into())),
+        };
+        self.torrents(&engine, request, &parts, query)
+    }
+
+    fn torrents(&self, engine: &Engine, request: &Request, parts: &[&str], query: &str) -> Result<Reply, Failure> {
         let method = request.method.as_str();
-        Ok(match (method, parts.as_slice()) {
+        Ok(match (method, parts) {
             ("GET", ["status"]) => json(200, &self.status(engine)?),
             ("GET", ["torrents"]) => {
                 let list: Vec<Torrent> = engine
@@ -243,7 +255,6 @@ impl Api {
                     .collect();
                 json(200, &scraped)
             }
-            (_, ["usenet", rest @ ..]) => return self.usenet.route(request, rest, query),
             _ => return Err(Failure(404, "no such endpoint".into())),
         })
     }
@@ -284,11 +295,7 @@ impl Api {
 impl Api {
     /// Answers a request that needs no token, such as one handed over with its socket.
     pub fn answer(&self, request: &Request) -> Reply {
-        let Some(engine) = self.engine.upgrade() else {
-            return Failure(503, "stopping".into()).reply();
-        };
-        self.route(&engine, request)
-            .unwrap_or_else(|failure| failure.reply())
+        self.route(request).unwrap_or_else(|failure| failure.reply())
     }
 }
 

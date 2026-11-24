@@ -87,7 +87,7 @@ fn main() -> ExitCode {
         Some("usenet") => usenet::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: engine serve [--listen ADDR]\n{}\n{}",
+                "usage: engine serve [--listen ADDR] [--no-torrent]\n{}\n{}",
                 torrent::USAGE,
                 usenet::USAGE
             );

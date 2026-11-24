@@ -24,13 +24,17 @@ const SWEEP_EVERY: Duration = Duration::from_secs(5);
 /// Runs the engines for the process that started this one. Its token for requests
 /// arrives as the first line on stdin and the address goes to stdout as
 /// `listening <address>`; stdin closing means that process is gone. Started with Node's
-/// IPC channel, it also answers the sockets handed over on it.
+/// IPC channel, it also answers the sockets handed over on it and reports there. The
+/// usenet engine starts with the first configuration pushed; `--no-torrent` leaves the
+/// torrent engine off.
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut listen: SocketAddr = "127.0.0.1:0".parse()?;
+    let mut torrents = true;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--listen" => listen = it.next().ok_or("--listen needs a value")?.parse()?,
+            "--no-torrent" => torrents = false,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -41,12 +45,18 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Err("no token on stdin".into());
     }
 
-    let downloads = std::env::var_os("ENGINE_TORRENT_DOWNLOADS").map(PathBuf::from);
-    let engine = Arc::new(crate::torrent::start(Profile::Server, downloads)?);
-    let api = Arc::new(Api::new(Arc::downgrade(&engine), token));
+    let engine = match torrents {
+        true => {
+            let downloads = std::env::var_os("ENGINE_TORRENT_DOWNLOADS").map(PathBuf::from);
+            Some(Arc::new(crate::torrent::start(Profile::Server, downloads)?))
+        }
+        false => None,
+    };
+    let api = Arc::new(Api::new(engine.as_ref().map(Arc::downgrade), token));
     let server = Server::bind_with(listen, Some(api.clone()))?;
     if let Some(channel) = channel::Channel::from_env()? {
-        handoff::start(channel, api.clone())?;
+        let parent = handoff::start(channel, api.clone())?;
+        api.usenet.notify_with(Arc::new(move |message| parent.send(&message)));
     }
     println!("listening {}", server.addr());
 
@@ -58,12 +68,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             parent_gone.store(true, Ordering::SeqCst);
         }
     })?;
-    thread::Builder::new()
-        .name("torrent-events".into())
-        .spawn({
-            let (engine, api) = (Arc::downgrade(&engine), api.clone());
+    if let Some(engine) = &engine {
+        thread::Builder::new().name("torrent-events".into()).spawn({
+            let (engine, api) = (Arc::downgrade(engine), api.clone());
             move || watch(engine, &api)
         })?;
+    }
 
     let mut swept = Instant::now();
     while !signals::stopping() && !parent_gone.load(Ordering::SeqCst) {
