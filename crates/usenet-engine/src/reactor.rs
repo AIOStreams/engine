@@ -8,8 +8,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 use usenet::Time;
+use usenet::archive::Stop;
 use usenet::article::Article;
-use usenet::fetch::{Action, Event, FetchError, FetchId, Request, Session};
+use usenet::fetch::{Action, Event, FetchError, FetchId, Priority, Request, Session};
+use usenet::layout::Layout;
+use usenet::read::{Check, Part, Read, Reader, Release};
 
 pub(crate) const WAKER: Token = Token(0);
 
@@ -38,7 +41,26 @@ pub(crate) enum Command {
     Fetch { ticket: u64, request: Request, reply: Reply },
     Cancel(u64),
     Call(Box<dyn FnOnce(&mut Session) + Send>),
+    Release { id: u64, release: Box<Release> },
+    DropRelease(u64),
+    OpenReader { id: u64, release: u64, layout: Layout, checks: Vec<Check>, window: u32 },
+    Bound { reader: u64, end: u64 },
+    Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Read> },
+    DropReader(u64),
     Stop,
+}
+
+/// A reader and the read it has yet to answer.
+struct Open {
+    release: u64,
+    reader: Reader,
+    waiting: Option<Waiting>,
+}
+
+struct Waiting {
+    offset: u64,
+    max: u64,
+    reply: SyncSender<Read>,
 }
 
 /// The one thread that owns the session and its sockets.
@@ -52,6 +74,11 @@ pub(crate) struct Reactor {
     clock: Instant,
     tickets: HashMap<u64, FetchId>,
     replies: HashMap<FetchId, (u64, Reply)>,
+    releases: HashMap<u64, Release>,
+    readers: HashMap<u64, Open>,
+    /// Fetches for readers, both ways.
+    reads: HashMap<FetchId, (u64, Part)>,
+    parts: HashMap<(u64, Part), FetchId>,
 }
 
 /// The session as the sockets see it.
@@ -79,6 +106,10 @@ impl Reactor {
             clock: Instant::now(),
             tickets: HashMap::new(),
             replies: HashMap::new(),
+            releases: HashMap::new(),
+            readers: HashMap::new(),
+            reads: HashMap::new(),
+            parts: HashMap::new(),
         }
     }
 
@@ -120,8 +151,14 @@ impl Reactor {
             if now >= self.session.deadline() {
                 self.session.tick(now);
             }
-            self.perform(now);
-            self.forward_events();
+            // An article a reader takes can start its next fetches, and a cached one
+            // answers at once.
+            loop {
+                self.perform(now);
+                if !self.forward_events(now) {
+                    break;
+                }
+            }
         }
     }
 
@@ -140,6 +177,37 @@ impl Reactor {
                     }
                 }
                 Ok(Command::Call(f)) => f(&mut self.session),
+                Ok(Command::Release { id, release }) => {
+                    self.releases.insert(id, *release);
+                }
+                Ok(Command::DropRelease(id)) => {
+                    self.releases.remove(&id);
+                }
+                Ok(Command::OpenReader { id, release, layout, checks, window }) => {
+                    if let Some(r) = self.releases.get(&release) {
+                        let open = Open {
+                            release,
+                            reader: Reader::new(r, layout, checks, window),
+                            waiting: None,
+                        };
+                        self.readers.insert(id, open);
+                    }
+                }
+                Ok(Command::Bound { reader, end }) => {
+                    if let Some(open) = self.readers.get_mut(&reader) {
+                        open.reader.bound(end);
+                    }
+                }
+                Ok(Command::Read { reader, offset, max, reply }) => match self.readers.get_mut(&reader) {
+                    Some(open) => {
+                        open.waiting = Some(Waiting { offset, max, reply });
+                        self.pump(reader, now);
+                    }
+                    None => {
+                        let _ = reply.try_send(Read::Failed(Stop::Bad("the reader is closed")));
+                    }
+                },
+                Ok(Command::DropReader(id)) => self.drop_reader(id),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
             }
@@ -175,16 +243,71 @@ impl Reactor {
         }
     }
 
-    fn forward_events(&mut self) {
+    /// Hands fetched articles to whoever asked; whether there were any.
+    fn forward_events(&mut self, now: Time) -> bool {
+        let mut any = false;
         while let Some(event) = self.session.poll_event() {
+            any = true;
             match event {
                 Event::Fetched { fetch, result } => {
                     if let Some((ticket, reply)) = self.replies.remove(&fetch) {
                         self.tickets.remove(&ticket);
                         reply.send(result);
+                    } else if let Some((reader, part)) = self.reads.remove(&fetch) {
+                        self.parts.remove(&(reader, part));
+                        if let Some(open) = self.readers.get_mut(&reader) {
+                            open.reader.fetched(part, result);
+                        }
+                        self.pump(reader, now);
                     }
                 }
             }
+        }
+        any
+    }
+
+    /// Answers a reader's waiting read if it can, and starts and stops its fetches.
+    fn pump(&mut self, id: u64, now: Time) {
+        let Some(open) = self.readers.get_mut(&id) else { return };
+        let Some(release) = self.releases.get(&open.release) else { return };
+        if let Some(waiting) = open.waiting.take() {
+            match open.reader.read(waiting.offset, waiting.max, release.keys()) {
+                Read::Pending => open.waiting = Some(waiting),
+                answer => {
+                    let _ = waiting.reply.try_send(answer);
+                }
+            }
+        }
+        while let Some(part) = open.reader.poll_cancel() {
+            if let Some(fetch) = self.parts.remove(&(id, part)) {
+                self.reads.remove(&fetch);
+                self.session.cancel(fetch);
+            }
+        }
+        for part in open.reader.poll_fetch() {
+            let file = &release.nzb.files[part.file as usize];
+            let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
+            let request = Request {
+                id: segment.id.to_string(),
+                part: segment.number,
+                bytes: segment.bytes,
+                priority: Priority::High,
+                release: Some(release.nzb.hash),
+                keep: None,
+            };
+            let fetch = self.session.fetch(request, now);
+            self.reads.insert(fetch, (id, part));
+            self.parts.insert((id, part), fetch);
+        }
+    }
+
+    fn drop_reader(&mut self, id: u64) {
+        self.readers.remove(&id);
+        let fetches: Vec<(Part, FetchId)> = self.parts.iter().filter(|((r, _), _)| *r == id).map(|(&(_, p), &f)| (p, f)).collect();
+        for (part, fetch) in fetches {
+            self.parts.remove(&(id, part));
+            self.reads.remove(&fetch);
+            self.session.cancel(fetch);
         }
     }
 }

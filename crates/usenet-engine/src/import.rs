@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use usenet::fetch::{Priority, Request};
 use usenet::import::{Import, Listing};
 use usenet::nzb::Nzb;
+use usenet::read::Release;
 
 /// No article arriving for this long ends the import.
 const STALL: Duration = Duration::from_secs(60);
@@ -25,6 +26,11 @@ pub struct Imported {
 
 impl Engine {
     pub fn import(&self, nzb: Nzb, password: Option<&str>) -> Result<Imported, Error> {
+        self.import_release(nzb, password).map(|(imported, _)| imported)
+    }
+
+    /// Imports, keeping what reading the files needs.
+    pub fn import_release(&self, nzb: Nzb, password: Option<&str>) -> Result<(Imported, Release), Error> {
         let started = Instant::now();
         let release = nzb.hash;
         let mut import = Import::new(nzb, password);
@@ -56,13 +62,14 @@ impl Engine {
                 for (ticket, ..) in tags.values() {
                     self.cancel(*ticket);
                 }
-                return Ok(Imported {
+                let imported = Imported {
                     listing: listing.clone(),
                     target_at,
                     took: started.elapsed(),
                     articles,
                     bytes,
-                });
+                };
+                return Ok((imported, import.into_release()));
             }
             let (tag, result) = match rx.recv_timeout(STALL) {
                 Ok(got) => got,

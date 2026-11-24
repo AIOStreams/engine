@@ -2,10 +2,12 @@ mod disk;
 mod engine;
 mod import;
 mod reactor;
+mod streams;
 
 pub use ::usenet;
 pub use engine::{Engine, Fetching, Options};
 pub use import::Imported;
+pub use streams::{Opened, Reader, Stream, WINDOW};
 
 use std::fmt;
 

@@ -18,7 +18,7 @@ use usenet::memory::Memory;
 pub(crate) struct Shared {
     commands: Sender<Command>,
     waker: Arc<Waker>,
-    tickets: AtomicU64,
+    pub(crate) tickets: AtomicU64,
 }
 
 impl Shared {
@@ -52,7 +52,7 @@ impl Default for Options {
 
 /// Articles from usenet providers: one reactor thread drives every connection.
 pub struct Engine {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     memory: Memory,
     thread: Mutex<Option<JoinHandle<()>>>,
 }

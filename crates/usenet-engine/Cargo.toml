@@ -11,6 +11,7 @@ publish.workspace = true
 log.workspace = true
 mio.workspace = true
 net.workspace = true
+stream.workspace = true
 usenet.workspace = true
 
 [dev-dependencies]

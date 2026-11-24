@@ -1178,6 +1178,7 @@ dependencies = [
  "mio",
  "net",
  "nntp-server",
+ "stream",
  "usenet",
 ]
 
