@@ -8,6 +8,7 @@ mod streams;
 pub use ::usenet;
 pub use engine::{Engine, Fetching, Options};
 pub use import::Imported;
+pub use reactor::Event;
 pub use releases::Added;
 pub use streams::{Opened, Reader, Stream, WINDOW};
 

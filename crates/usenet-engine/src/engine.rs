@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::disk::Disk;
-use crate::reactor::{Command, Fetched, Reactor, Reply, WAKER};
+use crate::reactor::{Command, Event, Fetched, Reactor, Reply, WAKER};
 use crate::releases::Releases;
 use mio::{Poll, Waker};
 use net::{Route, Sockets};
@@ -60,6 +60,7 @@ pub struct Engine {
     memory: Memory,
     thread: Mutex<Option<JoinHandle<()>>>,
     pub(crate) releases: Option<Releases>,
+    events: Mutex<Option<Receiver<Event>>>,
 }
 
 impl Engine {
@@ -87,7 +88,8 @@ impl Engine {
         let mut session = Session::new(providers, options.fetch, memory.clone(), Time::ZERO);
         session.restore_disk(held);
         let (commands, command_rx) = channel();
-        let reactor = Reactor::new(poll, session, sockets, command_rx, disk, done);
+        let (events_tx, events) = channel();
+        let reactor = Reactor::new(poll, session, sockets, command_rx, disk, done, events_tx);
         let thread = thread::Builder::new()
             .name("usenet-reactor".into())
             .spawn(move || reactor.run())?;
@@ -100,7 +102,13 @@ impl Engine {
             memory,
             thread: Mutex::new(Some(thread)),
             releases: options.state.map(|dir| Releases::new(dir.join("releases"))),
+            events: Mutex::new(Some(events)),
         })
+    }
+
+    /// What the engine reports as it goes, for one listener.
+    pub fn take_events(&self) -> Option<Receiver<Event>> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Starts fetching an article; dropping what comes back cancels it.

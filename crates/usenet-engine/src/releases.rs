@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use usenet::holes::Run;
 use usenet::import::Listing;
 use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Release, Saved};
@@ -117,6 +118,16 @@ impl Releases {
         }))
     }
 
+    fn set_holes(&self, hash: ContentHash, holes: &[Run]) -> io::Result<()> {
+        let path = self.dir.join(hash.to_string()).join("release.json");
+        let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+        if record.version == VERSION {
+            record.saved.holes = holes.to_vec();
+            write_whole(&path, &serde_json::to_vec(&record)?)?;
+        }
+        Ok(())
+    }
+
     fn remove(&self, hash: ContentHash) -> io::Result<()> {
         match fs::remove_dir_all(self.dir.join(hash.to_string())) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -146,6 +157,13 @@ impl Engine {
             // Its NZB is kept already, so saving it again writes nothing.
             Some(Kept::Nzb(nzb, password)) => self.import_and_keep(&[], nzb, password.as_deref()).map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// Keeps a release's missing articles with it, so a replay pads them at once.
+    pub fn keep_holes(&self, hash: ContentHash, holes: &[Run]) {
+        if let Some(Err(e)) = self.releases.as_ref().map(|r| r.set_holes(hash, holes)) {
+            log::warn!("holes of release {hash} not kept: {e}");
         }
     }
 

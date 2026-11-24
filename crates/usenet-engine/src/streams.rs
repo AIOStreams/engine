@@ -23,9 +23,10 @@ pub struct Opened {
     id: u64,
 }
 
-/// One file of a release.
+/// One file of a release. Its readers share what the file has lost.
 pub struct Stream {
     release: Arc<Opened>,
+    id: u64,
     name: String,
     layout: Layout,
     checks: Vec<Check>,
@@ -53,6 +54,7 @@ impl Opened {
     pub fn stream(self: &Arc<Self>, name: String, layout: Layout, checks: Vec<Check>) -> Stream {
         Stream {
             release: self.clone(),
+            id: self.shared.tickets.fetch_add(1, Ordering::Relaxed),
             name,
             layout,
             checks,
@@ -110,6 +112,7 @@ impl stream::Source for Stream {
         let opened = shared.send(Command::OpenReader {
             id,
             release: self.release.id,
+            target: self.id,
             layout: self.layout.clone(),
             checks: self.checks.clone(),
             window: self.window,
@@ -121,6 +124,12 @@ impl stream::Source for Stream {
             release: self.release.clone(),
             id,
         }))
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.release.shared.send(Command::DropTarget(self.id));
     }
 }
 

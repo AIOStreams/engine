@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use usenet::Time;
 use usenet::archive::Stop;
 use usenet::article::Article;
-use usenet::fetch::{Action, Event, FetchError, FetchId, Priority, Request, Session};
+use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session};
+use usenet::holes::{Damage, Kind, Lost, Runs};
 use usenet::layout::Layout;
+use usenet::nzb::ContentHash;
 use usenet::read::{Check, Part, Read, Reader, Release};
 
 pub(crate) const WAKER: Token = Token(0);
@@ -43,7 +45,9 @@ pub(crate) enum Command {
     Call(Box<dyn FnOnce(&mut Session) + Send>),
     Release { id: u64, release: Box<Release> },
     DropRelease(u64),
-    OpenReader { id: u64, release: u64, layout: Layout, checks: Vec<Check>, window: u32 },
+    /// A reader of `target`, one file of a release, which its readers share damage for.
+    OpenReader { id: u64, release: u64, target: u64, layout: Layout, checks: Vec<Check>, window: u32 },
+    DropTarget(u64),
     Bound { reader: u64, end: u64 },
     Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Read> },
     DropReader(u64),
@@ -65,8 +69,23 @@ struct Sizing {
 /// A reader and the read it has yet to answer.
 struct Open {
     release: u64,
+    target: u64,
     reader: Reader,
     waiting: Option<Waiting>,
+}
+
+/// What the engine reports as it goes.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// An article of a release no provider gives, padded with zeros or the end of its file.
+    Hole {
+        release: ContentHash,
+        file: u32,
+        segment: u32,
+        kind: Kind,
+        /// Why the file can't take it, when it wasn't padded.
+        failed: Option<&'static str>,
+    },
 }
 
 struct Waiting {
@@ -92,6 +111,8 @@ pub(crate) struct Reactor {
     reads: HashMap<FetchId, (u64, Part)>,
     parts: HashMap<(u64, Part), FetchId>,
     sizings: HashMap<FetchId, Sizing>,
+    targets: HashMap<u64, Damage>,
+    events: Sender<Event>,
 }
 
 /// The session as the sockets see it.
@@ -108,6 +129,7 @@ impl Reactor {
         commands: Receiver<Command>,
         disk: Option<Disk>,
         done: Receiver<Loaded>,
+        events: Sender<Event>,
     ) -> Reactor {
         Reactor {
             poll,
@@ -124,6 +146,8 @@ impl Reactor {
             reads: HashMap::new(),
             parts: HashMap::new(),
             sizings: HashMap::new(),
+            targets: HashMap::new(),
+            events,
         }
     }
 
@@ -197,15 +221,20 @@ impl Reactor {
                 Ok(Command::DropRelease(id)) => {
                     self.releases.remove(&id);
                 }
-                Ok(Command::OpenReader { id, release, layout, checks, window }) => {
+                Ok(Command::OpenReader { id, release, target, layout, checks, window }) => {
                     if let Some(r) = self.releases.get(&release) {
+                        self.targets.entry(target).or_insert_with(|| Damage::new(layout.size(), &r.holes));
                         let open = Open {
                             release,
+                            target,
                             reader: Reader::new(r, layout, checks, window),
                             waiting: None,
                         };
                         self.readers.insert(id, open);
                     }
+                }
+                Ok(Command::DropTarget(id)) => {
+                    self.targets.remove(&id);
                 }
                 Ok(Command::Bound { reader, end }) => {
                     if let Some(open) = self.readers.get_mut(&reader) {
@@ -284,7 +313,7 @@ impl Reactor {
         while let Some(event) = self.session.poll_event() {
             any = true;
             match event {
-                Event::Fetched { fetch, result } => {
+                fetch::Event::Fetched { fetch, result } => {
                     if let Some((ticket, reply)) = self.replies.remove(&fetch) {
                         self.tickets.remove(&ticket);
                         reply.send(result);
@@ -303,28 +332,50 @@ impl Reactor {
         any
     }
 
-    /// Answers a reader's waiting read if it can, and starts and stops its fetches.
+    /// Pads or gives up on what a reader lost, answers its waiting read if it can, and
+    /// starts and stops its fetches.
     fn pump(&mut self, id: u64, now: Time) {
-        let Some(open) = self.readers.get_mut(&id) else { return };
-        let Some(release) = self.releases.get(&open.release) else { return };
-        if let Some(waiting) = open.waiting.take() {
-            match open.reader.read(waiting.offset, waiting.max, release.keys()) {
-                Read::Pending => open.waiting = Some(waiting),
-                answer => {
-                    let _ = waiting.reply.try_send(answer);
+        loop {
+            let Some(open) = self.readers.get_mut(&id) else { return };
+            let Some(release) = self.releases.get_mut(&open.release) else { return };
+            let damage = self.targets.get_mut(&open.target);
+            let mut padded = false;
+            if let Some(damage) = damage {
+                while let Some(lost) = open.reader.poll_lost() {
+                    padded |= judge(damage, &mut open.reader, release, &lost, &self.events);
                 }
             }
-        }
-        while let Some(part) = open.reader.poll_cancel() {
-            if let Some(fetch) = self.parts.remove(&(id, part)) {
-                self.reads.remove(&fetch);
-                self.session.cancel(fetch);
+            if let Some(waiting) = open.waiting.take() {
+                match open.reader.read(waiting.offset, waiting.max, release.keys()) {
+                    Read::Pending => open.waiting = Some(waiting),
+                    answer => {
+                        let _ = waiting.reply.try_send(answer);
+                    }
+                }
             }
-        }
-        for part in open.reader.poll_fetch() {
-            let fetch = self.session.fetch(request(release, part), now);
-            self.reads.insert(fetch, (id, part));
-            self.parts.insert((id, part), fetch);
+            while let Some(part) = open.reader.poll_cancel() {
+                if let Some(fetch) = self.parts.remove(&(id, part)) {
+                    self.reads.remove(&fetch);
+                    self.session.cancel(fetch);
+                }
+            }
+            for part in open.reader.poll_fetch() {
+                // Known missing: padded without asking the providers again.
+                if let Some(damage) = self.targets.get_mut(&open.target)
+                    && damage.known(part.file, part.segment)
+                    && let Some(lost) = open.reader.lost_at(part, Kind::Missing)
+                    && judge(damage, &mut open.reader, release, &lost, &self.events)
+                {
+                    padded = true;
+                    continue;
+                }
+                let fetch = self.session.fetch(request(release, part), now);
+                self.reads.insert(fetch, (id, part));
+                self.parts.insert((id, part), fetch);
+            }
+            if !padded || open.waiting.is_none() {
+                return;
+            }
         }
     }
 
@@ -367,6 +418,27 @@ impl Reactor {
             self.session.cancel(fetch);
         }
     }
+}
+
+/// Pads a lost article if the file can take it, and reports it; whether it was padded.
+fn judge(damage: &mut Damage, reader: &mut Reader, release: &mut Release, lost: &Lost, events: &Sender<Event>) -> bool {
+    let decided = damage.decide(lost);
+    if decided.is_ok() {
+        reader.pad(lost);
+    }
+    if lost.kind == Kind::Missing && !release.holes.iter().any(|r| r.file == lost.file && lost.segment >= r.start && lost.segment < r.start + r.count) {
+        let mut runs = Runs::from(&release.holes);
+        runs.add(lost.file, lost.segment, 1);
+        release.holes = runs.runs().to_vec();
+    }
+    let _ = events.send(Event::Hole {
+        release: release.nzb.hash,
+        file: lost.file,
+        segment: lost.segment,
+        kind: lost.kind,
+        failed: decided.err(),
+    });
+    decided.is_ok()
 }
 
 fn request(release: &Release, part: Part) -> Request {
