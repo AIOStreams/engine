@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::disk::Disk;
-use crate::reactor::{Command, Reactor, WAKER};
+use crate::reactor::{Command, Fetched, Reactor, Reply, WAKER};
 use mio::{Poll, Waker};
 use net::{Route, Sockets};
 use std::io;
@@ -104,7 +104,7 @@ impl Engine {
         let sent = self.shared.send(Command::Fetch {
             ticket,
             request,
-            reply,
+            reply: Reply::One(reply),
         });
         Fetching {
             shared: self.shared.clone(),
@@ -112,6 +112,22 @@ impl Engine {
             result,
             settled: !sent,
         }
+    }
+
+    /// Starts fetching an article whose result goes to `to`, tagged; returns the ticket
+    /// that cancels it.
+    pub fn fetch_tagged(&self, request: Request, tag: u64, to: Sender<(u64, Fetched)>) -> u64 {
+        let ticket = self.shared.tickets.fetch_add(1, Ordering::Relaxed);
+        self.shared.send(Command::Fetch {
+            ticket,
+            request,
+            reply: Reply::Tagged(tag, to),
+        });
+        ticket
+    }
+
+    pub fn cancel(&self, ticket: u64) {
+        self.shared.send(Command::Cancel(ticket));
     }
 
     pub fn memory(&self) -> &Memory {

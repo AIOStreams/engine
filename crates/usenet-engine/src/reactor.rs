@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 use usenet::Time;
 use usenet::article::Article;
@@ -13,7 +13,26 @@ use usenet::fetch::{Action, Event, FetchError, FetchId, Request, Session};
 
 pub(crate) const WAKER: Token = Token(0);
 
-type Reply = SyncSender<Result<Arc<Article>, FetchError>>;
+pub(crate) type Fetched = Result<Arc<Article>, FetchError>;
+
+/// Where a fetch's article goes: its own channel, or one shared by many fetches, tagged.
+pub(crate) enum Reply {
+    One(SyncSender<Fetched>),
+    Tagged(u64, Sender<(u64, Fetched)>),
+}
+
+impl Reply {
+    fn send(self, result: Fetched) {
+        match self {
+            Reply::One(tx) => {
+                let _ = tx.try_send(result);
+            }
+            Reply::Tagged(tag, tx) => {
+                let _ = tx.send((tag, result));
+            }
+        }
+    }
+}
 
 pub(crate) enum Command {
     Fetch { ticket: u64, request: Request, reply: Reply },
@@ -162,7 +181,7 @@ impl Reactor {
                 Event::Fetched { fetch, result } => {
                     if let Some((ticket, reply)) = self.replies.remove(&fetch) {
                         self.tickets.remove(&ticket);
-                        let _ = reply.try_send(result);
+                        reply.send(result);
                     }
                 }
             }

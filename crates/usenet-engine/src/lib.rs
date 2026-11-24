@@ -1,9 +1,11 @@
 mod disk;
 mod engine;
+mod import;
 mod reactor;
 
 pub use ::usenet;
 pub use engine::{Engine, Fetching, Options};
+pub use import::Imported;
 
 use std::fmt;
 
