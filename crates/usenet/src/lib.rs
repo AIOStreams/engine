@@ -1,10 +1,15 @@
 //! Usenet with no I/O of its own: NZBs, yEnc, NNTP, and fetching articles from providers.
 
+pub mod archive;
 pub mod article;
 pub mod fetch;
+pub mod filetype;
+pub mod import;
+pub mod layout;
 pub mod memory;
 pub mod nntp;
 pub mod nzb;
+pub mod par2;
 mod time;
 pub mod yenc;
 

@@ -1,0 +1,279 @@
+//! The articles an import holds, and its posted files' bytes as far as they go: each read
+//! either returns the bytes or names the range still to fetch.
+
+use crate::archive::crypto::{Keys, decrypt_cbc};
+use crate::archive::{Crypt, Need, Source, Stop};
+use crate::article::Article;
+use crate::fetch::FetchError;
+use crate::layout::{Decrypt, Layout};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// What is known of one posted file.
+#[derive(Debug, Default)]
+pub(crate) struct Posted {
+    pub segments: u32,
+    pub articles: BTreeMap<u32, Arc<Article>>,
+    pub failed: BTreeMap<u32, FetchError>,
+    /// Exact, from the last article or a PAR2 index.
+    pub size: Option<u64>,
+    /// The yEnc header's size, when it fits the article grid.
+    pub claim: Option<u64>,
+    /// Decoded bytes per article, all but the last.
+    pub part: Option<u64>,
+    pub yenc_name: Option<String>,
+}
+
+impl Posted {
+    pub fn new(segments: u32) -> Posted {
+        Posted {
+            segments,
+            ..Posted::default()
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.size.or(self.claim)
+    }
+
+    pub fn learn(&mut self, segment: u32, article: Arc<Article>) {
+        let last = segment + 1 == self.segments;
+        match article.range {
+            Some((from, to)) => {
+                if !last && self.part.is_none() {
+                    self.part = Some(to - from);
+                } else if last && segment > 0 && self.part.is_none() && from % segment as u64 == 0 {
+                    self.part = Some(from / segment as u64);
+                }
+                if last {
+                    self.size = Some(to);
+                }
+            }
+            None if self.segments == 1 => self.size = Some(article.size),
+            None => {}
+        }
+        if let Some(claim) = article.begin.size
+            && self.claim.is_none()
+            && self.plausible(claim, &article)
+        {
+            self.claim = Some(claim);
+        }
+        if self.yenc_name.is_none() {
+            self.yenc_name = article.begin.name.clone().filter(|n| !n.trim().is_empty());
+        }
+        self.failed.remove(&segment);
+        self.articles.insert(segment, article);
+    }
+
+    /// A claimed size fits when every article but the last is one part long.
+    fn plausible(&self, claim: u64, article: &Article) -> bool {
+        let n = self.segments as u64;
+        match self.part {
+            _ if n == 1 => article.range.is_none_or(|(from, to)| from == 0 && to == claim) && article.size == claim,
+            Some(part) => claim > (n - 1) * part && claim <= n * part,
+            None => false,
+        }
+    }
+
+    /// The segment holding byte `at`: one in hand that covers it, else where the grid
+    /// puts it.
+    pub fn segment_at(&self, at: u64) -> u32 {
+        for (&segment, a) in &self.articles {
+            let (from, to) = a.range.unwrap_or((0, a.size));
+            if from <= at && at < to {
+                return segment;
+            }
+        }
+        let guess = match self.part {
+            Some(part) if part > 0 => (at / part).min(self.segments as u64 - 1) as u32,
+            _ => 0,
+        };
+        // A post whose parts aren't one length: step from the guess toward the byte.
+        let mut s = guess;
+        while let Some(a) = self.articles.get(&s) {
+            let (from, to) = a.range.unwrap_or((0, a.size));
+            if at < from && s > 0 {
+                s -= 1;
+            } else if at >= to && s + 1 < self.segments {
+                s += 1;
+            } else {
+                break;
+            }
+            if self.articles.get(&s).is_some_and(|b| b.range == a.range) {
+                break;
+            }
+        }
+        s
+    }
+
+    fn read(&self, file: u32, start: u64, len: u64) -> Result<Cow<'_, [u8]>, Stop> {
+        let end = match self.size() {
+            Some(size) => start.saturating_add(len).min(size),
+            None => start.saturating_add(len),
+        };
+        if start >= end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let mut parts: Vec<&[u8]> = Vec::new();
+        let mut at = start;
+        while at < end {
+            let segment = self.segment_at(at);
+            let need = Need {
+                file,
+                start: at,
+                len: end - at,
+            };
+            let Some(a) = self.articles.get(&segment) else {
+                return Err(match self.failed.get(&segment) {
+                    Some(_) => Stop::Missing(need),
+                    None => Stop::Need(need),
+                });
+            };
+            let from = a.range.map_or(0, |r| r.0);
+            let held = from + a.data.len() as u64;
+            if at < from || at >= held {
+                return Err(Stop::Need(need));
+            }
+            let to = end.min(held);
+            parts.push(&a.data[(at - from) as usize..(to - from) as usize]);
+            at = to;
+        }
+        Ok(match parts.as_slice() {
+            [one] => Cow::Borrowed(one),
+            many => Cow::Owned(many.concat()),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Store {
+    pub files: Vec<Posted>,
+}
+
+impl Store {
+    pub fn read_posted(&self, file: u32, start: u64, len: u64) -> Result<Cow<'_, [u8]>, Stop> {
+        self.files[file as usize].read(file, start, len)
+    }
+
+    pub fn read(&self, layout: &Layout, start: u64, len: u64, keys: &Keys) -> Result<Cow<'_, [u8]>, Stop> {
+        let size = layout.size();
+        let end = start.saturating_add(len).min(size);
+        if start >= end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        match layout {
+            Layout::Pieces(pieces) => {
+                let mut out: Vec<Cow<[u8]>> = Vec::new();
+                let mut base = 0;
+                for p in pieces {
+                    let p_end = base + p.len;
+                    if start < p_end && end > base {
+                        let from = start.max(base);
+                        let to = end.min(p_end);
+                        out.push(self.read_posted(p.file, p.offset + from - base, to - from)?);
+                    }
+                    base = p_end;
+                    if base >= end {
+                        break;
+                    }
+                }
+                Ok(join(out))
+            }
+            Layout::Slice(parent, pieces) => {
+                let mut out: Vec<Cow<[u8]>> = Vec::new();
+                let mut base = 0;
+                for p in pieces {
+                    let p_end = base + p.len;
+                    if start < p_end && end > base {
+                        let from = start.max(base);
+                        let to = end.min(p_end);
+                        out.push(self.read(parent, p.offset + from - base, to - from, keys)?);
+                    }
+                    base = p_end;
+                    if base >= end {
+                        break;
+                    }
+                }
+                Ok(join(out))
+            }
+            Layout::Decrypt(d) => self.read_decrypted(d, start, end - start, keys).map(Cow::Owned),
+        }
+    }
+
+    /// Plaintext from a CBC stream: each 16-byte block decrypts with the one before it as
+    /// its IV, so any range reads from one block earlier.
+    fn read_decrypted(&self, d: &Decrypt, start: u64, len: u64, keys: &Keys) -> Result<Vec<u8>, Stop> {
+        let (key, iv, skip): (Vec<u8>, [u8; 16], u64) = match &d.crypt {
+            Crypt::Rar5 { kdf_log2, salt, iv, check } => {
+                let k = keys.rar5(salt, *kdf_log2)?;
+                if check.is_some_and(|c| c != k.check) {
+                    return Err(Stop::BadPassword);
+                }
+                (k.key.to_vec(), *iv, 0)
+            }
+            Crypt::Rar4 { salt } => {
+                let (key, iv) = keys.rar4(salt)?;
+                (key.to_vec(), iv, 0)
+            }
+            Crypt::SevenZip { cycles, salt, iv, plain_offset } => (keys.sevenzip(salt, *cycles)?.to_vec(), *iv, *plain_offset),
+        };
+        let cipher_len = d.cipher.size();
+        let p0 = skip + start;
+        let p1 = skip + start + len;
+        let c0 = p0 / 16 * 16;
+        let c1 = p1.div_ceil(16) * 16;
+        if c1 > cipher_len {
+            return Err(Stop::Bad("encrypted file runs past its data"));
+        }
+        let (iv, from) = if c0 == 0 {
+            (iv, 0)
+        } else {
+            let prev = self.read(&d.cipher, c0 - 16, 16, keys)?;
+            (prev.as_ref().try_into().map_err(|_| Stop::Bad("short cipher block"))?, c0)
+        };
+        let mut bytes = self.read(&d.cipher, from, c1 - from, keys)?.into_owned();
+        decrypt_cbc(&key, &iv, &mut bytes);
+        Ok(bytes[(p0 - c0) as usize..(p1 - c0) as usize].to_vec())
+    }
+}
+
+fn join(parts: Vec<Cow<'_, [u8]>>) -> Cow<'_, [u8]> {
+    if parts.len() == 1 {
+        return parts.into_iter().next().expect("one part");
+    }
+    Cow::Owned(parts.iter().flat_map(|p| p.iter().copied()).collect())
+}
+
+/// A posted file as a source.
+pub(crate) struct PostedView<'a> {
+    pub store: &'a Store,
+    pub file: u32,
+}
+
+impl Source for PostedView<'_> {
+    fn size(&self) -> Option<u64> {
+        self.store.files[self.file as usize].size()
+    }
+
+    fn read(&self, start: u64, len: u64) -> Result<Cow<'_, [u8]>, Stop> {
+        self.store.read_posted(self.file, start, len)
+    }
+}
+
+/// A layout as a source.
+pub(crate) struct View<'a> {
+    pub store: &'a Store,
+    pub layout: &'a Layout,
+    pub keys: &'a Keys,
+}
+
+impl Source for View<'_> {
+    fn size(&self) -> Option<u64> {
+        Some(self.layout.size())
+    }
+
+    fn read(&self, start: u64, len: u64) -> Result<Cow<'_, [u8]>, Stop> {
+        self.store.read(self.layout, start, len, self.keys)
+    }
+}

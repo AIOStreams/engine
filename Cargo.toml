@@ -17,9 +17,13 @@ torrent-engine = { path = "crates/torrent-engine" }
 usenet = { path = "crates/usenet" }
 usenet-engine = { path = "crates/usenet-engine" }
 wireguard = { path = "crates/wireguard" }
+aes = "0.9"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hmac = "0.13"
 libc = "0.2"
 log = "0.4"
+lzma-rs = "0.3"
+md-5 = "0.11"
 memchr = "2"
 mio = { version = "1", features = ["net", "os-poll"] }
 if-addrs = "0.14"

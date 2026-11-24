@@ -356,3 +356,27 @@ fn complete_run(files: &[ScannedFile], group: &[usize]) -> Option<Vec<(usize, i6
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_of(segments: &str) -> String {
+        let doc = format!(
+            "<nzb><file subject=\"s\"><groups><group>g</group></groups><segments>{segments}</segments></file></nzb>"
+        );
+        Nzb::parse(doc.as_bytes()).unwrap().hash.to_string()
+    }
+
+    /// Stored rows are keyed by content hashes, so these must never change.
+    #[test]
+    fn content_hashes_never_change() {
+        let ascii = ["part2of3.abcdefgh@x", "part1of3.abcdefgh@x", "part10of3.zz@x", "part1of3.abcdefgh@x", "a@b", "part1of3.abcdefgi@x"];
+        let segments: String = ascii.iter().map(|id| format!("<segment>{id}</segment>")).collect();
+        assert_eq!(hash_of(&segments), "e4bdeb45ce66a56497e0cf53518ef4dfead32ce3");
+
+        // Ordered by UTF-16 units, bracketed through entities, trimmed of JavaScript's spaces.
+        let other = "<segment>&lt;\u{ff5e}@x&gt;</segment><segment>\u{1f600}@x</segment><segment>\u{e000}@x</segment><segment>z@x</segment><segment> \u{a0}pad@x\u{3000} </segment>";
+        assert_eq!(hash_of(other), "103541897a9f6434b152fbbca335abc357f97a2a");
+    }
+}
