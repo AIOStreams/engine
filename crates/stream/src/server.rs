@@ -152,6 +152,21 @@ pub struct Request {
 }
 
 impl Request {
+    /// A request read by another process, such as one whose socket it hands over.
+    pub fn new(method: &str, path: &str, headers: Vec<(String, String)>) -> Request {
+        let mut request = Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body: Vec::new(),
+            keep_alive: true,
+        };
+        if let Some(connection) = request.header("connection") {
+            request.keep_alive = !connection.eq_ignore_ascii_case("close");
+        }
+        request
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -170,6 +185,56 @@ fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) ->
         }
     }
     Ok(())
+}
+
+/// Answers `first`, a request another process read before handing its connection over,
+/// with `reply`; when that is a source, the requests after it on the connection for the
+/// same path too. Any other request closes the connection.
+pub fn serve_handed(mut conn: TcpStream, first: Request, reply: Reply) -> io::Result<()> {
+    conn.set_nodelay(true)?;
+    conn.set_read_timeout(Some(IDLE))?;
+    let source = match reply {
+        Reply::Source(source) => source,
+        Reply::Body {
+            status,
+            content_type,
+            body,
+        } => {
+            let length = body.len().to_string();
+            head(
+                &mut conn,
+                status,
+                false,
+                &[("Content-Type", content_type.into()), ("Content-Length", length)],
+            )?;
+            return conn.write_all(&body);
+        }
+    };
+    let mut input = BufReader::new(conn.try_clone()?);
+    let mut request = first;
+    let path = request.path.clone();
+    loop {
+        let keep = match request.method.as_str() {
+            "OPTIONS" => options(&mut conn, request.keep_alive)?,
+            _ => send(&mut conn, &request, &*source)?,
+        };
+        if !keep {
+            return Ok(());
+        }
+        match read_request(&mut input)? {
+            Some(next) if next.path == path => request = next,
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn options(conn: &mut TcpStream, keep: bool) -> io::Result<bool> {
+    status(
+        conn,
+        204,
+        keep,
+        &[("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())],
+    )
 }
 
 fn read_request(input: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
@@ -239,12 +304,7 @@ fn respond(
 ) -> io::Result<bool> {
     let keep = request.keep_alive;
     if request.method == "OPTIONS" {
-        return status(
-            conn,
-            204,
-            keep,
-            &[("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())],
-        );
+        return options(conn, keep);
     }
     let source = match (request.path.strip_prefix("/s/"), handler) {
         (Some(rest), _) => {
@@ -274,9 +334,15 @@ fn respond(
         },
         (None, None) => None,
     };
-    let Some(source) = source else {
-        return status(conn, 404, keep, &[]);
-    };
+    match source {
+        Some(source) => send(conn, request, &*source),
+        None => status(conn, 404, keep, &[]),
+    }
+}
+
+/// Answers a GET or HEAD for `source`'s bytes.
+fn send(conn: &mut TcpStream, request: &Request, source: &dyn Source) -> io::Result<bool> {
+    let keep = request.keep_alive;
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return status(conn, 405, keep, &[]);
     }
