@@ -80,6 +80,34 @@ impl Usenet {
                 self.configure(parse(&request.body)?)?;
                 Ok(json(200, &()))
             }
+            ("GET", ["stats"]) => {
+                let (engine, _) = self.engine()?;
+                let providers: Vec<Value> = engine
+                    .counters()
+                    .map_err(failure)?
+                    .into_iter()
+                    .map(|(id, c)| {
+                        json!({
+                            "id": id,
+                            "articles": c.articles,
+                            "bytes": c.bytes,
+                            "missing": c.missing,
+                            "undecodable": c.undecodable,
+                            "errors": c.errors,
+                        })
+                    })
+                    .collect();
+                let memory = engine.memory();
+                Ok(json(
+                    200,
+                    &json!({
+                        "memory": { "held": memory.held(), "budget": memory.budget() },
+                        "releases": self.releases.lock().unwrap().len(),
+                        "streams": self.streams.count(),
+                        "providers": providers,
+                    }),
+                ))
+            }
             ("POST", ["releases"]) => {
                 let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
                 let (hash, held) = self.add(&request.body, password)?;
@@ -115,6 +143,12 @@ impl Usenet {
                     Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
                 })?;
                 Ok(Reply::Source(shared))
+            }
+            ("POST", ["releases", hash, "files", selector, "warm"]) => {
+                let held = self.held(release_hash(hash)?)?;
+                let (_, layout, _) = held.file(&decode(selector, false))?;
+                held.release.warm(layout);
+                Ok(json(200, &()))
             }
             _ => Err(Failure(404, "no such endpoint".into())),
         }
@@ -218,11 +252,37 @@ impl Usenet {
         // Streams of the import with another password.
         self.streams.close(|(h, _)| *h == hash);
         self.releases.lock().unwrap().insert(hash, held.clone());
+        if let Some(layout) = held.best() {
+            held.release.warm(layout);
+        }
         Ok(held)
     }
 }
 
 impl Held {
+    /// The file a player will ask for when there is no choosing: the one playable file
+    /// that isn't dwarfed by it, as a sample is. A season pack's episode is warmed when its
+    /// stream is minted instead.
+    fn best(&self) -> Option<Layout> {
+        let files = &self.listing.files;
+        let plain = files
+            .iter()
+            .filter(|f| servable(f) && f.exact && f.kind.is_media() && f.kind.streamable)
+            .map(|f| (f.size, Some(Layout::posted(f.index, f.size))));
+        let inner = files
+            .iter()
+            .flat_map(|f| &f.inner)
+            .filter(|i| i.streamable() && i.kind.is_media())
+            .map(|i| (i.size, i.layout.clone()));
+        let playable: Vec<(u64, Option<Layout>)> = plain.chain(inner).collect();
+        let largest = playable.iter().map(|(size, _)| *size).max()?;
+        let mut rivals = playable.into_iter().filter(|(size, _)| size * 4 >= largest);
+        match (rivals.next(), rivals.next()) {
+            (Some((_, only)), None) => only,
+            _ => None,
+        }
+    }
+
     /// A posted file by its index, or a file inside an archive by its path.
     fn file(&self, selector: &str) -> Result<(String, Layout, Vec<Check>), Failure> {
         if let Ok(index) = selector.parse::<u32>()
