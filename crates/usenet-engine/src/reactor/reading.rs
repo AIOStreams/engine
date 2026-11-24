@@ -1,0 +1,152 @@
+//! Readers in the reactor: their reads answered, their fetches started and stopped,
+//! what they lose padded, and posted files sized.
+
+use super::*;
+
+/// A posted file's exact size, or `None` when no article shows it.
+pub(crate) type Sized = Result<Option<u64>, FetchError>;
+
+/// A fetch for a posted file's size.
+pub(super) struct Sizing {
+    pub(super) release: u64,
+    pub(super) part: Part,
+    pub(super) reply: SyncSender<Sized>,
+}
+
+/// A reader and the read it has yet to answer.
+pub(super) struct Open {
+    pub(super) release: u64,
+    pub(super) target: u64,
+    pub(super) reader: Reader,
+    pub(super) waiting: Option<Waiting>,
+}
+
+pub(super) struct Waiting {
+    pub(super) offset: u64,
+    pub(super) max: u64,
+    pub(super) reply: SyncSender<Answer>,
+}
+
+impl Reactor {
+    /// Pads or gives up on what a reader lost, answers its waiting read if it can, and
+    /// starts and stops its fetches.
+    pub(super) fn pump(&mut self, id: u64, now: Time) {
+        loop {
+            let Some(open) = self.readers.get_mut(&id) else { return };
+            let Some(release) = self.releases.get_mut(&open.release) else { return };
+            let damage = self.targets.get_mut(&open.target);
+            let mut padded = false;
+            if let Some(damage) = damage {
+                while let Some(lost) = open.reader.poll_lost() {
+                    padded |= judge(damage, &mut open.reader, release, &lost, &self.events);
+                }
+            }
+            if let Some(waiting) = open.waiting.take() {
+                match open.reader.read(waiting.offset, waiting.max, release.keys()) {
+                    Read::Pending => open.waiting = Some(waiting),
+                    read => {
+                        let padded = self.targets.get(&open.target).map(|d| d.padded().to_vec()).unwrap_or_default();
+                        let _ = waiting.reply.try_send(Answer { read, padded });
+                    }
+                }
+            }
+            while let Some(part) = open.reader.poll_cancel() {
+                if let Some(fetch) = self.parts.remove(&(id, part)) {
+                    self.reads.remove(&fetch);
+                    self.session.cancel(fetch);
+                }
+            }
+            for part in open.reader.poll_fetch() {
+                // Known missing: padded without asking the providers again.
+                if let Some(damage) = self.targets.get_mut(&open.target)
+                    && damage.known(part.file, part.segment)
+                    && let Some(lost) = open.reader.lost_at(part, Kind::Missing)
+                    && judge(damage, &mut open.reader, release, &lost, &self.events)
+                {
+                    padded = true;
+                    continue;
+                }
+                let fetch = self.session.fetch(request(release, part), now);
+                self.reads.insert(fetch, (id, part));
+                self.parts.insert((id, part), fetch);
+            }
+            if !padded || open.waiting.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Fetches the article of a posted file that may show its size: the first, whose
+    /// yEnc header states it, then the last, which ends there.
+    pub(super) fn size_from(&mut self, release: u64, part: Part, reply: SyncSender<Sized>, now: Time) {
+        let Some(r) = self.releases.get(&release) else { return };
+        let fetch = self.session.fetch(request(r, part), now);
+        self.sizings.insert(fetch, Sizing { release, part, reply });
+    }
+
+    pub(super) fn sized(&mut self, sizing: Sizing, result: Fetched, now: Time) {
+        let Some(release) = self.releases.get_mut(&sizing.release) else { return };
+        let article = match result {
+            Ok(article) => article,
+            Err(e) => {
+                let _ = sizing.reply.try_send(Err(e));
+                return;
+            }
+        };
+        release.learn(sizing.part, article);
+        let last = release.segments(sizing.part.file).saturating_sub(1);
+        match release.known_size(sizing.part.file) {
+            None if sizing.part.segment < last => {
+                let part = Part { segment: last, ..sizing.part };
+                self.size_from(sizing.release, part, sizing.reply, now);
+            }
+            size => {
+                let _ = sizing.reply.try_send(Ok(size));
+            }
+        }
+    }
+
+    pub(super) fn drop_reader(&mut self, id: u64) {
+        self.readers.remove(&id);
+        let fetches: Vec<(Part, FetchId)> = self.parts.iter().filter(|((r, _), _)| *r == id).map(|(&(_, p), &f)| (p, f)).collect();
+        for (part, fetch) in fetches {
+            self.parts.remove(&(id, part));
+            self.reads.remove(&fetch);
+            self.session.cancel(fetch);
+        }
+    }
+}
+
+/// Pads a lost article if the file can take it, and reports it; whether it was padded.
+pub(super) fn judge(damage: &mut Damage, reader: &mut Reader, release: &mut Release, lost: &Lost, events: &Sender<Event>) -> bool {
+    let decided = damage.decide(lost);
+    if decided.is_ok() {
+        reader.pad(lost);
+    }
+    if lost.kind == Kind::Missing && !release.holes.iter().any(|r| r.file == lost.file && lost.segment >= r.start && lost.segment < r.start + r.count) {
+        let mut runs = Runs::from(&release.holes);
+        runs.add(lost.file, lost.segment, 1);
+        release.holes = runs.runs().to_vec();
+    }
+    let _ = events.send(Event::Hole {
+        release: release.nzb.hash,
+        file: lost.file,
+        segment: lost.segment,
+        kind: lost.kind,
+        failed: decided.err(),
+    });
+    decided.is_ok()
+}
+
+pub(super) fn request(release: &Release, part: Part) -> Request {
+    let file = &release.nzb.files[part.file as usize];
+    let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
+    Request {
+        id: segment.id.to_string(),
+        part: segment.number,
+        bytes: segment.bytes,
+        priority: Priority::High,
+        release: Some(release.nzb.hash),
+        keep: None,
+    }
+}

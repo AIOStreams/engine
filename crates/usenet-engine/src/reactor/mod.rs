@@ -1,4 +1,12 @@
+mod audit;
+mod reading;
+
+pub(crate) use audit::Audited;
+pub(crate) use reading::Sized;
+
 use crate::disk::{Disk, Loaded, Job};
+use audit::Auditing;
+use reading::{Open, Sizing, Waiting, request};
 use mio::{Events, Poll, Token};
 use net::Sockets;
 use std::collections::HashMap;
@@ -74,42 +82,6 @@ pub(crate) enum Command {
     Stop,
 }
 
-/// What a census reads its articles' ids from.
-pub(crate) enum Audited {
-    Nzb(Box<Nzb>),
-    Release(u64),
-}
-
-/// A census the reactor drives.
-struct Auditing {
-    census: Census,
-    of: Audited,
-    priority: Priority,
-    probes: HashMap<FetchId, u64>,
-    /// Told, with an error, if the post looks dead.
-    dead: Option<Reply>,
-    /// The files it is judged for: each one's selector and the posted files it reads.
-    targets: Vec<(String, Vec<u32>)>,
-}
-
-/// A posted file's exact size, or `None` when no article shows it.
-pub(crate) type Sized = Result<Option<u64>, FetchError>;
-
-/// A fetch for a posted file's size.
-struct Sizing {
-    release: u64,
-    part: Part,
-    reply: SyncSender<Sized>,
-}
-
-/// A reader and the read it has yet to answer.
-struct Open {
-    release: u64,
-    target: u64,
-    reader: Reader,
-    waiting: Option<Waiting>,
-}
-
 /// What the engine reports as it goes.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -126,12 +98,6 @@ pub enum Event {
     Census { id: u64, release: ContentHash, snapshot: Snapshot, judgement: Judgement },
     /// An article a player read decoded to all zeros.
     Zeroed { release: ContentHash, file: u32, segment: u32 },
-}
-
-struct Waiting {
-    offset: u64,
-    max: u64,
-    reply: SyncSender<Answer>,
 }
 
 /// A read's answer, with the file's padded ranges as they stand.
@@ -438,178 +404,6 @@ impl Reactor {
         any
     }
 
-    /// Sends what each census asks, and reports those that are done; whether it asked any.
-    fn audit(&mut self, now: Time) -> bool {
-        let mut asked = false;
-        let mut done = Vec::new();
-        for (&id, a) in &mut self.censuses {
-            let nzb = match &a.of {
-                Audited::Nzb(nzb) => &**nzb,
-                Audited::Release(r) => match self.releases.get(r) {
-                    Some(r) => &r.nzb,
-                    None => {
-                        done.push(id);
-                        continue;
-                    }
-                },
-            };
-            for probe in a.census.poll(&mut self.trust) {
-                let file = &nzb.files[probe.file as usize];
-                let segment = nzb.segments.get(file.segments.start + probe.segment as usize);
-                let fetch = self.session.probe(segment.id.to_string(), segment.number, probe.ask, probe.providers, a.priority, now);
-                a.probes.insert(fetch, probe.tag);
-                self.census_of.insert(fetch, id);
-                asked = true;
-            }
-            if a.census.dead()
-                && let Some(reply) = a.dead.take()
-            {
-                reply.send(Err(FetchError::Missing { everywhere: true }));
-            }
-            if a.census.finished() {
-                done.push(id);
-            }
-        }
-        for id in done {
-            let Some(a) = self.censuses.remove(&id) else { continue };
-            for fetch in a.probes.keys() {
-                self.census_of.remove(fetch);
-                self.session.cancel(*fetch);
-            }
-            let nzb = match &a.of {
-                Audited::Nzb(nzb) => Some(&**nzb),
-                Audited::Release(r) => self.releases.get(r).map(|r| &r.nzb),
-            };
-            if let Some(nzb) = nzb {
-                let snapshot = a.census.snapshot();
-                let judgement = census::judge(&snapshot, a.census.sampling(), &a.targets, nzb);
-                let _ = self.events.send(Event::Census { id, release: nzb.hash, snapshot, judgement });
-            }
-        }
-        asked
-    }
-
-    /// Pads or gives up on what a reader lost, answers its waiting read if it can, and
-    /// starts and stops its fetches.
-    fn pump(&mut self, id: u64, now: Time) {
-        loop {
-            let Some(open) = self.readers.get_mut(&id) else { return };
-            let Some(release) = self.releases.get_mut(&open.release) else { return };
-            let damage = self.targets.get_mut(&open.target);
-            let mut padded = false;
-            if let Some(damage) = damage {
-                while let Some(lost) = open.reader.poll_lost() {
-                    padded |= judge(damage, &mut open.reader, release, &lost, &self.events);
-                }
-            }
-            if let Some(waiting) = open.waiting.take() {
-                match open.reader.read(waiting.offset, waiting.max, release.keys()) {
-                    Read::Pending => open.waiting = Some(waiting),
-                    read => {
-                        let padded = self.targets.get(&open.target).map(|d| d.padded().to_vec()).unwrap_or_default();
-                        let _ = waiting.reply.try_send(Answer { read, padded });
-                    }
-                }
-            }
-            while let Some(part) = open.reader.poll_cancel() {
-                if let Some(fetch) = self.parts.remove(&(id, part)) {
-                    self.reads.remove(&fetch);
-                    self.session.cancel(fetch);
-                }
-            }
-            for part in open.reader.poll_fetch() {
-                // Known missing: padded without asking the providers again.
-                if let Some(damage) = self.targets.get_mut(&open.target)
-                    && damage.known(part.file, part.segment)
-                    && let Some(lost) = open.reader.lost_at(part, Kind::Missing)
-                    && judge(damage, &mut open.reader, release, &lost, &self.events)
-                {
-                    padded = true;
-                    continue;
-                }
-                let fetch = self.session.fetch(request(release, part), now);
-                self.reads.insert(fetch, (id, part));
-                self.parts.insert((id, part), fetch);
-            }
-            if !padded || open.waiting.is_none() {
-                return;
-            }
-        }
-    }
-
-    /// Fetches the article of a posted file that may show its size: the first, whose
-    /// yEnc header states it, then the last, which ends there.
-    fn size_from(&mut self, release: u64, part: Part, reply: SyncSender<Sized>, now: Time) {
-        let Some(r) = self.releases.get(&release) else { return };
-        let fetch = self.session.fetch(request(r, part), now);
-        self.sizings.insert(fetch, Sizing { release, part, reply });
-    }
-
-    fn sized(&mut self, sizing: Sizing, result: Fetched, now: Time) {
-        let Some(release) = self.releases.get_mut(&sizing.release) else { return };
-        let article = match result {
-            Ok(article) => article,
-            Err(e) => {
-                let _ = sizing.reply.try_send(Err(e));
-                return;
-            }
-        };
-        release.learn(sizing.part, article);
-        let last = release.segments(sizing.part.file).saturating_sub(1);
-        match release.known_size(sizing.part.file) {
-            None if sizing.part.segment < last => {
-                let part = Part { segment: last, ..sizing.part };
-                self.size_from(sizing.release, part, sizing.reply, now);
-            }
-            size => {
-                let _ = sizing.reply.try_send(Ok(size));
-            }
-        }
-    }
-
-    fn drop_reader(&mut self, id: u64) {
-        self.readers.remove(&id);
-        let fetches: Vec<(Part, FetchId)> = self.parts.iter().filter(|((r, _), _)| *r == id).map(|(&(_, p), &f)| (p, f)).collect();
-        for (part, fetch) in fetches {
-            self.parts.remove(&(id, part));
-            self.reads.remove(&fetch);
-            self.session.cancel(fetch);
-        }
-    }
-}
-
-/// Pads a lost article if the file can take it, and reports it; whether it was padded.
-fn judge(damage: &mut Damage, reader: &mut Reader, release: &mut Release, lost: &Lost, events: &Sender<Event>) -> bool {
-    let decided = damage.decide(lost);
-    if decided.is_ok() {
-        reader.pad(lost);
-    }
-    if lost.kind == Kind::Missing && !release.holes.iter().any(|r| r.file == lost.file && lost.segment >= r.start && lost.segment < r.start + r.count) {
-        let mut runs = Runs::from(&release.holes);
-        runs.add(lost.file, lost.segment, 1);
-        release.holes = runs.runs().to_vec();
-    }
-    let _ = events.send(Event::Hole {
-        release: release.nzb.hash,
-        file: lost.file,
-        segment: lost.segment,
-        kind: lost.kind,
-        failed: decided.err(),
-    });
-    decided.is_ok()
-}
-
-fn request(release: &Release, part: Part) -> Request {
-    let file = &release.nzb.files[part.file as usize];
-    let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
-    Request {
-        id: segment.id.to_string(),
-        part: segment.number,
-        bytes: segment.bytes,
-        priority: Priority::High,
-        release: Some(release.nzb.hash),
-        keep: None,
-    }
 }
 
 impl net::Handler for Core<'_> {
