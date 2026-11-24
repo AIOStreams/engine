@@ -197,10 +197,32 @@ impl Torrent {
             self.hash
         );
         self.cached.doubted.remove(&piece);
-        self.store.insert(piece, buf);
+        if self.wanted(piece) {
+            self.store.insert(piece, buf);
+            self.serve_all(ctx);
+        } else if let Some(pieces) = self.pieces.as_mut() {
+            pieces.recycle(buf);
+        }
         self.on_verified(piece, ctx);
-        self.serve_all(ctx);
         self.recheck_kept(ctx);
+    }
+
+    /// Whether a reader waits in the piece or a peer asked for some of it: what a piece
+    /// checked in the background is kept in memory for.
+    fn wanted(&self, piece: u32) -> bool {
+        let Some(meta) = self.meta.as_ref() else {
+            return false;
+        };
+        let start = meta.piece_offset(piece);
+        let end = start + meta.piece_size(piece) as u64;
+        let read = self
+            .waiters
+            .iter()
+            .any(|w| w.at.is_some_and(|at| (start..end).contains(&at)));
+        read || self
+            .peers
+            .values()
+            .any(|p| p.asked.iter().any(|b| b.piece == piece))
     }
 
     /// Hashes the doubted pieces of kept files in the background, a few at a time.
