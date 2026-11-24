@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/host", "crates/net", "crates/nntp-server", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim", "crates/usenet", "crates/wireguard"]
+members = ["crates/engine", "crates/host", "crates/net", "crates/nntp-server", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim", "crates/usenet", "crates/usenet-engine", "crates/wireguard"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ stream = { path = "crates/stream" }
 torrent = { path = "crates/torrent" }
 torrent-engine = { path = "crates/torrent-engine" }
 usenet = { path = "crates/usenet" }
+usenet-engine = { path = "crates/usenet-engine" }
 wireguard = { path = "crates/wireguard" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"

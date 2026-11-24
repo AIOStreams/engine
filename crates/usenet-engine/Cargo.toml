@@ -1,0 +1,17 @@
+[package]
+name = "usenet-engine"
+description = "Runs the usenet session on native sockets and threads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+mio.workspace = true
+net.workspace = true
+usenet.workspace = true
+
+[dev-dependencies]
+nntp-server = { path = "../nntp-server" }

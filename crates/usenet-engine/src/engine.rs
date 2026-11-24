@@ -1,0 +1,184 @@
+use crate::Error;
+use crate::disk::Disk;
+use crate::reactor::{Command, Reactor, WAKER};
+use mio::{Poll, Waker};
+use net::{Route, Sockets};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use usenet::Time;
+use usenet::article::Article;
+use usenet::fetch::{self, ProviderConfig, Request, Session};
+use usenet::memory::Memory;
+
+pub(crate) struct Shared {
+    commands: Sender<Command>,
+    waker: Arc<Waker>,
+    tickets: AtomicU64,
+}
+
+impl Shared {
+    pub fn send(&self, command: Command) -> bool {
+        self.commands.send(command).is_ok() && self.waker.wake().is_ok()
+    }
+}
+
+/// What a host sets up around the engine.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub fetch: fetch::Options,
+    /// Bytes for articles in flight and in memory.
+    pub memory: usize,
+    /// How traffic leaves; straight out when not given.
+    pub route: Option<Arc<Route>>,
+    /// The folder for `fetch.disk_cache` bytes of articles; without it, none are kept.
+    pub cache: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            fetch: fetch::Options::default(),
+            memory: 256 << 20,
+            route: None,
+            cache: None,
+        }
+    }
+}
+
+/// Articles from usenet providers: one reactor thread drives every connection.
+pub struct Engine {
+    shared: Arc<Shared>,
+    memory: Memory,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Engine {
+    pub fn start(providers: Vec<ProviderConfig>, mut options: Options) -> io::Result<Engine> {
+        let route = options.route.unwrap_or_else(|| Arc::new(Route::direct()));
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
+        let sockets = Sockets::new(poll.registry(), route.clone(), waker.clone(), route.has_v6())?;
+        let memory = Memory::new(options.memory);
+        let woken = waker.clone();
+        memory.on_release(Arc::new(move || {
+            let _ = woken.wake();
+        }));
+        let (done_tx, done) = channel();
+        let (disk, held) = match options.cache.filter(|_| options.fetch.disk_cache > 0) {
+            Some(dir) => {
+                let (disk, held) = Disk::start(dir, memory.clone(), done_tx, waker.clone())?;
+                (Some(disk), held)
+            }
+            None => {
+                options.fetch.disk_cache = 0;
+                (None, Vec::new())
+            }
+        };
+        let mut session = Session::new(providers, options.fetch, memory.clone(), Time::ZERO);
+        session.restore_disk(held);
+        let (commands, command_rx) = channel();
+        let reactor = Reactor::new(poll, session, sockets, command_rx, disk, done);
+        let thread = thread::Builder::new()
+            .name("usenet-reactor".into())
+            .spawn(move || reactor.run())?;
+        Ok(Engine {
+            shared: Arc::new(Shared {
+                commands,
+                waker,
+                tickets: AtomicU64::new(0),
+            }),
+            memory,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// Starts fetching an article; dropping what comes back cancels it.
+    pub fn fetch(&self, request: Request) -> Fetching {
+        let ticket = self.shared.tickets.fetch_add(1, Ordering::Relaxed);
+        let (reply, result) = sync_channel(1);
+        let sent = self.shared.send(Command::Fetch {
+            ticket,
+            request,
+            reply,
+        });
+        Fetching {
+            shared: self.shared.clone(),
+            ticket,
+            result,
+            settled: !sent,
+        }
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    pub fn counters(&self) -> Result<Vec<(String, fetch::Counters)>, Error> {
+        let (tx, rx) = sync_channel(1);
+        let call = Box::new(move |session: &mut Session| {
+            let counters = session.providers().map(|(c, n)| (c.id.clone(), n)).collect();
+            let _ = tx.send(counters);
+        });
+        if !self.shared.send(Command::Call(call)) {
+            return Err(Error::Stopped);
+        }
+        rx.recv().map_err(|_| Error::Stopped)
+    }
+
+    /// Drops the articles in memory no one holds and gives their memory back.
+    pub fn trim(&self) {
+        let memory = self.memory.clone();
+        self.shared.send(Command::Call(Box::new(move |session: &mut Session| {
+            session.drop_cached();
+            memory.trim();
+        })));
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.send(Command::Stop);
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub struct Fetching {
+    shared: Arc<Shared>,
+    ticket: u64,
+    result: Receiver<Result<Arc<Article>, fetch::FetchError>>,
+    settled: bool,
+}
+
+impl Fetching {
+    pub fn wait(&mut self, timeout: Duration) -> Result<Arc<Article>, Error> {
+        if self.settled {
+            return Err(Error::Stopped);
+        }
+        match self.result.recv_timeout(timeout) {
+            Ok(result) => {
+                self.settled = true;
+                result.map_err(Error::Fetch)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(Error::TimedOut),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.settled = true;
+                Err(Error::Stopped)
+            }
+        }
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.shared.send(Command::Cancel(self.ticket));
+        }
+    }
+}
