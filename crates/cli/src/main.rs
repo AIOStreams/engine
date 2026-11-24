@@ -8,16 +8,17 @@ mod stream;
 mod usage;
 
 use aiostreams_torrent_engine::torrent::{Config, Profile, Source};
-use aiostreams_torrent_engine::{Bind, Engine, Options, Proxy};
+use aiostreams_torrent_engine::{Bind, Engine, Options, Proxy, load_blocklist};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The engine every command runs, set up from the environment: `TORRENT_STATE`,
 /// `TORRENT_CACHE`, `TORRENT_DISK`, `TORRENT_MEMORY`, `TORRENT_UPLOAD` (a size a second, or `unlimited`),
 /// `TORRENT_SEED_RATIO`, `TORRENT_SEED_TIME` (seconds), `TORRENT_SEED_CACHED=1`,
-/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND`
-/// and `TORRENT_PROXY`.
+/// `TORRENT_ENCRYPT`, `TORRENT_LISTEN`, `TORRENT_UTP`, `TORRENT_MAP_PORT=1`, `TORRENT_BIND`,
+/// `TORRENT_PROXY` and `TORRENT_BLOCKLIST` (a file or address).
 fn start_engine(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<Engine> {
     let options = Options {
         downloads,
@@ -60,6 +61,15 @@ fn start_engine(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result
         .ok()
         .and_then(|p| p.parse().ok());
     config.utp_only = std::env::var("TORRENT_UTP").is_ok_and(|v| v == "only");
+    if let Ok(from) = std::env::var("TORRENT_BLOCKLIST") {
+        match load_blocklist(&from) {
+            Ok(list) => {
+                log::info!("blocklist of {} ranges", list.len());
+                config.blocklist = Some(Arc::new(list));
+            }
+            Err(e) => log::warn!("blocklist not loaded from {from}: {e}"),
+        }
+    }
     Engine::start_with(config, options)
 }
 

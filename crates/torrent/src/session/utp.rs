@@ -13,6 +13,7 @@ impl Session {
             && (self.config.listen.is_some()
                 || self.torrents.values().any(|t| t.expects(from, now)))
             && self.online
+            && !self.config.blocks(from)
         {
             let conn = ConnId(self.out.id());
             self.utp

@@ -1,3 +1,4 @@
+mod blocklist;
 mod disk;
 mod dns;
 mod engine;
@@ -13,6 +14,7 @@ mod workers;
 
 pub use aiostreams_stream::Stats;
 pub use aiostreams_torrent as torrent;
+pub use blocklist::load_blocklist;
 pub use engine::{Engine, Options, Scrape};
 pub use net::Bind;
 pub use socks::Proxy;

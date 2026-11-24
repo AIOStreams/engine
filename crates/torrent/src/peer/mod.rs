@@ -1,6 +1,8 @@
+mod blocklist;
 mod book;
 mod rate;
 
+pub use blocklist::Blocklist;
 pub(crate) use book::{Origin, PeerBook};
 pub(crate) use rate::Rate;
 

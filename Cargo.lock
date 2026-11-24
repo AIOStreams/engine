@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "aiostreams-stream",
  "aiostreams-torrent",
+ "flate2",
  "if-addrs",
  "libc",
  "log",

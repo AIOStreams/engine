@@ -25,6 +25,7 @@ pub use discovery::tracker::Counts;
 pub use error::Error;
 pub use id::{ConnId, ReaderId, StreamId};
 pub use metainfo::{File, FileChoice, InfoHash, Magnet, Metainfo, Source};
+pub use peer::Blocklist;
 pub use session::Session;
 pub use store::Chunk;
 pub use swarm::demand::StreamOptions;

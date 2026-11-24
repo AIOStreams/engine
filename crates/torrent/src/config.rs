@@ -1,3 +1,5 @@
+use crate::peer::Blocklist;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The kind of device the engine runs on; sets every default below.
@@ -64,6 +66,16 @@ pub struct Config {
     /// Torrents not kept with pieces in the disk cache keep seeding without a stream,
     /// rather than parking, while `max_active` allows.
     pub seed_cached: bool,
+    /// Peers at these addresses are neither dialled nor accepted.
+    pub blocklist: Option<Arc<Blocklist>>,
+}
+
+impl Config {
+    pub fn blocks(&self, addr: std::net::SocketAddr) -> bool {
+        self.blocklist
+            .as_ref()
+            .is_some_and(|b| b.contains(addr.ip()))
+    }
 }
 
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -136,6 +148,7 @@ impl Config {
             seed_ratio: 0.0,
             seed_time: Duration::ZERO,
             seed_cached: false,
+            blocklist: None,
         }
     }
 }

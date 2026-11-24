@@ -13,6 +13,7 @@ publish = false
 aiostreams-stream = { path = "crates/stream" }
 aiostreams-torrent = { path = "crates/torrent" }
 aiostreams-torrent-engine = { path = "crates/engine" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 log = "0.4"
 mio = { version = "1", features = ["net", "os-poll"] }

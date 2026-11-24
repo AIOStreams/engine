@@ -104,6 +104,11 @@ impl Incoming {
 }
 
 impl Session {
+    /// Whether a peer may connect from `addr`; the host closes the connection otherwise.
+    pub fn admits(&self, addr: SocketAddr) -> bool {
+        !self.config.blocks(addr)
+    }
+
     /// A peer connected to us; its first bytes say which torrent it wants.
     pub fn accepted(&mut self, addr: SocketAddr, now: Time) -> ConnId {
         let conn = ConnId(self.out.id());

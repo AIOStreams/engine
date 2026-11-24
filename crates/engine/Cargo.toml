@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 aiostreams-stream.workspace = true
 aiostreams-torrent.workspace = true
+flate2.workspace = true
 if-addrs.workspace = true
 log.workspace = true
 mio.workspace = true

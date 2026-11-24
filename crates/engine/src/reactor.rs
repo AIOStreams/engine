@@ -626,6 +626,9 @@ impl Reactor {
                     return;
                 }
             };
+            if !self.session.admits(addr) {
+                continue;
+            }
             let conn = self.session.accepted(addr, now);
             let token = Token(self.next_token);
             self.next_token += 1;

@@ -204,7 +204,7 @@ impl Torrent {
                 });
             }
         }
-        for addr in source.peers {
+        for addr in source.peers.into_iter().filter(|a| !config.blocks(*a)) {
             self.book.add(addr, Origin::Hint, false);
         }
         if self.meta.is_none()
@@ -403,7 +403,7 @@ impl Torrent {
         ctx: &mut Ctx,
     ) {
         for addr in addrs {
-            if addr.is_ipv6() && !ctx.config.ipv6 {
+            if (addr.is_ipv6() && !ctx.config.ipv6) || ctx.config.blocks(addr) {
                 continue;
             }
             self.book.add(addr, origin, false);
