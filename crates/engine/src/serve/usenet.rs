@@ -6,22 +6,37 @@ use super::streams::Streams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
 use std::time::Duration;
 use stream::{Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
+use usenet_engine::usenet::holes::{Kind, Runs, Verdict};
 use usenet_engine::usenet::import::{Listed, Listing};
 use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
 use usenet_engine::usenet::read::Check;
-use usenet_engine::{Added, Engine, Error, Opened, WINDOW};
+use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
 #[derive(Default)]
 pub struct Usenet {
     running: Mutex<Option<Running>>,
     releases: Mutex<HashMap<ContentHash, Arc<Held>>>,
     pub streams: Streams<(ContentHash, String)>,
+    health: Arc<Mutex<HashMap<ContentHash, Health>>>,
+}
+
+/// What playing a release has found missing.
+#[derive(Default)]
+struct Health {
+    verdict: Option<Verdict>,
+    why: Option<&'static str>,
+    /// Articles gone on every provider, kept with the release.
+    missing: Runs,
+    /// Articles lost another way, which a later provider may have.
+    lost: u32,
 }
 
 struct Running {
@@ -111,15 +126,16 @@ impl Usenet {
             ("POST", ["releases"]) => {
                 let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
                 let (hash, held) = self.add(&request.body, password)?;
-                Ok(json(200, &describe(hash, &held)))
+                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
             }
             ("GET", ["releases", hash]) => {
                 let hash = release_hash(hash)?;
                 let held = self.held(hash)?;
-                Ok(json(200, &describe(hash, &held)))
+                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
             }
             ("DELETE", ["releases", hash]) => {
                 let hash = release_hash(hash)?;
+                self.health.lock().unwrap().remove(&hash);
                 self.streams.close(|(h, _)| *h == hash);
                 self.releases.lock().unwrap().remove(&hash);
                 if let Ok((engine, _)) = self.engine() {
@@ -198,11 +214,17 @@ impl Usenet {
         if let Some(memory) = config.memory {
             options.memory = memory;
         }
-        let engine = Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?;
-        *running = Some(Running {
-            engine: Arc::new(engine),
-            config,
-        });
+        let engine = Arc::new(Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?);
+        if let Some(events) = engine.take_events() {
+            let (health, engine) = (self.health.clone(), Arc::downgrade(&engine));
+            let watching = thread::Builder::new()
+                .name("usenet-events".into())
+                .spawn(move || watch(events, &health, &engine));
+            if let Err(e) = watching {
+                log::warn!("no thread for the usenet engine's events: {e}");
+            }
+        }
+        *running = Some(Running { engine, config });
         Ok(())
     }
 
@@ -236,6 +258,7 @@ impl Usenet {
 
     fn hold(&self, engine: &Arc<Engine>, added: Added, window: u32) -> Result<Arc<Held>, Failure> {
         let hash = added.hash;
+        self.health.lock().unwrap().entry(hash).or_default().missing = Runs::from(&added.release.holes);
         let held = Arc::new(Held {
             password: added.release.keys().password().map(str::to_string),
             listing: added.listing,
@@ -311,12 +334,39 @@ impl Held {
     }
 }
 
+/// Gathers what the engine reports about each release, keeping missing articles with it.
+fn watch(events: Receiver<Event>, health: &Mutex<HashMap<ContentHash, Health>>, engine: &Weak<Engine>) {
+    for event in events {
+        let Event::Hole { release, file, segment, kind, failed } = event;
+        let mut all = health.lock().unwrap();
+        let h = all.entry(release).or_default();
+        h.verdict = match failed {
+            Some(_) => Some(Verdict::Failed),
+            None => h.verdict.or(Some(Verdict::Degraded)),
+        };
+        h.why = h.why.or(failed);
+        if kind != Kind::Missing {
+            h.lost += 1;
+            continue;
+        }
+        let before = h.missing.total();
+        h.missing.add(file, segment, 1);
+        if h.missing.total() != before {
+            let runs = h.missing.runs().to_vec();
+            drop(all);
+            if let Some(engine) = engine.upgrade() {
+                engine.keep_holes(release, &runs);
+            }
+        }
+    }
+}
+
 /// A posted file served as it is: not an archive's.
 fn servable(f: &Listed) -> bool {
     f.inner.is_empty() && f.error.is_none()
 }
 
-fn describe(hash: ContentHash, held: &Held) -> Value {
+fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) -> Value {
     let listing = &held.listing;
     let files: Vec<Value> = listing
         .files
@@ -349,6 +399,14 @@ fn describe(hash: ContentHash, held: &Held) -> Value {
             })
         })
         .collect();
+    let damage = health.map(|h| {
+        json!({
+            "verdict": h.verdict,
+            "why": h.why,
+            "holes": h.missing.runs().iter().map(|r| [r.file, r.start, r.count]).collect::<Vec<_>>(),
+            "lost": h.lost,
+        })
+    });
     json!({
         "hash": hash.to_string(),
         "importMs": held.took.as_millis() as u64,
@@ -356,6 +414,7 @@ fn describe(hash: ContentHash, held: &Held) -> Value {
         "streamable": listing.streamable,
         "dead": listing.dead,
         "unavailable": listing.unavailable,
+        "damage": damage,
         "files": files,
     })
 }
