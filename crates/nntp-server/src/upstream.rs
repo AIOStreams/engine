@@ -21,7 +21,7 @@ struct Pool {
     open: usize,
 }
 
-struct Conn(BufReader<Stream>);
+pub struct Conn(BufReader<Stream>);
 
 impl Upstream {
     /// `PREFIX_HOST`, `_PORT`, `_TLS`, `_USER`, `_PASS` and `_CONNS`.
@@ -104,7 +104,7 @@ impl Upstream {
         }
     }
 
-    fn dial(&self) -> io::Result<Conn> {
+    pub fn dial(&self) -> io::Result<Conn> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut conn = Conn(BufReader::new(Stream::connect(tcp, &self.host, self.tls)?));
@@ -129,7 +129,7 @@ impl Upstream {
 }
 
 impl Conn {
-    fn command(&mut self, line: &str) -> io::Result<String> {
+    pub fn command(&mut self, line: &str) -> io::Result<String> {
         let stream = self.0.get_mut();
         stream.write_all(line.as_bytes())?;
         stream.write_all(b"\r\n")?;
@@ -146,7 +146,7 @@ impl Conn {
     }
 
     /// Lines up to the closing `.`, kept dot-stuffed with their CRLFs.
-    fn read_body(&mut self) -> io::Result<Vec<u8>> {
+    pub fn read_body(&mut self) -> io::Result<Vec<u8>> {
         let mut body = Vec::with_capacity(1 << 20);
         let mut line = Vec::with_capacity(256);
         loop {

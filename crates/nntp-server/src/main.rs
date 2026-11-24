@@ -1,9 +1,11 @@
 //! `nntp-server serve`: answers NNTP from a store of article bodies, optionally filling it
 //! from a real provider, with the latency, bandwidth, limits and faults a test asks for.
 //! `nntp-server post`: yEnc-encodes local files into that store and writes their NZB.
+//! `nntp-server probe`: measures a real provider, to shape a replay like it.
 
 mod faults;
 mod post;
+mod probe;
 mod serve;
 mod shaper;
 mod store;
@@ -22,7 +24,8 @@ const USAGE: &str = "usage:
       [--stall <fraction> --stall-ms <ms>] [--drop <fraction>]
       [--upstream-env <PREFIX>]   record misses from the provider in PREFIX_HOST, _PORT,
                                   _TLS, _USER, _PASS and _CONNS
-  nntp-server post <file>... --store <dir> --nzb <out.nzb> [--part <size>] [--group <name>]";
+  nntp-server post <file>... --store <dir> --nzb <out.nzb> [--part <size>] [--group <name>]
+  nntp-server probe --upstream-env <PREFIX> --nzb <file.nzb> [--conns 20] [--seconds 20]";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -31,6 +34,7 @@ fn main() -> ExitCode {
     let result = match command.as_deref() {
         Some("serve") => Args::parse(&rest).and_then(|a| serve::run(&a)),
         Some("post") => Args::parse(&rest).and_then(|a| post::run(&a)),
+        Some("probe") => Args::parse(&rest).and_then(|a| probe::run(&a)),
         _ => Err(USAGE.into()),
     };
     match result {
