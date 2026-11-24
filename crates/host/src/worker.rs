@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,10 +19,18 @@ const STATS_EVERY: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(600);
 const SCRAPE_WITHIN: Duration = Duration::from_secs(5);
 
+pub(crate) type Answer = SyncSender<Result<String, String>>;
+
 pub(crate) enum Input {
     Request(Request),
     Event(Event),
     Emit(Message),
+    Hold {
+        key: String,
+        torrent: TorrentSource,
+        answer: Answer,
+    },
+    Release(String),
     Quit,
 }
 
@@ -53,6 +61,14 @@ struct Running {
     events: JoinHandle<()>,
 }
 
+/// Who opened a stream: the page, under its id, or the app itself under a key, which a
+/// page loading again doesn't close.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Owner {
+    Page(String),
+    App(String),
+}
+
 struct Open {
     hash: InfoHash,
     stream: Arc<Stream>,
@@ -60,6 +76,8 @@ struct Open {
     readable: bool,
     ready: bool,
     stats: bool,
+    /// Where the app waits for the address.
+    answer: Option<Answer>,
 }
 
 struct Worker {
@@ -69,8 +87,7 @@ struct Worker {
     /// The app's, once it sends them.
     settings: Option<Settings>,
     running: Option<Running>,
-    /// By the page's id.
-    streams: HashMap<String, Open>,
+    streams: HashMap<Owner, Open>,
     idle_since: Option<Instant>,
     inputs: Sender<Input>,
 }
@@ -88,6 +105,22 @@ impl Worker {
                 Ok(Input::Request(request)) => self.request(request),
                 Ok(Input::Event(event)) => self.event(event),
                 Ok(Input::Emit(message)) => (self.emit)(message),
+                Ok(Input::Hold {
+                    key,
+                    torrent,
+                    answer,
+                }) => {
+                    let options = StreamOptions {
+                        bitrate: None,
+                        verified_only: true,
+                    };
+                    if let Err(reason) = self.open(Owner::App(key.clone()), torrent, options) {
+                        let _ = answer.send(Err(reason));
+                    } else if let Some(open) = self.streams.get_mut(&Owner::App(key)) {
+                        open.answer = Some(answer);
+                    }
+                }
+                Ok(Input::Release(key)) => self.close(&Owner::App(key)),
                 Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return self.stop(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -109,16 +142,29 @@ impl Worker {
                 id,
                 torrent,
                 bitrate,
-            } => self.open(id, torrent, bitrate),
-            Request::StreamClose { id: Some(id) } => self.close(&id),
+            } => {
+                let options = StreamOptions {
+                    bitrate,
+                    verified_only: false,
+                };
+                if let Err(reason) = self.open(Owner::Page(id.clone()), torrent, options) {
+                    (self.emit)(Message::StreamFailed { id, reason });
+                }
+            }
+            Request::StreamClose { id: Some(id) } => self.close(&Owner::Page(id)),
             Request::StreamClose { id: None } => {
-                let ids: Vec<String> = self.streams.keys().cloned().collect();
-                for id in ids {
-                    self.close(&id);
+                let pages: Vec<Owner> = self
+                    .streams
+                    .keys()
+                    .filter(|o| matches!(o, Owner::Page(_)))
+                    .cloned()
+                    .collect();
+                for owner in pages {
+                    self.close(&owner);
                 }
             }
             Request::StreamStats { id, on } => {
-                if let Some(open) = self.streams.get_mut(&id) {
+                if let Some(open) = self.streams.get_mut(&Owner::Page(id)) {
                     open.stats = on;
                 }
             }
@@ -148,51 +194,47 @@ impl Worker {
         }
     }
 
-    fn open(&mut self, id: String, torrent: TorrentSource, bitrate: Option<u64>) {
-        self.streams.remove(&id);
-        let opened = self.engine().and_then(|engine| {
-            let source = Source::parse(&torrent.info_hash)
-                .map_err(|e| e.to_string())?
-                .sources(&torrent.sources);
-            let hash = engine.add(source).map_err(|e| e.to_string())?;
-            // Addons number a pack's files in different orders, so a name decides when given.
-            let choice = match (torrent.filename, torrent.file_idx) {
-                (Some(name), _) => FileChoice::Name(name),
-                (None, Some(index)) => FileChoice::Index(index),
-                (None, None) => FileChoice::Largest,
-            };
-            let options = StreamOptions {
-                bitrate,
-                verified_only: false,
-            };
-            let stream = engine
-                .open(hash, choice, options)
-                .map_err(|e| e.to_string())?;
-            Ok((hash, stream))
-        });
-        match opened {
-            Ok((hash, stream)) => {
-                log::info!("torrent {} opened", short(hash));
-                self.streams.insert(
-                    id,
-                    Open {
-                        hash,
-                        stream: Arc::new(stream),
-                        route: None,
-                        readable: false,
-                        ready: false,
-                        stats: false,
-                    },
-                );
-            }
-            Err(reason) => (self.emit)(Message::StreamFailed { id, reason }),
-        }
+    fn open(
+        &mut self,
+        owner: Owner,
+        torrent: TorrentSource,
+        options: StreamOptions,
+    ) -> Result<(), String> {
+        self.close(&owner);
+        let engine = self.engine()?;
+        let source = Source::parse(&torrent.info_hash)
+            .map_err(|e| e.to_string())?
+            .sources(&torrent.sources);
+        let hash = engine.add(source).map_err(|e| e.to_string())?;
+        // Addons number a pack's files in different orders, so a name decides when given.
+        let choice = match (torrent.filename, torrent.file_idx) {
+            (Some(name), _) => FileChoice::Name(name),
+            (None, Some(index)) => FileChoice::Index(index),
+            (None, None) => FileChoice::Largest,
+        };
+        let stream = engine
+            .open(hash, choice, options)
+            .map_err(|e| e.to_string())?;
+        log::info!("torrent {} opened", short(hash));
+        self.streams.insert(
+            owner,
+            Open {
+                hash,
+                stream: Arc::new(stream),
+                route: None,
+                readable: false,
+                ready: false,
+                stats: false,
+                answer: None,
+            },
+        );
+        Ok(())
     }
 
     /// Drops the torrent of a stream that never got ready, which would otherwise go on
     /// looking for peers.
-    fn close(&mut self, id: &str) {
-        let Some(open) = self.streams.remove(id) else {
+    fn close(&mut self, owner: &Owner) {
+        let Some(open) = self.streams.remove(owner) else {
             return;
         };
         let (hash, ready) = (open.hash, open.ready);
@@ -212,14 +254,17 @@ impl Worker {
             | Event::Readable { stream } => *stream,
             _ => return,
         };
-        let Some((id, open)) = self
+        let Some((owner, open)) = self
             .streams
             .iter_mut()
             .find(|(_, o)| o.stream.id() == stream)
         else {
             return;
         };
-        let id = id.clone();
+        let page = match owner {
+            Owner::Page(id) => Some(id.clone()),
+            Owner::App(_) => None,
+        };
         match event {
             Event::StreamReady { name, .. } => {
                 if let Some(running) = &self.running {
@@ -229,12 +274,21 @@ impl Worker {
             Event::Readable { .. } => open.readable = true,
             Event::StreamFailed { reason, .. } => {
                 log::info!("torrent {} failed: {reason}", short(open.hash));
-                return (self.emit)(Message::StreamFailed {
-                    id,
-                    reason: reason.to_string(),
-                });
+                let reason = reason.to_string();
+                if let Some(answer) = open.answer.take() {
+                    let _ = answer.send(Err(reason.clone()));
+                }
+                if let Some(id) = page {
+                    (self.emit)(Message::StreamFailed { id, reason });
+                }
+                return;
             }
-            Event::Corrupt { .. } => return (self.emit)(Message::StreamCorrupt { id }),
+            Event::Corrupt { .. } => {
+                if let Some(id) = page {
+                    (self.emit)(Message::StreamCorrupt { id });
+                }
+                return;
+            }
             Event::Verdict { verdict, .. } => {
                 log::info!("torrent {}: {verdict:?}", short(open.hash));
                 let problem = match verdict {
@@ -242,28 +296,35 @@ impl Worker {
                     Verdict::NoMetadata => "noMetadata",
                     Verdict::Unavailable => "unavailable",
                 };
-                return (self.emit)(Message::StreamProblem { id, problem });
+                if let Some(id) = page {
+                    (self.emit)(Message::StreamProblem { id, problem });
+                }
+                return;
             }
             _ => return,
         }
         if let (Some(route), true, false) = (&open.route, open.readable, open.ready) {
             open.ready = true;
             log::info!("torrent {} readable", short(open.hash));
-            (self.emit)(Message::StreamReady {
-                id,
-                url: route.url().to_string(),
-            });
+            let url = route.url().to_string();
+            if let Some(answer) = open.answer.take() {
+                let _ = answer.send(Ok(url.clone()));
+            }
+            if let Some(id) = page {
+                (self.emit)(Message::StreamReady { id, url });
+            }
         }
     }
 
     fn send_stats(&self) {
-        for (id, open) in self.streams.iter().filter(|(_, o)| o.stats) {
-            if let Ok(Some(stats)) = open.stream.stats() {
-                (self.emit)(Message::StreamStats {
-                    id: id.clone(),
-                    stats,
-                });
-            }
+        for (owner, open) in self.streams.iter().filter(|(_, o)| o.stats) {
+            let (Owner::Page(id), Ok(Some(stats))) = (owner, open.stream.stats()) else {
+                continue;
+            };
+            (self.emit)(Message::StreamStats {
+                id: id.clone(),
+                stats,
+            });
         }
     }
 

@@ -36,11 +36,13 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TorrentSource {
     pub info_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_idx: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     /// As Stremio lists them: `tracker:<url>` and `dht:<info hash>`.
     #[serde(default)]

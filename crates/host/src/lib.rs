@@ -10,7 +10,8 @@ pub use message::{Message, Request, Scrape, Settings, TorrentSource};
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Sender, channel, sync_channel};
+use std::time::Duration;
 
 use worker::Input;
 
@@ -44,6 +45,37 @@ impl Host {
             }
             Err(_) => false,
         }
+    }
+
+    /// Opens a file for the app itself rather than its page, such as for a download: it is
+    /// served only as verified, and stays open until `release` whatever the page sends.
+    /// Waits up to `timeout` for the loopback address to read it at.
+    pub fn hold(
+        &self,
+        key: &str,
+        torrent: TorrentSource,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let (answer, answered) = sync_channel(1);
+        let hold = Input::Hold {
+            key: key.to_string(),
+            torrent,
+            answer,
+        };
+        if self.worker.send(hold).is_err() {
+            return Err("the torrent host has stopped".into());
+        }
+        let result = answered
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("the torrent didn't start in time".into()));
+        if result.is_err() {
+            self.release(key);
+        }
+        result
+    }
+
+    pub fn release(&self, key: &str) {
+        let _ = self.worker.send(Input::Release(key.to_string()));
     }
 }
 
