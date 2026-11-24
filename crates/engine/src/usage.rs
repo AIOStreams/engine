@@ -52,7 +52,45 @@ pub fn now() -> Option<Usage> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn now() -> Option<Usage> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS};
+    let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) / 10_000;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current process's pseudo-handle and out-parameters of the right types.
+    let mut memory: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let mut io: IO_COUNTERS = unsafe { std::mem::zeroed() };
+    unsafe {
+        let process = GetCurrentProcess();
+        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        memory.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        GetProcessMemoryInfo(process, &mut memory, memory.cb);
+        GetProcessIoCounters(process, &mut io);
+    }
+    Some(Usage {
+        user_ms: ms(user),
+        system_ms: ms(kernel),
+        peak_rss_kib: memory.PeakWorkingSetSize as u64 / 1024,
+        reads: io.ReadOperationCount,
+        writes: io.WriteOperationCount,
+        faults: memory.PageFaultCount as u64,
+        switches: 0,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn now() -> Option<Usage> {
     None
+}
+
+impl Usage {
+    /// CPU time used, user and system together.
+    pub fn cpu_ms(&self) -> u64 {
+        self.user_ms + self.system_ms
+    }
 }

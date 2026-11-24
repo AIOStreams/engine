@@ -3,6 +3,7 @@ mod serve;
 mod signals;
 mod torrent;
 mod usage;
+mod usenet;
 
 use net::{Bind, Proxy, Route, WireGuard};
 use std::io;
@@ -83,8 +84,13 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("serve") => serve::run(&args[1..]),
         Some("torrent") => torrent::run(&args[1..]),
+        Some("usenet") => usenet::run(&args[1..]),
         _ => {
-            eprintln!("usage: engine serve [--listen ADDR]\n{}", torrent::USAGE);
+            eprintln!(
+                "usage: engine serve [--listen ADDR]\n{}\n{}",
+                torrent::USAGE,
+                usenet::USAGE
+            );
             return ExitCode::from(2);
         }
     };

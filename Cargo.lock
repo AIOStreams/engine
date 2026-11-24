@@ -338,8 +338,10 @@ dependencies = [
  "net",
  "serde",
  "serde_json",
+ "sha1",
  "stream",
  "torrent-engine",
+ "usenet-engine",
  "windows-sys 0.61.2",
 ]
 
