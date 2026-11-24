@@ -1,18 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/engine", "crates/host", "crates/sim", "crates/stream", "crates/torrent"]
+members = ["crates/engine", "crates/host", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-repository = "https://github.com/AIOStreams/torrent"
+repository = "https://github.com/AIOStreams/engine"
 publish = false
 
 [workspace.dependencies]
-aiostreams-stream = { path = "crates/stream" }
-aiostreams-torrent = { path = "crates/torrent" }
-aiostreams-torrent-engine = { path = "crates/engine" }
+stream = { path = "crates/stream" }
+torrent = { path = "crates/torrent" }
+torrent-engine = { path = "crates/torrent-engine" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 log = "0.4"

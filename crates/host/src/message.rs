@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use aiostreams_torrent_engine::Stats;
 use serde::{Deserialize, Serialize};
+use torrent_engine::Stats;
 
 /// What an app asks of the host.
 #[derive(Debug, Deserialize)]

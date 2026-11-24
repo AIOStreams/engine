@@ -9,75 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aiostreams-stream"
-version = "0.1.0"
-dependencies = [
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aiostreams-torrent"
-version = "0.1.0"
-dependencies = [
- "log",
- "num-bigint",
- "sha1",
- "sha2",
-]
-
-[[package]]
-name = "aiostreams-torrent-cli"
-version = "0.1.0"
-dependencies = [
- "aiostreams-stream",
- "aiostreams-torrent-engine",
- "libc",
- "log",
- "serde",
- "serde_json",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "aiostreams-torrent-engine"
-version = "0.1.0"
-dependencies = [
- "aiostreams-stream",
- "aiostreams-torrent",
- "flate2",
- "if-addrs",
- "libc",
- "log",
- "mio",
- "serde_json",
- "socket2",
- "ureq",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "aiostreams-torrent-host"
-version = "0.1.0"
-dependencies = [
- "aiostreams-stream",
- "aiostreams-torrent-engine",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aiostreams-torrent-sim"
-version = "0.1.0"
-dependencies = [
- "aiostreams-torrent",
- "log",
- "sha1",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -165,6 +96,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "stream",
+ "torrent-engine",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,6 +134,17 @@ dependencies = [
  "cfg-if",
  "libc",
  "wasi",
+]
+
+[[package]]
+name = "host"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "stream",
+ "torrent-engine",
 ]
 
 [[package]]
@@ -468,6 +423,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -482,6 +446,42 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "torrent"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "num-bigint",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "torrent-engine"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "if-addrs",
+ "libc",
+ "log",
+ "mio",
+ "serde_json",
+ "socket2",
+ "stream",
+ "torrent",
+ "ureq",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "torrent-sim"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "sha1",
+ "torrent",
 ]
 
 [[package]]

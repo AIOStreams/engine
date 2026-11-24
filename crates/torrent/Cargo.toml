@@ -1,5 +1,5 @@
 [package]
-name = "aiostreams-torrent"
+name = "torrent"
 description = "BitTorrent protocol and stream scheduling with no I/O of its own"
 version.workspace = true
 edition.workspace = true

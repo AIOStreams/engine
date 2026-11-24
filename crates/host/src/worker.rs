@@ -6,11 +6,11 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use aiostreams_stream::{Route, Server};
-use aiostreams_torrent_engine::torrent::{
+use stream::{Route, Server};
+use torrent_engine::torrent::{
     Config, Event, FileChoice, InfoHash, Profile, Source, StreamOptions, Verdict,
 };
-use aiostreams_torrent_engine::{Engine, Options, Stream};
+use torrent_engine::{Engine, Options, Stream};
 
 use crate::message::{Message, Request, Scrape, Settings, TorrentSource};
 

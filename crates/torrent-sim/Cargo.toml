@@ -1,0 +1,17 @@
+[package]
+name = "torrent-sim"
+description = "Runs the torrent core against simulated swarms on a virtual clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "torrent-sim"
+path = "src/main.rs"
+
+[dependencies]
+torrent.workspace = true
+log.workspace = true
+sha1.workspace = true

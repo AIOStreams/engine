@@ -1,5 +1,5 @@
 [package]
-name = "aiostreams-stream"
+name = "stream"
 description = "Serves files that are still arriving over HTTP with range requests"
 version.workspace = true
 edition.workspace = true

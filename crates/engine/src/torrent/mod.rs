@@ -1,0 +1,83 @@
+mod download;
+mod fetch;
+mod scrape;
+mod stream;
+
+use crate::parse_size;
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use torrent_engine::torrent::{Config, Profile, Source};
+use torrent_engine::{Bind, Engine, Options, Proxy, load_blocklist};
+
+pub const USAGE: &str = "       engine torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
+       engine torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
+       engine torrent scrape <info hash | magnet>... [--source S]...";
+
+pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    match args.first().map(String::as_str) {
+        Some("fetch") => fetch::run(&args[1..]),
+        Some("stream") => stream::run(&args[1..]),
+        Some("scrape") => scrape::run(&args[1..]),
+        Some("download") => download::run(&args[1..]),
+        _ => Err(format!("usage:\n{USAGE}").into()),
+    }
+}
+
+/// The torrent engine, set up from the environment: `ENGINE_STATE`, `ENGINE_BIND`,
+/// `ENGINE_PROXY`, and `ENGINE_TORRENT_` followed by `CACHE`, `DISK`, `MEMORY`, `UPLOAD`
+/// (a size a second, or `unlimited`), `SEED_RATIO`, `SEED_TIME` (seconds), `SEED_CACHED=1`,
+/// `ENCRYPT`, `LISTEN`, `UTP`, `MAP_PORT=1` and `BLOCKLIST` (a file or address).
+pub fn start(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<Engine> {
+    let var = |name: &str| std::env::var(format!("ENGINE_TORRENT_{name}")).ok();
+    let options = Options {
+        downloads,
+        map_port: var("MAP_PORT").is_some_and(|v| v == "1"),
+        state: crate::state("torrent"),
+        cache: var("CACHE").map(PathBuf::from),
+        bind: std::env::var("ENGINE_BIND").ok().map(|b| Bind::parse(&b)),
+        proxy: std::env::var("ENGINE_PROXY")
+            .ok()
+            .and_then(|p| Proxy::parse(&p)),
+    };
+    let mut config = Config::new(profile);
+    config.disk = var("DISK").and_then(|s| parse_size(&s)).unwrap_or(0);
+    if let Some(memory) = var("MEMORY").and_then(|s| parse_size(&s)) {
+        config.memory = memory;
+    }
+    if let Some(rate) = var("UPLOAD") {
+        config.upload_rate = match rate.as_str() {
+            "unlimited" => u64::MAX,
+            rate => parse_size(rate).unwrap_or(config.upload_rate),
+        };
+    }
+    config.seed_ratio = var("SEED_RATIO")
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0.0);
+    config.seed_time = var("SEED_TIME")
+        .and_then(|s| s.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs);
+    config.seed_cached = var("SEED_CACHED").is_some_and(|v| v == "1");
+    config.encrypt_first = var("ENCRYPT").is_some_and(|v| v == "first");
+    config.listen = var("LISTEN").and_then(|p| p.parse().ok());
+    config.utp_only = var("UTP").is_some_and(|v| v == "only");
+    if let Some(from) = var("BLOCKLIST") {
+        match load_blocklist(&from) {
+            Ok(list) => {
+                log::info!("blocklist of {} ranges", list.len());
+                config.blocklist = Some(Arc::new(list));
+            }
+            Err(e) => log::warn!("blocklist not loaded from {from}: {e}"),
+        }
+    }
+    Engine::start_with(config, options)
+}
+
+/// A `.torrent` file's path, a magnet or an info hash.
+fn source(target: &str) -> Result<Source, Box<dyn Error>> {
+    if std::path::Path::new(target).is_file() {
+        return Ok(Source::torrent(&std::fs::read(target)?)?);
+    }
+    Ok(Source::parse(target)?)
+}

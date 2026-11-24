@@ -5,8 +5,8 @@
 mod message;
 mod worker;
 
-pub use aiostreams_torrent_engine::torrent::Profile;
 pub use message::{Message, Request, Scrape, Settings, TorrentSource};
+pub use torrent_engine::torrent::Profile;
 
 use std::io;
 use std::path::PathBuf;
