@@ -31,8 +31,9 @@ pub(crate) struct Keep {
     /// No piece before this one is missing.
     cursor: u32,
     pub completed: bool,
-    /// How many pieces were written at the last completion check.
-    checked: usize,
+    /// How many pieces were written, and how many of those are doubted, at the last
+    /// completion check.
+    checked: (usize, usize),
     /// Earlier runs' totals.
     pub prior: Totals,
 }
@@ -44,7 +45,7 @@ impl Keep {
             pieces: None,
             cursor: 0,
             completed: false,
-            checked: usize::MAX,
+            checked: (usize::MAX, 0),
             prior,
         }
     }
@@ -109,10 +110,11 @@ impl Keep {
         let Some(pieces) = &self.pieces else {
             return false;
         };
-        if self.completed || cached.writes_pending() || cached.len() == self.checked {
+        let now = (cached.len(), cached.doubted.len());
+        if self.completed || cached.writes_pending() || now == self.checked {
             return false;
         }
-        self.checked = cached.len();
+        self.checked = now;
         self.completed = cached.doubted.is_empty() && pieces.ones().all(|p| cached.contains(p));
         self.completed
     }
