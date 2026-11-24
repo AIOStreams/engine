@@ -33,6 +33,13 @@ impl Article {
     pub fn is_whole(&self) -> bool {
         self.data.len() as u64 == self.size
     }
+
+    /// Whether what it holds is all zeros, as a post of a torrent's missing pieces is.
+    pub fn is_zeroed(&self) -> bool {
+        // Nearly every article shows a byte that isn't within its first few.
+        let head = self.data.len().min(64);
+        !self.data.is_empty() && self.data[..head].iter().all(|&b| b == 0) && self.data[head..].iter().all(|&b| b == 0)
+    }
 }
 
 /// Why an article could not be used. Each faults the provider's copy, not the post, so

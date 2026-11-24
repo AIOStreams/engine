@@ -938,6 +938,7 @@ impl Session {
                 provider.transfer_ok(article.size, took);
                 provider.counters.articles += 1;
                 provider.counters.bytes += article.size;
+                provider.counters.zeroed += u64::from(article.is_zeroed());
                 if let Some(release) = release {
                     self.affinity.record(release, p, Outcome::Served, now);
                 }

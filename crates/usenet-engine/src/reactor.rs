@@ -124,6 +124,8 @@ pub enum Event {
     },
     /// A census finished, or ended without finishing.
     Census { id: u64, release: ContentHash, snapshot: Snapshot, judgement: Judgement },
+    /// An article a player read decoded to all zeros.
+    Zeroed { release: ContentHash, file: u32, segment: u32 },
 }
 
 struct Waiting {
@@ -409,6 +411,13 @@ impl Reactor {
                     } else if let Some((reader, part)) = self.reads.remove(&fetch) {
                         self.parts.remove(&(reader, part));
                         if let Some(open) = self.readers.get_mut(&reader) {
+                            if let Ok(article) = &result
+                                && article.is_zeroed()
+                                && let Some(release) = self.releases.get(&open.release)
+                            {
+                                let (file, segment) = (part.file, part.segment);
+                                let _ = self.events.send(Event::Zeroed { release: release.nzb.hash, file, segment });
+                            }
                             open.reader.fetched(part, result);
                         }
                         self.pump(reader, now);

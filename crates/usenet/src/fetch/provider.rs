@@ -52,6 +52,8 @@ pub struct Counters {
     pub missing: u64,
     pub undecodable: u64,
     pub errors: u64,
+    /// Articles that decoded to all zeros.
+    pub zeroed: u64,
 }
 
 pub struct Provider {
