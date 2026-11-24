@@ -58,6 +58,25 @@ impl Inner {
     }
 }
 
+impl Listing {
+    /// The files a player can be served, each by its selector and the posted files it
+    /// reads: a posted file by its index, a file in an archive by its path.
+    pub fn targets(&self) -> Vec<(String, Vec<u32>)> {
+        let mut out = Vec::new();
+        for f in &self.files {
+            if f.inner.is_empty() && f.error.is_none() && f.kind.is_media() && f.kind.streamable {
+                out.push((f.index.to_string(), vec![f.index]));
+            }
+            for i in f.inner.iter().filter(|i| i.streamable() && i.kind.is_media()) {
+                if let Some(layout) = &i.layout {
+                    out.push((i.path.clone(), layout.files()));
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Import {
     /// Types the archived files their names can't, by their first bytes: the largest
     /// few, unless a file named as media is already at least as large.

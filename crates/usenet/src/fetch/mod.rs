@@ -163,6 +163,27 @@ pub enum Action {
 #[derive(Debug)]
 pub enum Event {
     Fetched { fetch: FetchId, result: Result<Arc<Article>, FetchError> },
+    Probed { fetch: FetchId, result: Probed },
+}
+
+/// How a probe asks about an article: never shared, cached or remembered, as it is the
+/// providers' answers it wants, not the article.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// STAT on each provider in turn until one has it.
+    Stat,
+    /// BODY on each provider in turn until one has it.
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probed {
+    /// The provider that has it.
+    Present(usize),
+    /// Every provider asked answered that it hasn't.
+    Missing,
+    /// Not every provider answered, and none had it.
+    Unanswered,
 }
 
 /// What a fetch asked for: the whole article, or its first bytes.
@@ -210,6 +231,7 @@ struct Flight {
     unanswered: Vec<usize>,
     why: Option<String>,
     timed_out: bool,
+    ask: Option<Ask>,
 }
 
 impl Flight {
@@ -346,6 +368,7 @@ impl Session {
                 unanswered: Vec::new(),
                 why: None,
                 timed_out: false,
+                ask: None,
             },
         );
         self.waiting.insert(fetch, flight_id);
@@ -361,6 +384,50 @@ impl Session {
             self.attempt(flight_id);
         }
         fetch
+    }
+
+    /// Asks `providers`, by index, about an article; the answer comes as `Event::Probed`.
+    pub fn probe(&mut self, id: String, part: u32, ask: Ask, providers: Vec<usize>, priority: Priority, now: Time) -> FetchId {
+        self.now = now;
+        let fetch = FetchId(self.id());
+        let flight_id = self.id();
+        let candidates: Vec<usize> = providers.into_iter().filter(|&p| p < self.providers.len()).collect();
+        self.flights.insert(
+            flight_id,
+            Flight {
+                id,
+                part,
+                bytes: 0,
+                shape: Shape::Head(1),
+                priority,
+                release: None,
+                candidates,
+                next: 0,
+                retried: false,
+                place: Place::Queued(usize::MAX),
+                sent_at: now,
+                waiters: vec![fetch],
+                missing: false,
+                undecodable: None,
+                unanswered: Vec::new(),
+                why: None,
+                timed_out: false,
+                ask: Some(ask),
+            },
+        );
+        self.waiting.insert(fetch, flight_id);
+        self.attempt(flight_id);
+        fetch
+    }
+
+    fn settle_probe(&mut self, flight_id: FlightId, result: Probed) {
+        let Some(flight) = self.forget(flight_id) else {
+            return;
+        };
+        for fetch in flight.waiters {
+            self.waiting.remove(&fetch);
+            self.events.push_back(Event::Probed { fetch, result });
+        }
     }
 
     /// A disk cache read finished: `None` when the article wasn't there or failed its
@@ -492,6 +559,16 @@ impl Session {
 
     /// Settles a flight every candidate failed.
     fn give_up(&mut self, flight_id: FlightId) {
+        if let Some(flight) = self.flights.get(&flight_id)
+            && flight.ask.is_some()
+        {
+            let result = match flight.missing && flight.unanswered.is_empty() {
+                true => Probed::Missing,
+                false => Probed::Unanswered,
+            };
+            self.settle_probe(flight_id, result);
+            return;
+        }
         let Some(flight) = self.forget(flight_id) else {
             return;
         };
@@ -589,10 +666,32 @@ impl Session {
     /// Puts a flight's command on a connection; false when memory or the download cap
     /// says wait.
     fn send(&mut self, p: usize, conn: u64, flight_id: FlightId, class: Priority) -> bool {
+        let flight = &self.flights[&flight_id];
+        if flight.ask == Some(Ask::Stat) {
+            let command = Command::Stat {
+                tag: flight_id,
+                id: flight.id.clone(),
+            };
+            let link = self.links.get_mut(&conn).expect("ready link");
+            if link.sent.is_empty() {
+                link.front_since = self.now;
+            }
+            let idle = class == Priority::Idle;
+            link.conn.send(command);
+            link.sent.push_back(Sent { flight: Some(flight_id), body: false, idle });
+            link.keepalive_sent = false;
+            let provider = &mut self.providers[p];
+            provider.in_flight += 1;
+            provider.idle_in_flight += usize::from(idle);
+            let flight = self.flights.get_mut(&flight_id).expect("sent flight");
+            flight.place = Place::OnWire(conn);
+            flight.sent_at = self.now;
+            self.flush(conn);
+            return true;
+        }
         if self.downloads >= self.max_downloads {
             return false;
         }
-        let flight = &self.flights[&flight_id];
         let size = match flight.shape {
             Shape::Whole if flight.bytes > 0 => flight.bytes as usize,
             Shape::Whole => UNDECLARED,
@@ -824,11 +923,15 @@ impl Session {
         let Some(flight_id) = sent.flight else {
             return;
         };
-        let (release, took) = match self.flights.get(&flight_id) {
-            Some(f) => (f.release, now.since(f.sent_at)),
-            None => (None, Duration::ZERO),
+        let (release, took, ask) = match self.flights.get(&flight_id) {
+            Some(f) => (f.release, now.since(f.sent_at), f.ask),
+            None => (None, Duration::ZERO, None),
         };
         let abandoned = self.abandoned.contains(&flight_id);
+        if ask.is_some() {
+            self.probe_reply(p, flight_id, reply);
+            return;
+        }
         match reply {
             Reply::Article(Ok(article)) => {
                 let provider = &mut self.providers[p];
@@ -890,6 +993,38 @@ impl Session {
                 self.fail_over(flight_id, false);
             }
         }
+    }
+
+    /// A probe's answer from provider `p`: settled when it has the article, else on to the
+    /// next provider.
+    fn probe_reply(&mut self, p: usize, flight_id: FlightId, reply: Reply) {
+        if self.abandoned.contains(&flight_id) {
+            self.forget(flight_id);
+            return;
+        }
+        match reply {
+            // An article that fails its checks is still there.
+            Reply::Present | Reply::Article(_) => self.settle_probe(flight_id, Probed::Present(p)),
+            Reply::Missing => {
+                if let Some(f) = self.flights.get_mut(&flight_id) {
+                    f.missing = true;
+                    f.answered(p);
+                }
+                self.fail_over(flight_id, false);
+            }
+            Reply::Status(_, line) => {
+                let why = format!("{}: {line}", self.providers[p].config.id);
+                if let Some(f) = self.flights.get_mut(&flight_id) {
+                    f.unanswered(p, why);
+                }
+                self.fail_over(flight_id, false);
+            }
+        }
+    }
+
+    /// The providers' ids, by the index probes name them with.
+    pub fn provider_ids(&self) -> Vec<String> {
+        self.providers.iter().map(|p| p.config.id.clone()).collect()
     }
 
     /// Closes a connection and moves its work on. `why` counts as the provider failing;

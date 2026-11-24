@@ -52,10 +52,12 @@ pub struct Added {
     /// Kept from before rather than imported now.
     pub kept: bool,
     pub release: Release,
+    /// The import's census, still checking the release.
+    pub census: Option<u64>,
 }
 
 enum Kept {
-    Ready(Added),
+    Ready(Box<Added>),
     /// The NZB with nothing usable beside it, and the password it was last imported with.
     Nzb(Nzb, Option<String>),
 }
@@ -107,13 +109,14 @@ impl Releases {
         }
         let record: Record = serde_json::from_slice(&record)?;
         Ok(Some(match Release::restore(nzb, record.saved) {
-            Ok(release) => Kept::Ready(Added {
+            Ok(release) => Kept::Ready(Box::new(Added {
                 hash,
                 listing: record.listing,
                 took: Duration::from_millis(record.took_ms),
                 kept: true,
                 release,
-            }),
+                census: None,
+            })),
             Err(nzb) => Kept::Nzb(nzb, head.saved.password),
         }))
     }
@@ -142,7 +145,7 @@ impl Engine {
     pub fn add(&self, nzb: Nzb, text: &[u8], password: Option<&str>) -> Result<Added, Error> {
         let password = password.filter(|p| !p.is_empty());
         let from = match self.kept(nzb.hash) {
-            Some(Kept::Ready(added)) if added.release.keys().password() == password => return Ok(added),
+            Some(Kept::Ready(added)) if added.release.keys().password() == password => return Ok(*added),
             Some(Kept::Ready(added)) => added.release.nzb,
             Some(Kept::Nzb(kept, _)) => kept,
             None => nzb,
@@ -153,7 +156,7 @@ impl Engine {
     /// A kept release, imported again when it was kept by another version.
     pub fn stored(&self, hash: ContentHash) -> Result<Option<Added>, Error> {
         match self.kept(hash) {
-            Some(Kept::Ready(added)) => Ok(Some(added)),
+            Some(Kept::Ready(added)) => Ok(Some(*added)),
             // Its NZB is kept already, so saving it again writes nothing.
             Some(Kept::Nzb(nzb, password)) => self.import_and_keep(&[], nzb, password.as_deref()).map(Some),
             None => Ok(None),
@@ -192,6 +195,7 @@ impl Engine {
             took: imported.took,
             kept: false,
             release,
+            census: imported.census,
         };
         // A post the providers couldn't be asked about is known nothing of yet.
         if let Some(releases) = self.releases.as_ref().filter(|_| added.listing.unavailable.is_none())

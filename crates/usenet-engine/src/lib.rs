@@ -1,3 +1,4 @@
+mod census;
 mod disk;
 mod engine;
 mod import;
@@ -6,7 +7,7 @@ mod releases;
 mod streams;
 
 pub use ::usenet;
-pub use engine::{Engine, Fetching, Options};
+pub use engine::{CensusOptions, Engine, Fetching, Options};
 pub use import::Imported;
 pub use reactor::Event;
 pub use releases::Added;

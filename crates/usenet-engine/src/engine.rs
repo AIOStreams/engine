@@ -40,6 +40,19 @@ pub struct Options {
     pub cache: Option<PathBuf>,
     /// The folder imported releases are kept in; without it, every open imports.
     pub state: Option<PathBuf>,
+    pub census: CensusOptions,
+}
+
+/// How an import's census runs.
+#[derive(Debug, Clone)]
+pub struct CensusOptions {
+    /// Whether imports run one.
+    pub on: bool,
+    /// How long an import waits past its end for the census to judge it.
+    pub budget: Duration,
+    /// Articles checked at a time while the import runs, and after.
+    pub width: usize,
+    pub shadow_width: usize,
 }
 
 impl Default for Options {
@@ -50,6 +63,12 @@ impl Default for Options {
             route: None,
             cache: None,
             state: None,
+            census: CensusOptions {
+                on: true,
+                budget: Duration::ZERO,
+                width: 40,
+                shadow_width: 12,
+            },
         }
     }
 }
@@ -61,6 +80,7 @@ pub struct Engine {
     thread: Mutex<Option<JoinHandle<()>>>,
     pub(crate) releases: Option<Releases>,
     events: Mutex<Option<Receiver<Event>>>,
+    pub(crate) census: CensusOptions,
 }
 
 impl Engine {
@@ -103,6 +123,7 @@ impl Engine {
             thread: Mutex::new(Some(thread)),
             releases: options.state.map(|dir| Releases::new(dir.join("releases"))),
             events: Mutex::new(Some(events)),
+            census: options.census,
         })
     }
 

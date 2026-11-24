@@ -43,6 +43,23 @@ impl Layout {
         }])
     }
 
+    /// The posted files its bytes come from.
+    pub fn files(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.collect_files(&mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn collect_files(&self, out: &mut Vec<u32>) {
+        match self {
+            Layout::Pieces(pieces) => out.extend(pieces.iter().map(|p| p.file)),
+            Layout::Decrypt(d) => d.cipher.collect_files(out),
+            Layout::Slice(parent, _) => parent.collect_files(out),
+        }
+    }
+
     pub fn size(&self) -> u64 {
         match self {
             Layout::Pieces(pieces) | Layout::Slice(_, pieces) => pieces.iter().map(|p| p.len).sum(),

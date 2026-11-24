@@ -66,6 +66,10 @@ impl Opened {
         }
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Fetches the article holding a file's first byte, so a player's first read finds it.
     pub fn warm(&self, layout: Layout) {
         self.shared.send(Command::Warm { release: self.id, layout });

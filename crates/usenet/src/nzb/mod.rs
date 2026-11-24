@@ -78,6 +78,7 @@ impl std::str::FromStr for ContentHash {
     }
 }
 
+#[derive(Clone)]
 pub struct Nzb {
     pub files: Vec<File>,
     pub segments: Segments,
@@ -183,6 +184,7 @@ pub struct Segment<'a> {
 
 /// Every segment of an NZB in one table, message-ids in one arena, since an NZB can list
 /// over a million.
+#[derive(Clone)]
 pub struct Segments {
     ids: String,
     table: Vec<Entry>,

@@ -186,6 +186,19 @@ impl Import {
         }
     }
 
+    /// Ends the import of a post a census found dead: `missing` of `sampled` articles
+    /// gone everywhere.
+    pub fn abandon(&mut self, sampled: u32, missing: u32) {
+        self.queue.clear();
+        if self.listing.is_none() {
+            self.finish();
+        }
+        if let Some(listing) = &mut self.listing {
+            listing.streamable = false;
+            listing.dead = Some((sampled, missing));
+        }
+    }
+
     /// The best playable file so far, once its place is known and its first bytes are in
     /// hand: its name and layout.
     pub fn target(&self) -> Option<(String, Layout)> {

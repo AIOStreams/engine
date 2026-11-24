@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use usenet::Time;
 use usenet::archive::Stop;
 use usenet::article::Article;
+use usenet::census::{self, Census, Judgement, Snapshot, Trust};
 use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session};
+use usenet::filetype::{self, Category};
 use usenet::holes::{Damage, Kind, Lost, Runs};
 use usenet::layout::Layout;
-use usenet::nzb::ContentHash;
+use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Check, Part, Read, Reader, Release};
 
 pub(crate) const WAKER: Token = Token(0);
@@ -53,7 +55,41 @@ pub(crate) enum Command {
     DropReader(u64),
     Size { release: u64, file: u32, reply: SyncSender<Sized> },
     Warm { release: u64, layout: Layout },
+    /// A census of an NZB, `width` checks at a time; `dead` hears if the post looks dead.
+    Census {
+        id: u64,
+        of: Audited,
+        width: usize,
+        samples: Option<u32>,
+        priority: Priority,
+        dead: Option<Reply>,
+        targets: Vec<(String, Vec<u32>)>,
+    },
+    /// A census's findings so far, and whether it is done.
+    CensusSnapshot { id: u64, reply: SyncSender<Option<(Snapshot, bool)>> },
+    /// Fewer checks at a time, at a lower priority, as an import's census once it ends;
+    /// `targets` are the files it is judged for.
+    NarrowCensus { id: u64, width: usize, priority: Priority, targets: Vec<(String, Vec<u32>)> },
+    CancelCensus(u64),
     Stop,
+}
+
+/// What a census reads its articles' ids from.
+pub(crate) enum Audited {
+    Nzb(Box<Nzb>),
+    Release(u64),
+}
+
+/// A census the reactor drives.
+struct Auditing {
+    census: Census,
+    of: Audited,
+    priority: Priority,
+    probes: HashMap<FetchId, u64>,
+    /// Told, with an error, if the post looks dead.
+    dead: Option<Reply>,
+    /// The files it is judged for: each one's selector and the posted files it reads.
+    targets: Vec<(String, Vec<u32>)>,
 }
 
 /// A posted file's exact size, or `None` when no article shows it.
@@ -86,6 +122,8 @@ pub enum Event {
         /// Why the file can't take it, when it wasn't padded.
         failed: Option<&'static str>,
     },
+    /// A census finished, or ended without finishing.
+    Census { id: u64, release: ContentHash, snapshot: Snapshot, judgement: Judgement },
 }
 
 struct Waiting {
@@ -119,6 +157,9 @@ pub(crate) struct Reactor {
     sizings: HashMap<FetchId, Sizing>,
     targets: HashMap<u64, Damage>,
     events: Sender<Event>,
+    trust: Trust,
+    censuses: HashMap<u64, Auditing>,
+    census_of: HashMap<FetchId, u64>,
 }
 
 /// The session as the sockets see it.
@@ -154,6 +195,9 @@ impl Reactor {
             sizings: HashMap::new(),
             targets: HashMap::new(),
             events,
+            trust: Trust::default(),
+            censuses: HashMap::new(),
+            census_of: HashMap::new(),
         }
     }
 
@@ -196,10 +240,11 @@ impl Reactor {
                 self.session.tick(now);
             }
             // An article a reader takes can start its next fetches, and a cached one
-            // answers at once.
+            // answers at once; a census's probes go out on the next perform.
             loop {
                 self.perform(now);
-                if !self.forward_events(now) {
+                let forwarded = self.forward_events(now);
+                if !self.audit(now) && !forwarded {
                     break;
                 }
             }
@@ -279,6 +324,43 @@ impl Reactor {
                         self.session.fetch(request, now);
                     }
                 }
+                Ok(Command::Census { id, of, width, samples, priority, dead, targets }) => {
+                    let nzb = match &of {
+                        Audited::Nzb(nzb) => Some(&**nzb),
+                        Audited::Release(r) => self.releases.get(r).map(|r| &r.nzb),
+                    };
+                    if let Some(nzb) = nzb {
+                        let par2: Vec<bool> = nzb
+                            .files
+                            .iter()
+                            .map(|f| filetype::detect(&[], f.name.as_deref()).category == Category::Par2)
+                            .collect();
+                        let providers = self.session.provider_ids().len();
+                        let census = Census::new(nzb, &par2, providers, width, samples);
+                        let a = Auditing { census, of, priority, probes: HashMap::new(), dead, targets };
+                        self.censuses.insert(id, a);
+                    }
+                }
+                Ok(Command::CensusSnapshot { id, reply }) => {
+                    let answer = self.censuses.get(&id).map(|a| (a.census.snapshot(), a.census.finished()));
+                    let _ = reply.try_send(answer);
+                }
+                Ok(Command::NarrowCensus { id, width, priority, targets }) => {
+                    if let Some(a) = self.censuses.get_mut(&id) {
+                        a.census.narrow(width);
+                        a.priority = priority;
+                        a.targets = targets;
+                    }
+                }
+                Ok(Command::CancelCensus(id)) => {
+                    if let Some(mut a) = self.censuses.remove(&id) {
+                        a.census.cancel(&mut self.trust);
+                        for fetch in a.probes.into_keys() {
+                            self.census_of.remove(&fetch);
+                            self.session.cancel(fetch);
+                        }
+                    }
+                }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
             }
@@ -334,9 +416,68 @@ impl Reactor {
                         self.sized(sizing, result, now);
                     }
                 }
+                fetch::Event::Probed { fetch, result } => {
+                    if let Some(id) = self.census_of.remove(&fetch)
+                        && let Some(a) = self.censuses.get_mut(&id)
+                        && let Some(tag) = a.probes.remove(&fetch)
+                    {
+                        a.census.answer(tag, result, &mut self.trust);
+                    }
+                }
             }
         }
         any
+    }
+
+    /// Sends what each census asks, and reports those that are done; whether it asked any.
+    fn audit(&mut self, now: Time) -> bool {
+        let mut asked = false;
+        let mut done = Vec::new();
+        for (&id, a) in &mut self.censuses {
+            let nzb = match &a.of {
+                Audited::Nzb(nzb) => &**nzb,
+                Audited::Release(r) => match self.releases.get(r) {
+                    Some(r) => &r.nzb,
+                    None => {
+                        done.push(id);
+                        continue;
+                    }
+                },
+            };
+            for probe in a.census.poll(&mut self.trust) {
+                let file = &nzb.files[probe.file as usize];
+                let segment = nzb.segments.get(file.segments.start + probe.segment as usize);
+                let fetch = self.session.probe(segment.id.to_string(), segment.number, probe.ask, probe.providers, a.priority, now);
+                a.probes.insert(fetch, probe.tag);
+                self.census_of.insert(fetch, id);
+                asked = true;
+            }
+            if a.census.dead()
+                && let Some(reply) = a.dead.take()
+            {
+                reply.send(Err(FetchError::Missing { everywhere: true }));
+            }
+            if a.census.finished() {
+                done.push(id);
+            }
+        }
+        for id in done {
+            let Some(a) = self.censuses.remove(&id) else { continue };
+            for fetch in a.probes.keys() {
+                self.census_of.remove(fetch);
+                self.session.cancel(*fetch);
+            }
+            let nzb = match &a.of {
+                Audited::Nzb(nzb) => Some(&**nzb),
+                Audited::Release(r) => self.releases.get(r).map(|r| &r.nzb),
+            };
+            if let Some(nzb) = nzb {
+                let snapshot = a.census.snapshot();
+                let judgement = census::judge(&snapshot, a.census.sampling(), &a.targets, nzb);
+                let _ = self.events.send(Event::Census { id, release: nzb.hash, snapshot, judgement });
+            }
+        }
+        asked
     }
 
     /// Pads or gives up on what a reader lost, answers its waiting read if it can, and

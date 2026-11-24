@@ -14,22 +14,26 @@ use stream::{Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
 use usenet_engine::usenet::filetype::FileType;
-use usenet_engine::usenet::holes::{Kind, Runs, Verdict};
+use usenet_engine::usenet::census::Snapshot;
+use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
 use usenet_engine::usenet::import::{Listed, Listing};
 use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
 use usenet_engine::usenet::read::Check;
 use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
+type Releases = Arc<Mutex<HashMap<ContentHash, Arc<Held>>>>;
+type Healths = Arc<Mutex<HashMap<ContentHash, Health>>>;
+
 #[derive(Default)]
 pub struct Usenet {
     running: Mutex<Option<Running>>,
-    releases: Mutex<HashMap<ContentHash, Arc<Held>>>,
+    releases: Releases,
     pub streams: Streams<(ContentHash, String)>,
-    health: Arc<Mutex<HashMap<ContentHash, Health>>>,
+    health: Healths,
 }
 
-/// What playing a release has found missing.
+/// What playing and checking a release have found missing.
 #[derive(Default)]
 struct Health {
     verdict: Option<Verdict>,
@@ -38,6 +42,14 @@ struct Health {
     missing: Runs,
     /// Articles lost another way, which a later provider may have.
     lost: u32,
+    /// Playback met damage, which a clean census doesn't undo.
+    played: bool,
+    /// The census running, and whether it is a spot check.
+    census: Option<(u64, bool)>,
+    /// What the last census to end found.
+    checked: Option<Snapshot>,
+    /// Files damaged past what padding covers.
+    unplayable: Vec<String>,
 }
 
 struct Running {
@@ -58,6 +70,23 @@ struct Config {
     stream_idle_timeout: Option<u64>,
     /// Rewrite a Matroska file's lost bytes as Void elements; on when not given.
     matroska_hole_fill: Option<bool>,
+    /// `census` (the default) checks every import's articles; `none` doesn't.
+    verify_mode: Option<String>,
+    /// Milliseconds an import waits past its end for its census.
+    verify_budget_ms: Option<u64>,
+    /// Articles a census checks at a time once its import has ended.
+    census_shadow_concurrency: Option<usize>,
+}
+
+impl Config {
+    /// Whether moving to `next` changes what only a fresh engine takes up.
+    fn restarts_for(&self, next: &Config) -> bool {
+        self.providers != next.providers
+            || self.memory != next.memory
+            || self.verify_mode != next.verify_mode
+            || self.verify_budget_ms != next.verify_budget_ms
+            || self.census_shadow_concurrency != next.census_shadow_concurrency
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -166,6 +195,20 @@ impl Usenet {
                 })?;
                 Ok(Reply::Source(shared))
             }
+            // Checks the release's articles again, all or `samples` of them.
+            ("POST", ["releases", hash, "check"]) => {
+                let hash = release_hash(hash)?;
+                let held = self.held(hash)?;
+                let samples = param(query, "samples").and_then(|s| s.parse().ok());
+                let engine = self.engine()?;
+                let mut health = self.health.lock().unwrap();
+                let h = health.entry(hash).or_default();
+                if let Some((running, _)) = h.census.take() {
+                    engine.cancel_census(running);
+                }
+                h.census = Some((engine.census(&held.release, held.listing.targets(), samples), samples.is_some()));
+                Ok(json(202, &()))
+            }
             ("POST", ["releases", hash, "files", selector, "warm"]) => {
                 let held = self.held(release_hash(hash)?)?;
                 held.release.warm(held.file(&decode(selector, false))?.layout);
@@ -187,8 +230,7 @@ impl Usenet {
         }
         let mut running = self.running.lock().unwrap();
         if let Some(running) = running.as_mut()
-            && running.config.providers == config.providers
-            && running.config.memory == config.memory
+            && !running.config.restarts_for(&config)
         {
             running.config = config;
             return Ok(());
@@ -219,12 +261,19 @@ impl Usenet {
         if let Some(memory) = config.memory {
             options.memory = memory;
         }
+        options.census.on = config.verify_mode.as_deref() != Some("none");
+        if let Some(ms) = config.verify_budget_ms {
+            options.census.budget = Duration::from_millis(ms);
+        }
+        if let Some(width) = config.census_shadow_concurrency {
+            options.census.shadow_width = width.max(1);
+        }
         let engine = Arc::new(Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?);
         if let Some(events) = engine.take_events() {
-            let (health, engine) = (self.health.clone(), Arc::downgrade(&engine));
+            let (releases, health, engine) = (self.releases.clone(), self.health.clone(), Arc::downgrade(&engine));
             let watching = thread::Builder::new()
                 .name("usenet-events".into())
-                .spawn(move || watch(events, &health, &engine));
+                .spawn(move || watch(events, &releases, &health, &engine));
             if let Err(e) = watching {
                 log::warn!("no thread for the usenet engine's events: {e}");
             }
@@ -273,7 +322,14 @@ impl Usenet {
 
     fn hold(&self, engine: &Arc<Engine>, added: Added) -> Result<Arc<Held>, Failure> {
         let hash = added.hash;
-        self.health.lock().unwrap().entry(hash).or_default().missing = Runs::from(&added.release.holes);
+        {
+            let mut health = self.health.lock().unwrap();
+            let h = health.entry(hash).or_default();
+            h.missing = Runs::from(&added.release.holes);
+            if let Some(id) = added.census {
+                h.census = Some((id, false));
+            }
+        }
         let held = Arc::new(Held {
             password: added.release.keys().password().map(str::to_string),
             listing: added.listing,
@@ -367,22 +423,63 @@ struct File {
 }
 
 /// Gathers what the engine reports about each release, keeping missing articles with it.
-fn watch(events: Receiver<Event>, health: &Mutex<HashMap<ContentHash, Health>>, engine: &Weak<Engine>) {
+fn watch(events: Receiver<Event>, releases: &Releases, health: &Healths, engine: &Weak<Engine>) {
     for event in events {
-        let Event::Hole { release, file, segment, kind, failed } = event;
         let mut all = health.lock().unwrap();
-        let h = all.entry(release).or_default();
-        h.verdict = match failed {
-            Some(_) => Some(Verdict::Failed),
-            None => h.verdict.or(Some(Verdict::Degraded)),
+        let (release, found) = match event {
+            Event::Hole { release, file, segment, kind, failed } => {
+                let h = all.entry(release).or_default();
+                h.played = true;
+                h.verdict = match failed {
+                    Some(_) => Some(Verdict::Failed),
+                    None => h.verdict.or(Some(Verdict::Degraded)),
+                };
+                h.why = h.why.or(failed);
+                if kind != Kind::Missing {
+                    h.lost += 1;
+                    continue;
+                }
+                (release, vec![Run { file, start: segment, count: 1 }])
+            }
+            Event::Census { id, release, snapshot, judgement } => {
+                let h = all.entry(release).or_default();
+                let spot = match h.census {
+                    Some((running, spot)) if running == id => spot,
+                    // Superseded by another census of the release.
+                    _ => continue,
+                };
+                h.census = None;
+                // A spot check that finds damage asks for a full census before any verdict.
+                if spot && snapshot.missing > 0 {
+                    let held = releases.lock().unwrap().get(&release).cloned();
+                    if let (Some(held), Some(engine)) = (held, engine.upgrade()) {
+                        h.census = Some((engine.census(&held.release, held.listing.targets(), None), false));
+                    }
+                    continue;
+                }
+                if judgement.verdict.is_some() {
+                    h.unplayable = judgement.failed;
+                }
+                match judgement.verdict {
+                    Some(Verdict::Failed) => {
+                        h.verdict = Some(Verdict::Failed);
+                        h.why = h.why.or(Some("missing on every provider"));
+                    }
+                    Some(Verdict::Degraded) => h.verdict = h.verdict.max(Some(Verdict::Degraded)),
+                    Some(Verdict::Clean) if !h.played && h.verdict == Some(Verdict::Degraded) => h.verdict = Some(Verdict::Clean),
+                    Some(Verdict::Clean) => h.verdict = h.verdict.or(Some(Verdict::Clean)),
+                    None => {}
+                }
+                let found = snapshot.holes.clone();
+                h.checked = Some(snapshot);
+                (release, found)
+            }
         };
-        h.why = h.why.or(failed);
-        if kind != Kind::Missing {
-            h.lost += 1;
-            continue;
-        }
+        let h = all.entry(release).or_default();
         let before = h.missing.total();
-        h.missing.add(file, segment, 1);
+        for r in &found {
+            h.missing.add(r.file, r.start, r.count);
+        }
         if h.missing.total() != before {
             let runs = h.missing.runs().to_vec();
             drop(all);
@@ -437,6 +534,15 @@ fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) -> Value {
             "why": h.why,
             "holes": h.missing.runs().iter().map(|r| [r.file, r.start, r.count]).collect::<Vec<_>>(),
             "lost": h.lost,
+            "unplayable": h.unplayable,
+            "checking": h.census.is_some(),
+            "checked": h.checked.as_ref().map(|c| json!({
+                "sampled": c.sampled,
+                "total": c.total,
+                "missing": c.missing,
+                "complete": c.complete,
+                "fallback": c.fallback,
+            })),
         })
     });
     json!({
