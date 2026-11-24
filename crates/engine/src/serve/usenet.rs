@@ -13,6 +13,7 @@ use std::time::Duration;
 use stream::{Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
+use usenet_engine::usenet::filetype::FileType;
 use usenet_engine::usenet::holes::{Kind, Runs, Verdict};
 use usenet_engine::usenet::import::{Listed, Listing};
 use usenet_engine::usenet::layout::Layout;
@@ -55,6 +56,8 @@ struct Config {
     /// Seconds a player may take no bytes before its connection is dropped, for every
     /// stream served; zero for never.
     stream_idle_timeout: Option<u64>,
+    /// Rewrite a Matroska file's lost bytes as Void elements; on when not given.
+    matroska_hole_fill: Option<bool>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -85,7 +88,6 @@ struct Held {
     kept: bool,
     password: Option<String>,
     release: Arc<Opened>,
-    window: u32,
 }
 
 impl Usenet {
@@ -96,7 +98,7 @@ impl Usenet {
                 Ok(json(200, &()))
             }
             ("GET", ["stats"]) => {
-                let (engine, _) = self.engine()?;
+                let engine = self.engine()?;
                 let providers: Vec<Value> = engine
                     .counters()
                     .map_err(failure)?
@@ -138,7 +140,7 @@ impl Usenet {
                 self.health.lock().unwrap().remove(&hash);
                 self.streams.close(|(h, _)| *h == hash);
                 self.releases.lock().unwrap().remove(&hash);
-                if let Ok((engine, _)) = self.engine() {
+                if let Ok(engine) = self.engine() {
                     engine.forget(hash);
                 }
                 Ok(json(200, &()))
@@ -152,18 +154,21 @@ impl Usenet {
                     Some(_) => None,
                     None => Some(held.file(&key.1)?),
                 };
+                let (window, fill) = self.stream_settings();
                 let shared = self.streams.get(key, || {
-                    let (name, layout, checks) = file.ok_or(Failure(409, "the stream just closed".into()))?;
-                    let mut stream = held.release.stream(name, layout, checks);
-                    stream.set_window(held.window);
+                    let file = file.ok_or(Failure(409, "the stream just closed".into()))?;
+                    let mut stream = held.release.stream(file.name, file.layout, file.checks);
+                    stream.set_window(window);
+                    if fill && file.matroska {
+                        stream.fill_matroska();
+                    }
                     Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
                 })?;
                 Ok(Reply::Source(shared))
             }
             ("POST", ["releases", hash, "files", selector, "warm"]) => {
                 let held = self.held(release_hash(hash)?)?;
-                let (_, layout, _) = held.file(&decode(selector, false))?;
-                held.release.warm(layout);
+                held.release.warm(held.file(&decode(selector, false))?.layout);
                 Ok(json(200, &()))
             }
             _ => Err(Failure(404, "no such endpoint".into())),
@@ -228,22 +233,32 @@ impl Usenet {
         Ok(())
     }
 
-    fn engine(&self) -> Result<(Arc<Engine>, u32), Failure> {
+    fn engine(&self) -> Result<Arc<Engine>, Failure> {
         let running = self.running.lock().unwrap();
         let running = running.as_ref().ok_or(Failure(409, "no usenet configuration".into()))?;
-        Ok((running.engine.clone(), running.config.prefetch_segments.unwrap_or(WINDOW)))
+        Ok(running.engine.clone())
+    }
+
+    /// The read-ahead window, and whether Matroska damage is rewritten, for new streams.
+    fn stream_settings(&self) -> (u32, bool) {
+        let running = self.running.lock().unwrap();
+        let config = running.as_ref().map(|r| &r.config);
+        (
+            config.and_then(|c| c.prefetch_segments).unwrap_or(WINDOW),
+            config.and_then(|c| c.matroska_hole_fill).unwrap_or(true),
+        )
     }
 
     /// Imports an NZB, or answers with the release already imported with that password.
     fn add(&self, body: &[u8], password: Option<String>) -> Result<(ContentHash, Arc<Held>), Failure> {
-        let (engine, window) = self.engine()?;
+        let engine = self.engine()?;
         let nzb = Nzb::parse(body).map_err(|e| Failure::bad(&e.to_string()))?;
         let hash = nzb.hash;
         if let Some(held) = self.releases.lock().unwrap().get(&hash).filter(|h| h.password == password) {
             return Ok((hash, held.clone()));
         }
         let added = engine.add(nzb, body, password.as_deref()).map_err(failure)?;
-        Ok((hash, self.hold(&engine, added, window)?))
+        Ok((hash, self.hold(&engine, added)?))
     }
 
     /// A release in memory, or kept by the engine from before.
@@ -251,12 +266,12 @@ impl Usenet {
         if let Some(held) = self.releases.lock().unwrap().get(&hash) {
             return Ok(held.clone());
         }
-        let (engine, window) = self.engine()?;
+        let engine = self.engine()?;
         let added = engine.stored(hash).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
-        self.hold(&engine, added, window)
+        self.hold(&engine, added)
     }
 
-    fn hold(&self, engine: &Arc<Engine>, added: Added, window: u32) -> Result<Arc<Held>, Failure> {
+    fn hold(&self, engine: &Arc<Engine>, added: Added) -> Result<Arc<Held>, Failure> {
         let hash = added.hash;
         self.health.lock().unwrap().entry(hash).or_default().missing = Runs::from(&added.release.holes);
         let held = Arc::new(Held {
@@ -265,7 +280,6 @@ impl Usenet {
             took: added.took,
             kept: added.kept,
             release: engine.open(added.release),
-            window,
         });
         // A configuration change while importing stopped the engine this was opened on.
         let current = self.running.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(&r.engine, engine));
@@ -307,7 +321,8 @@ impl Held {
     }
 
     /// A posted file by its index, or a file inside an archive by its path.
-    fn file(&self, selector: &str) -> Result<(String, Layout, Vec<Check>), Failure> {
+    fn file(&self, selector: &str) -> Result<File, Failure> {
+        let matroska = |kind: &FileType| kind.format.as_deref() == Some("matroska");
         if let Ok(index) = selector.parse::<u32>()
             && let Some(f) = self.listing.files.iter().find(|f| f.index == index && servable(f))
         {
@@ -318,8 +333,12 @@ impl Held {
                     None => return Err(Failure(409, "no article shows the file's size".into())),
                 },
             };
-            let name = f.name.as_deref().map_or_else(|| format!("file{index}"), short);
-            return Ok((name, Layout::posted(f.index, size), Vec::new()));
+            return Ok(File {
+                name: f.name.as_deref().map_or_else(|| format!("file{index}"), short),
+                layout: Layout::posted(f.index, size),
+                checks: Vec::new(),
+                matroska: matroska(&f.kind),
+            });
         }
         let inner = self
             .listing
@@ -327,11 +346,24 @@ impl Held {
             .iter()
             .flat_map(|f| &f.inner)
             .find(|i| i.path == selector && i.streamable());
-        match inner.and_then(|i| Some((short(&i.path), i.layout.clone()?, i.checks.clone()))) {
-            Some(file) => Ok(file),
-            None => Err(Failure(404, "no such file".into())),
-        }
+        let file = inner.and_then(|i| {
+            Some(File {
+                name: short(&i.path),
+                layout: i.layout.clone()?,
+                checks: i.checks.clone(),
+                matroska: matroska(&i.kind),
+            })
+        });
+        file.ok_or(Failure(404, "no such file".into()))
     }
+}
+
+/// A file of a release, as a stream of it needs.
+struct File {
+    name: String,
+    layout: Layout,
+    checks: Vec<Check>,
+    matroska: bool,
 }
 
 /// Gathers what the engine reports about each release, keeping missing articles with it.
