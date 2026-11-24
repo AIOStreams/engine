@@ -5,13 +5,14 @@ use crate::store::{Lookup, Store};
 use crate::tls::{self, Stream};
 use crate::upstream::Upstream;
 use rustls::ServerConfig;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHUNK: usize = 64 << 10;
 
@@ -32,9 +33,16 @@ struct Server {
     sent: AtomicU64,
     bodies: AtomicU64,
     missing: AtomicU64,
+    /// Articles asked of the upstream provider, found or not.
+    recorded: AtomicU64,
+    quiet: AtomicBool,
+    log: Option<Mutex<BufWriter<File>>>,
+    started: Instant,
+    connections: AtomicU64,
 }
 
-pub fn run(args: &Args) -> Result<(), String> {
+/// Starts serving on its own threads; returns the address it listens on.
+pub fn start(args: &Args) -> Result<SocketAddr, String> {
     let store = Store::open(Path::new(args.required("store")?)).map_err(|e| e.to_string())?;
     let login = match (args.get("user"), args.get("pass")) {
         (Some(u), Some(p)) => Some((u.to_string(), p.to_string())),
@@ -64,32 +72,45 @@ pub fn run(args: &Args) -> Result<(), String> {
         sent: AtomicU64::new(0),
         bodies: AtomicU64::new(0),
         missing: AtomicU64::new(0),
+        recorded: AtomicU64::new(0),
+        quiet: AtomicBool::new(false),
+        log: args
+            .get("log")
+            .map(|path| File::create(path).map(|f| Mutex::new(BufWriter::new(f))))
+            .transpose()
+            .map_err(|e| format!("--log: {e}"))?,
+        started: Instant::now(),
+        connections: AtomicU64::new(0),
     });
     let listen = args.get("listen").unwrap_or("127.0.0.1:1119");
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
-    eprintln!(
-        "nntp-server on {}{}",
-        listener.local_addr().map_err(|e| e.to_string())?,
-        if server.tls.is_some() { " (TLS)" } else { "" }
-    );
-    let reporter = server.clone();
-    thread::spawn(move || reporter.report());
-    for tcp in listener.incoming().flatten() {
-        let server = server.clone();
-        thread::spawn(move || {
-            if let Err(e) = server.handle(tcp)
-                && !matches!(
-                    e.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                )
-            {
-                eprintln!("connection: {e}");
-            }
-        });
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    if args.has("quiet") {
+        server.quiet.store(true, Ordering::Relaxed);
+    } else {
+        eprintln!("nntp-server on {addr}{}", if server.tls.is_some() { " (TLS)" } else { "" });
+        let reporter = server.clone();
+        thread::spawn(move || reporter.report());
     }
-    Ok(())
+    thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let server = server.clone();
+            thread::spawn(move || {
+                if let Err(e) = server.handle(tcp)
+                    && !server.quiet.load(Ordering::Relaxed)
+                    && !matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    )
+                {
+                    eprintln!("connection: {e}");
+                }
+            });
+        }
+    });
+    Ok(addr)
 }
 
 impl Server {
@@ -101,6 +122,7 @@ impl Server {
             pace: self.rate.map(Pace::new),
             counted: false,
             rng: seed(),
+            id: self.connections.fetch_add(1, Ordering::Relaxed),
         };
         let result = self.session(&mut conn);
         if conn.counted {
@@ -159,6 +181,7 @@ impl Server {
                 }
                 "GROUP" => conn.reply(&format!("211 0 0 0 {}", arg.trim()))?,
                 "STAT" => {
+                    let asked = Instant::now();
                     let present = self.stat(id);
                     conn.wait(self.answer_latency(present), self.jitter);
                     conn.reply(&if present {
@@ -166,18 +189,24 @@ impl Server {
                     } else {
                         "430 no such article".into()
                     })?;
+                    self.log(conn.id, "STAT", id, if present { 223 } else { 430 }, 0, asked);
                 }
                 "BODY" => {
+                    let asked = Instant::now();
                     let article = self.article(id);
                     conn.wait(
                         self.answer_latency(matches!(article, Ok(Some(_)))),
                         self.jitter,
                     );
                     match article {
-                        Ok(Some(body)) => self.send_body(conn, id, &body)?,
+                        Ok(Some(body)) => {
+                            self.send_body(conn, id, &body)?;
+                            self.log(conn.id, "BODY", id, 222, body.len(), asked);
+                        }
                         Ok(None) => {
                             self.missing.fetch_add(1, Ordering::Relaxed);
                             conn.reply("430 no such article")?;
+                            self.log(conn.id, "BODY", id, 430, 0, asked);
                         }
                         Err(e) => conn.reply(&format!("503 upstream: {e}"))?,
                     }
@@ -217,6 +246,7 @@ impl Server {
                     return Ok(None);
                 };
                 let body = upstream.body(id)?;
+                self.recorded.fetch_add(1, Ordering::Relaxed);
                 match &body {
                     Some(b) => self.store.put(id, b)?,
                     None => self.store.put_missing(id)?,
@@ -273,6 +303,21 @@ impl Server {
         Ok(())
     }
 
+    /// One line per answered command: milliseconds since start, connection, verb,
+    /// message-id, status, body bytes and milliseconds taken.
+    fn log(&self, conn: u64, verb: &str, id: &str, status: u16, bytes: usize, asked: Instant) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let line = format!(
+            "{}\t{conn}\t{verb}\t{id}\t{status}\t{bytes}\t{}\n",
+            asked.duration_since(self.started).as_millis(),
+            asked.elapsed().as_millis()
+        );
+        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = log.write_all(line.as_bytes()).and_then(|_| log.flush());
+    }
+
     fn report(&self) {
         let mut last = 0;
         loop {
@@ -282,11 +327,12 @@ impl Server {
                 continue;
             }
             eprintln!(
-                "{} connections, {:.1} MiB/s, {} bodies, {} missing",
+                "{} connections, {:.1} MiB/s, {} bodies, {} missing, {} recorded",
                 self.active.load(Ordering::Relaxed),
                 (sent - last) as f64 / 5.0 / (1 << 20) as f64,
                 self.bodies.load(Ordering::Relaxed),
                 self.missing.load(Ordering::Relaxed),
+                self.recorded.load(Ordering::Relaxed),
             );
             last = sent;
         }
@@ -298,6 +344,7 @@ struct Conn {
     pace: Option<Pace>,
     counted: bool,
     rng: u64,
+    id: u64,
 }
 
 impl Conn {
