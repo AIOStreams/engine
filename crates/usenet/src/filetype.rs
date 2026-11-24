@@ -1,6 +1,8 @@
 //! What a posted or archived file is, from its first bytes and then its name.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
     Video,
     Audio,
@@ -10,7 +12,7 @@ pub enum Category {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileType {
     pub category: Category,
     /// The container or format, such as `matroska`, `mp4`, `flac`, `rar` or `par2`.

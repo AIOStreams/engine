@@ -1164,6 +1164,7 @@ dependencies = [
  "memchr",
  "regex",
  "rustls",
+ "serde",
  "sha1",
  "sha2",
  "webpki-roots",

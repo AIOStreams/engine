@@ -7,6 +7,7 @@ use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::layout::{Decrypt, Layout};
 use crate::read::Chunk;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,6 +32,16 @@ pub(crate) struct Posted {
     pub yenc_name: Option<String>,
 }
 
+/// What `Posted` learned of a file's articles, kept between runs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Grid {
+    pub segments: u32,
+    size: Option<u64>,
+    claim: Option<u64>,
+    part: Option<u64>,
+    hint: Option<u64>,
+}
+
 impl Posted {
     pub fn new(segments: u32) -> Posted {
         Posted {
@@ -45,15 +56,27 @@ impl Posted {
 
     /// The grid and size learned, without the articles.
     pub fn grid(&self) -> Posted {
-        Posted {
+        Posted::restored(self.saved())
+    }
+
+    pub fn saved(&self) -> Grid {
+        Grid {
             segments: self.segments,
-            articles: BTreeMap::new(),
-            failed: BTreeMap::new(),
             size: self.size,
             claim: self.claim,
             part: self.part,
             hint: self.hint,
-            yenc_name: None,
+        }
+    }
+
+    pub fn restored(grid: Grid) -> Posted {
+        Posted {
+            segments: grid.segments,
+            size: grid.size,
+            claim: grid.claim,
+            part: grid.part,
+            hint: grid.hint,
+            ..Posted::default()
         }
     }
 

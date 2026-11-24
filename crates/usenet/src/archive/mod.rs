@@ -6,6 +6,7 @@ pub mod names;
 pub mod rar;
 pub mod sevenz;
 
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// Bytes a parse needs that aren't in hand yet: a range of a posted file, wherever in
@@ -79,7 +80,7 @@ pub struct Entry {
     pub incomplete: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Crypt {
     /// AES-128-CBC with a key and IV derived from the password and this salt.
     Rar4 { salt: [u8; 8] },
@@ -90,7 +91,7 @@ pub enum Crypt {
     SevenZip { cycles: u8, salt: Vec<u8>, iv: [u8; 16], plain_offset: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Reason {
     Incomplete,
     Encrypted,

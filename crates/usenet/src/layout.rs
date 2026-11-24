@@ -2,8 +2,9 @@
 //! archives, files in archives in archives, and stored encrypted files.
 
 use crate::archive::Crypt;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     /// Runs of posted files, in order.
     Pieces(Vec<Piece>),
@@ -14,7 +15,7 @@ pub enum Layout {
 }
 
 /// A run of bytes: of a posted file in `Pieces`, of the parent layout in `Slice`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     pub file: u32,
     pub offset: u64,
@@ -24,7 +25,7 @@ pub struct Piece {
     pub inferred: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decrypt {
     pub cipher: Layout,
     pub crypt: Crypt,

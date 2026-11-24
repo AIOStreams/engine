@@ -11,13 +11,15 @@ use crate::read::{Check, Expect};
 use crate::fetch::FetchError;
 use crate::filetype::{self, FileType};
 use crate::layout::{Layout, Piece};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Archived files smaller than this are never typed by their bytes.
 const MAGIC_MIN: u64 = 1 << 20;
 const MAGIC_MAX: usize = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listing {
     pub files: Vec<Listed>,
     pub streamable: bool,
@@ -27,18 +29,18 @@ pub struct Listing {
     pub unavailable: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listed {
     pub index: u32,
     pub name: Option<String>,
     pub size: u64,
     pub exact: bool,
     pub kind: FileType,
-    pub error: Option<&'static str>,
+    pub error: Option<Cow<'static, str>>,
     pub inner: Vec<Inner>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Inner {
     pub path: String,
     pub size: u64,
@@ -186,7 +188,7 @@ impl Import {
                     name: self.names[i as usize].clone(),
                     size: posted.size().unwrap_or(self.nzb.files[i as usize].encoded_size),
                     exact: posted.size().is_some(),
-                    error: missing.then_some("article_not_found"),
+                    error: missing.then_some(Cow::Borrowed("article_not_found")),
                     kind,
                     inner: Vec::new(),
                 }
@@ -227,10 +229,10 @@ impl Import {
                     let volumes = set.kind.volumes();
                     let culprits: Vec<u32> = solved.missing.iter().filter_map(|&v| volumes[v].posted).collect();
                     for &c in &culprits {
-                        files[c as usize].error.get_or_insert("article_not_found");
+                        files[c as usize].error.get_or_insert(Cow::Borrowed("article_not_found"));
                     }
                     if culprits.is_empty() {
-                        files[rep].error.get_or_insert("article_not_found");
+                        files[rep].error.get_or_insert(Cow::Borrowed("article_not_found"));
                     }
                 }
                 if let Some(f @ (Failure::Encrypted | Failure::BadPassword)) = solved.failure

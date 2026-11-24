@@ -10,7 +10,8 @@ use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::layout::Layout;
 use crate::nzb::Nzb;
-use crate::store::{Posted, Store, View};
+use crate::store::{Grid, Posted, Store, View};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ const HEAD: u64 = 64 << 10;
 
 /// Bytes the import placed by the geometry of the volumes around them rather than read
 /// from their own volume: none is served before that volume's head shows them there.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
     /// The posted bytes it vouches for.
     pub covers: Layout,
@@ -32,7 +33,7 @@ pub struct Check {
 }
 
 /// The first block a checked volume's head must show: a continuation of `name`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expect {
     pub name: String,
     /// Where its bytes start in the volume, and how many there are.
@@ -57,9 +58,37 @@ pub struct Release {
     pub(crate) files: Vec<Posted>,
 }
 
+/// What a release's files need besides its NZB, kept between runs.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Saved {
+    pub password: Option<String>,
+    grids: Vec<Grid>,
+}
+
 impl Release {
     pub fn keys(&self) -> &Keys {
         &self.keys
+    }
+
+    pub fn save(&self) -> Saved {
+        Saved {
+            password: self.keys.password().map(str::to_string),
+            grids: self.files.iter().map(Posted::saved).collect(),
+        }
+    }
+
+    /// Gives the NZB back when `saved` is another NZB's.
+    pub fn restore(nzb: Nzb, saved: Saved) -> Result<Release, Nzb> {
+        let fits = saved.grids.len() == nzb.files.len()
+            && saved.grids.iter().zip(&nzb.files).all(|(g, f)| g.segments as usize == f.segments.len());
+        if !fits {
+            return Err(nzb);
+        }
+        Ok(Release {
+            keys: Keys::new(saved.password.as_deref()),
+            files: saved.grids.into_iter().map(Posted::restored).collect(),
+            nzb,
+        })
     }
 }
 
