@@ -19,7 +19,8 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   nntp-server serve --store <dir> [--listen 127.0.0.1:1119] [--tls]
       [--user <name> --pass <password>] [--max-conns <n>]
-      [--latency <ms>] [--jitter <ms>] [--rate <size/s per connection>] [--total-rate <size/s>]
+      [--latency <ms>] [--miss-latency <ms>] [--jitter <ms>]
+      [--rate <size/s per connection>] [--total-rate <size/s>]
       [--missing <fraction>] [--missing-ids <file>] [--stat-lies] [--corrupt <fraction>]
       [--stall <fraction> --stall-ms <ms>] [--drop <fraction>]
       [--upstream-env <PREFIX>]   record misses from the provider in PREFIX_HOST, _PORT,

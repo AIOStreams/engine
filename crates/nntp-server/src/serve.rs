@@ -24,6 +24,7 @@ struct Server {
     /// Connections a user may hold; 0 is no limit.
     max_conns: usize,
     latency: Duration,
+    miss_latency: Option<Duration>,
     jitter: Duration,
     rate: Option<u64>,
     total: Option<Pace>,
@@ -51,6 +52,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         login,
         max_conns: args.number("max-conns", 0)?,
         latency: Duration::from_millis(args.number("latency", 0)?),
+        miss_latency: args
+            .get("miss-latency")
+            .map(|v| v.parse().map(Duration::from_millis))
+            .transpose()
+            .map_err(|_| "--miss-latency: bad number")?,
         jitter: Duration::from_millis(args.number("jitter", 0)?),
         rate: args.size("rate")?,
         total: args.size("total-rate")?.map(Pace::new),
@@ -153,8 +159,8 @@ impl Server {
                 }
                 "GROUP" => conn.reply(&format!("211 0 0 0 {}", arg.trim()))?,
                 "STAT" => {
-                    conn.wait(self.latency, self.jitter);
                     let present = self.stat(id);
+                    conn.wait(self.answer_latency(present), self.jitter);
                     conn.reply(&if present {
                         format!("223 0 <{id}>")
                     } else {
@@ -162,8 +168,12 @@ impl Server {
                     })?;
                 }
                 "BODY" => {
-                    conn.wait(self.latency, self.jitter);
-                    match self.article(id) {
+                    let article = self.article(id);
+                    conn.wait(
+                        self.answer_latency(matches!(article, Ok(Some(_)))),
+                        self.jitter,
+                    );
+                    match article {
                         Ok(Some(body)) => self.send_body(conn, id, &body)?,
                         Ok(None) => {
                             self.missing.fetch_add(1, Ordering::Relaxed);
@@ -174,6 +184,14 @@ impl Server {
                 }
                 _ => conn.reply("500 command not supported")?,
             }
+        }
+    }
+
+    /// Real providers take far longer to answer 430 than to find an article.
+    fn answer_latency(&self, present: bool) -> Duration {
+        match (present, self.miss_latency) {
+            (false, Some(miss)) => miss,
+            _ => self.latency,
         }
     }
 
