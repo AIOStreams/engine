@@ -1,6 +1,12 @@
-use crate::Time;
+use super::Torrent;
+use super::pieces::Pieces;
+use crate::action::{Action, Event};
+use crate::ctx::Ctx;
 use crate::id::ConnId;
-use crate::wire::metadata::{MAX_SIZE, PIECE_SIZE};
+use crate::wire::Message;
+use crate::wire::metadata::{MAX_SIZE, MetadataMessage, PIECE_SIZE};
+use crate::{Metainfo, Time};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Pieces of the info dictionary asked per peer at once.
@@ -98,6 +104,107 @@ impl MetadataFetch {
     /// The assembled dictionary didn't match the info hash; start again.
     pub fn reset(&mut self) {
         *self = MetadataFetch::default();
+    }
+}
+
+impl Torrent {
+    pub(super) fn serve_metadata(&mut self, conn: ConnId, piece: u32, ctx: &mut Ctx) {
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        let Some(theirs) = p.ext.as_ref().map(|e| e.ut_metadata).filter(|id| *id != 0) else {
+            return;
+        };
+        let info = self.meta.as_ref().map(|m| m.info_bytes());
+        let start = piece as usize * PIECE_SIZE;
+        let message = match info {
+            Some(info) if start < info.len() => MetadataMessage::Data {
+                piece,
+                total_size: info.len() as u32,
+                data: info[start..(start + PIECE_SIZE).min(info.len())].to_vec(),
+            },
+            _ => MetadataMessage::Reject(piece),
+        };
+        let mut payload = Vec::new();
+        message.write(&mut payload);
+        p.send(&Message::Extended(theirs, payload), ctx.out);
+    }
+
+    pub(super) fn ask_metadata(&mut self, conn: ConnId, ctx: &mut Ctx) {
+        if self.meta.is_some() {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return;
+        };
+        let Some(theirs) = p.ext.as_ref().map(|e| e.ut_metadata).filter(|id| *id != 0) else {
+            return;
+        };
+        for piece in self
+            .fetch
+            .next_for(conn, p.metadata_inflight as usize, ctx.now)
+        {
+            let mut payload = Vec::new();
+            MetadataMessage::Request(piece).write(&mut payload);
+            p.send(&Message::Extended(theirs, payload), ctx.out);
+            p.metadata_inflight += 1;
+        }
+    }
+
+    pub(super) fn on_info(&mut self, info: Vec<u8>, ctx: &mut Ctx) {
+        match Metainfo::from_info(&info) {
+            Ok(meta) if meta.matches(self.hash) => {
+                self.set_meta(Arc::new(meta.known_as(self.hash)), ctx)
+            }
+            _ => {
+                log::debug!(
+                    "{}: metadata from peers did not match the info hash",
+                    self.hash
+                );
+                self.fetch.reset();
+                for p in self.peers.values_mut() {
+                    p.metadata_inflight = 0;
+                }
+            }
+        }
+    }
+
+    fn set_meta(&mut self, meta: Arc<Metainfo>, ctx: &mut Ctx) {
+        let n = meta.piece_count();
+        let mut pieces = Pieces::new(meta.clone());
+        for p in self.peers.values_mut() {
+            p.holdings.resolve(n);
+            if p.holdings.is_all() {
+                pieces.seeds += 1;
+            } else {
+                for piece in p.holdings.ones(n) {
+                    pieces.add_availability(piece);
+                }
+            }
+        }
+        self.private = meta.is_private();
+        self.name = Some(meta.name().to_string());
+        self.pieces = Some(pieces);
+        self.meta = Some(meta.clone());
+        if let Some(k) = &mut self.keep {
+            k.resolve(&meta);
+        }
+        self.open_cache(ctx);
+        ctx.out.emit(Event::Metadata {
+            torrent: self.hash,
+            name: meta.name().to_string(),
+            files: meta.files().len(),
+            piece_length: meta.piece_length(),
+        });
+        self.resolve_streams(ctx);
+        self.waiters.retain(|w| {
+            if w.at.is_none() {
+                ctx.out.act(Action::Wake(w.reader));
+            }
+            w.at.is_some()
+        });
+        self.wants_dirty = true;
+        self.ask_layers(ctx);
     }
 }
 

@@ -1,12 +1,15 @@
 //! Which block goes to which peer.
 
-use super::demand::Want;
+use super::Torrent;
+use super::demand::{self, Stream, Want};
 use super::pieces::{Block, Pieces};
 use crate::Time;
 use crate::action::Outbox;
+use crate::ctx::Ctx;
 use crate::id::{ConnId, IdMap};
 use crate::peer::{Inflight, Peer};
 use crate::wire::{BLOCK, BlockRef, Message};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// Rate assumed for a peer not yet measured.
@@ -421,4 +424,94 @@ pub(crate) fn expire(peers: &mut IdMap<ConnId, Peer>, pieces: &mut Pieces, now: 
         }
     }
     expired
+}
+
+/// Pieces of kept files fetched at once in the background.
+const MIN_FILL: usize = 2;
+const MAX_FILL: usize = 32;
+
+impl Torrent {
+    pub(super) fn refresh_wants(&mut self, memory: u64) {
+        if !self.wants_dirty {
+            return;
+        }
+        self.wants_dirty = false;
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let mut streams: Vec<&Stream> = self.streams.iter().filter(|s| s.file.is_some()).collect();
+        streams.sort_by_key(|s| std::cmp::Reverse(s.last_read));
+        let store = &self.store;
+        let needs = |piece: u32, from: u64, to: u64| {
+            let base = meta.piece_offset(piece);
+            pieces.needs(piece) && !store.covers(piece, (from - base) as u32, (to - base) as u32)
+        };
+        self.wants = demand::wanted(&streams, meta, needs, memory);
+        let piece_length = meta.piece_length() as u64;
+        if let Some(k) = self.keep.as_mut()
+            && self.cache_open
+            && self.cached.has_room_to_write(piece_length)
+        {
+            let window = ((memory / 2 / piece_length) as usize).clamp(MIN_FILL, MAX_FILL);
+            let wanted: HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
+            for piece in k.fill(&self.cached, window, |p| pieces.needs(p)) {
+                if !wanted.contains(&piece) {
+                    self.wants.push(Want {
+                        piece,
+                        urgent: false,
+                        reverse: false,
+                        due: Duration::MAX,
+                    });
+                }
+            }
+        }
+        for &piece in self.doubts.keys() {
+            if pieces.needs(piece) && !self.wants.iter().any(|w| w.piece == piece) {
+                self.wants.push(Want {
+                    piece,
+                    urgent: false,
+                    reverse: false,
+                    due: Duration::MAX,
+                });
+            }
+        }
+        self.urgent = self
+            .wants
+            .iter()
+            .filter(|w| w.urgent)
+            .map(|w| w.piece)
+            .collect();
+        let wanted: HashSet<u32> = self.wants.iter().map(|w| w.piece).collect();
+        let stale: Vec<u32> = pieces
+            .partials()
+            .map(|(p, _)| p)
+            .filter(|p| !wanted.contains(p))
+            .collect();
+        for piece in stale {
+            pieces.abandon(piece);
+        }
+    }
+
+    /// Hands out blocks for whatever changed since the last pass.
+    pub fn assign(&mut self, ctx: &mut Ctx) {
+        self.assign_due = false;
+        self.refresh_wants(ctx.memory);
+        let Some(pieces) = self.pieces.as_mut() else {
+            return;
+        };
+        if self.wants.is_empty() {
+            return;
+        }
+        let started = pieces.partial_bytes();
+        assign(&mut self.peers, pieces, &self.wants, ctx.now, ctx.out);
+        if pieces.partial_bytes() > started {
+            self.evict(ctx.memory);
+        }
+        self.fetch_web(ctx);
+    }
+
+    /// A stream is waiting for its first bytes.
+    pub(super) fn starting(&self) -> bool {
+        self.streams.iter().any(|s| s.delivered == 0)
+    }
 }

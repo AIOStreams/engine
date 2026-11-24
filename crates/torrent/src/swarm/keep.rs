@@ -1,5 +1,7 @@
+use super::Torrent;
 use crate::Metainfo;
 use crate::bitfield::Bitfield;
+use crate::ctx::Ctx;
 use crate::store::DiskCache;
 use std::time::Duration;
 
@@ -113,5 +115,28 @@ impl Keep {
         self.checked = cached.len();
         self.completed = cached.doubted.is_empty() && pieces.ones().all(|p| cached.contains(p));
         self.completed
+    }
+}
+
+impl Torrent {
+    /// Keeps the torrent's files from now on: its store reopens as those files.
+    pub fn keep(&mut self, files: Option<Vec<usize>>, prior: Totals, ctx: &mut Ctx) {
+        let mut keep = Keep::new(files, prior);
+        if let Some(meta) = &self.meta {
+            keep.resolve(meta);
+        }
+        self.keep = Some(keep);
+        self.close_cache(ctx);
+        self.open_cache(ctx);
+        self.wants_dirty = true;
+        self.assign_due = true;
+    }
+
+    pub fn is_kept(&self) -> bool {
+        self.keep.is_some()
+    }
+
+    pub fn is_filling(&self) -> bool {
+        self.keep.as_ref().is_some_and(|k| !k.completed)
     }
 }
