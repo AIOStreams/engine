@@ -47,7 +47,18 @@ pub(crate) enum Command {
     Bound { reader: u64, end: u64 },
     Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Read> },
     DropReader(u64),
+    Size { release: u64, file: u32, reply: SyncSender<Sized> },
     Stop,
+}
+
+/// A posted file's exact size, or `None` when no article shows it.
+pub(crate) type Sized = Result<Option<u64>, FetchError>;
+
+/// A fetch for a posted file's size.
+struct Sizing {
+    release: u64,
+    part: Part,
+    reply: SyncSender<Sized>,
 }
 
 /// A reader and the read it has yet to answer.
@@ -79,6 +90,7 @@ pub(crate) struct Reactor {
     /// Fetches for readers, both ways.
     reads: HashMap<FetchId, (u64, Part)>,
     parts: HashMap<(u64, Part), FetchId>,
+    sizings: HashMap<FetchId, Sizing>,
 }
 
 /// The session as the sockets see it.
@@ -110,6 +122,7 @@ impl Reactor {
             readers: HashMap::new(),
             reads: HashMap::new(),
             parts: HashMap::new(),
+            sizings: HashMap::new(),
         }
     }
 
@@ -208,6 +221,15 @@ impl Reactor {
                     }
                 },
                 Ok(Command::DropReader(id)) => self.drop_reader(id),
+                Ok(Command::Size { release, file, reply }) => match self.releases.get(&release) {
+                    Some(r) if r.known_size(file).is_some() => {
+                        let _ = reply.try_send(Ok(r.known_size(file)));
+                    }
+                    Some(_) => self.size_from(release, Part { file, segment: 0 }, reply, now),
+                    None => {
+                        let _ = reply.try_send(Ok(None));
+                    }
+                },
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => return true,
             }
@@ -259,6 +281,8 @@ impl Reactor {
                             open.reader.fetched(part, result);
                         }
                         self.pump(reader, now);
+                    } else if let Some(sizing) = self.sizings.remove(&fetch) {
+                        self.sized(sizing, result, now);
                     }
                 }
             }
@@ -285,19 +309,39 @@ impl Reactor {
             }
         }
         for part in open.reader.poll_fetch() {
-            let file = &release.nzb.files[part.file as usize];
-            let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
-            let request = Request {
-                id: segment.id.to_string(),
-                part: segment.number,
-                bytes: segment.bytes,
-                priority: Priority::High,
-                release: Some(release.nzb.hash),
-                keep: None,
-            };
-            let fetch = self.session.fetch(request, now);
+            let fetch = self.session.fetch(request(release, part), now);
             self.reads.insert(fetch, (id, part));
             self.parts.insert((id, part), fetch);
+        }
+    }
+
+    /// Fetches the article of a posted file that may show its size: the first, whose
+    /// yEnc header states it, then the last, which ends there.
+    fn size_from(&mut self, release: u64, part: Part, reply: SyncSender<Sized>, now: Time) {
+        let Some(r) = self.releases.get(&release) else { return };
+        let fetch = self.session.fetch(request(r, part), now);
+        self.sizings.insert(fetch, Sizing { release, part, reply });
+    }
+
+    fn sized(&mut self, sizing: Sizing, result: Fetched, now: Time) {
+        let Some(release) = self.releases.get_mut(&sizing.release) else { return };
+        let article = match result {
+            Ok(article) => article,
+            Err(e) => {
+                let _ = sizing.reply.try_send(Err(e));
+                return;
+            }
+        };
+        release.learn(sizing.part, article);
+        let last = release.segments(sizing.part.file).saturating_sub(1);
+        match release.known_size(sizing.part.file) {
+            None if sizing.part.segment < last => {
+                let part = Part { segment: last, ..sizing.part };
+                self.size_from(sizing.release, part, sizing.reply, now);
+            }
+            size => {
+                let _ = sizing.reply.try_send(Ok(size));
+            }
         }
     }
 
@@ -309,6 +353,19 @@ impl Reactor {
             self.reads.remove(&fetch);
             self.session.cancel(fetch);
         }
+    }
+}
+
+fn request(release: &Release, part: Part) -> Request {
+    let file = &release.nzb.files[part.file as usize];
+    let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
+    Request {
+        id: segment.id.to_string(),
+        part: segment.number,
+        bytes: segment.bytes,
+        priority: Priority::High,
+        release: Some(release.nzb.hash),
+        keep: None,
     }
 }
 

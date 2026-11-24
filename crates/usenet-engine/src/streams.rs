@@ -59,6 +59,20 @@ impl Opened {
             window: WINDOW,
         }
     }
+
+    /// A posted file's exact size, from its first or last article when the import didn't
+    /// learn it; `None` when neither shows it.
+    pub fn posted_size(&self, file: u32) -> Result<Option<u64>, crate::Error> {
+        let (reply, answer) = sync_channel(1);
+        if !self.shared.send(Command::Size { release: self.id, file, reply }) {
+            return Err(crate::Error::Stopped);
+        }
+        match answer.recv_timeout(DEADLINE) {
+            Ok(sized) => sized.map_err(crate::Error::Fetch),
+            Err(RecvTimeoutError::Timeout) => Err(crate::Error::TimedOut),
+            Err(RecvTimeoutError::Disconnected) => Err(crate::Error::Stopped),
+        }
+    }
 }
 
 impl Drop for Opened {
