@@ -20,8 +20,13 @@ pub enum Action {
     Send { to: SocketAddr, data: Vec<u8> },
     /// Resolve a host name, then call `resolved`.
     Resolve { id: u64, host: String, port: u16 },
-    /// An HTTP(S) GET, then call `fetched`.
-    Get { id: u64, url: String },
+    /// An HTTP(S) GET, of only the bytes from the first to the last of `range` when
+    /// given, then call `fetched`.
+    Get {
+        id: u64,
+        url: String,
+        range: Option<(u64, u64)>,
+    },
     /// SHA-1 of the data, then call `hashed`.
     Hash { id: u64, data: Chunk },
     /// Open the torrent's disk store, then call `restore_cache` with the pieces it

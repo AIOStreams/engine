@@ -26,5 +26,7 @@ pub(crate) struct Ctx<'a> {
     /// This torrent's share of the disk cache.
     pub disk: u64,
     pub loads: &'a mut IdMap<u64, (InfoHash, u32)>,
+    /// Web seed requests in flight: id to torrent.
+    pub web: &'a mut IdMap<u64, InfoHash>,
     pub upload: &'a mut Bucket,
 }

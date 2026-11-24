@@ -10,6 +10,7 @@ pub struct Source {
     pub(crate) metainfo: Option<Arc<Metainfo>>,
     pub(crate) trackers: Vec<String>,
     pub(crate) peers: Vec<SocketAddr>,
+    pub(crate) web_seeds: Vec<String>,
     pub(crate) name: Option<String>,
 }
 
@@ -20,6 +21,7 @@ impl Source {
             metainfo: None,
             trackers: Vec::new(),
             peers: Vec::new(),
+            web_seeds: Vec::new(),
             name: None,
         }
     }
@@ -27,6 +29,7 @@ impl Source {
     pub fn metainfo(meta: Metainfo) -> Source {
         let mut source = Source::hash(meta.info_hash());
         source.trackers = meta.trackers().to_vec();
+        source.web_seeds = meta.web_seeds().to_vec();
         source.name = Some(meta.name().to_string());
         source.metainfo = Some(Arc::new(meta));
         source
@@ -40,6 +43,7 @@ impl Source {
             let mut source = Source::hash(magnet.info_hash);
             source.trackers = magnet.trackers;
             source.peers = magnet.peers;
+            source.web_seeds = magnet.web_seeds;
             source.name = magnet.name;
             return Ok(source);
         }
@@ -101,6 +105,11 @@ impl Source {
         }
         for addr in other.peers {
             self = self.peer(addr);
+        }
+        for url in other.web_seeds {
+            if !self.web_seeds.contains(&url) {
+                self.web_seeds.push(url);
+            }
         }
         self.metainfo = self.metainfo.or(other.metainfo);
         self.name = self.name.or(other.name);

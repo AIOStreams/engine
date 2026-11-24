@@ -197,7 +197,11 @@ impl Trackers {
                 };
                 let id = out.id();
                 self.gets.insert(id, (url.to_string(), job));
-                out.act(Action::Get { id, url: target });
+                out.act(Action::Get {
+                    id,
+                    url: target,
+                    range: None,
+                });
             }
             Kind::Udp => {
                 if now < t.down_until {

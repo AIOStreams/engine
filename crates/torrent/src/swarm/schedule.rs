@@ -102,16 +102,19 @@ pub(crate) fn assign(
             {
                 p.owner = Some(c.conn);
             }
-            request(
-                peers.get_mut(&c.conn).unwrap(),
-                pieces,
-                want.piece,
-                block,
-                now,
-                out,
-            );
+            let peer = peers.get_mut(&c.conn).unwrap();
+            request(peer, pieces, want.piece, block, now, out);
             c.room -= 1;
             c.queued += 1;
+            // A web seed takes the rest of the piece: it is cheapest asked for long runs.
+            while peer.is_web()
+                && c.room > 0
+                && let Some(next) = pieces.ask(want.piece, c.conn, want.reverse, now)
+            {
+                request(peer, pieces, want.piece, next, now, out);
+                c.room -= 1;
+                c.queued += 1;
+            }
             if c.room == 0 {
                 open -= 1;
             }
@@ -345,7 +348,8 @@ pub(super) fn racer(
     peers
         .values()
         .filter(|p| !busy.contains(&Some(p.conn)) && !avoid.contains(&p.conn))
-        .filter(|p| p.can_request() && p.has(piece))
+        // A web seed fetches its blocks in long runs, so a copy asked of it arrives late.
+        .filter(|p| p.can_request() && p.has(piece) && !p.is_web())
         .filter(|p| p.inflight.len() < p.reqq() as usize)
         .filter(|p| !any_proven || p.proven(best))
         .map(|p| (p.conn, p.eta(p.inflight.len(), PRIOR_RATE, now)))

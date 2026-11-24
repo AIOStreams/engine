@@ -20,12 +20,28 @@ use ureq::unversioned::transport::{
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY: u64 = 4 << 20;
+/// Web seed fetches at once, across torrents.
+const WEB_FETCHES: usize = 6;
 
 pub(crate) enum Job {
-    Resolve { id: u64, host: String, port: u16 },
-    Get { id: u64, url: String },
-    Hash { id: u64, data: Chunk },
-    Write { path: PathBuf, bytes: Vec<u8> },
+    Resolve {
+        id: u64,
+        host: String,
+        port: u16,
+    },
+    Get {
+        id: u64,
+        url: String,
+        range: Option<(u64, u64)>,
+    },
+    Hash {
+        id: u64,
+        data: Chunk,
+    },
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
 }
 
 pub(crate) enum Done {
@@ -57,10 +73,11 @@ pub(crate) enum Done {
     },
 }
 
-/// Threads for the work the reactor must not wait on: hashing on its own pool,
-/// so it never queues behind a slow name lookup or tracker.
+/// Threads for the work the reactor must not wait on. Hashing and web seeds have pools
+/// of their own, so neither queues behind a slow name lookup or tracker.
 pub(crate) struct Workers {
     hash: Sender<Job>,
+    web: Sender<Job>,
     io: Sender<Job>,
 }
 
@@ -91,6 +108,13 @@ impl Workers {
         };
         Workers {
             hash: pool("hash", hashers, done.clone(), waker.clone(), agent.clone()),
+            web: pool(
+                "web",
+                WEB_FETCHES,
+                done.clone(),
+                waker.clone(),
+                agent.clone(),
+            ),
             io: pool("io", io, done, waker, agent),
         }
     }
@@ -98,6 +122,7 @@ impl Workers {
     pub fn run(&self, job: Job) {
         let queue = match job {
             Job::Hash { .. } => &self.hash,
+            Job::Get { range: Some(_), .. } => &self.web,
             _ => &self.io,
         };
         let _ = queue.send(job);
@@ -141,9 +166,9 @@ fn work(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, waker: &Waker, agent: 
                     .unwrap_or_default();
                 Done::Resolved { id, addrs }
             }
-            Job::Get { id, url } => Done::Fetched {
+            Job::Get { id, url, range } => Done::Fetched {
                 id,
-                result: get(agent, &url),
+                result: get(agent, &url, range),
             },
             Job::Write { path, bytes } => {
                 if let Err(e) = state::write_file(&path, &bytes) {
@@ -159,15 +184,31 @@ fn work(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, waker: &Waker, agent: 
     }
 }
 
-fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+/// A server that ignores `range` fails, unless the range was its whole file.
+fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+    let mut request = agent.get(url);
+    if let Some((first, last)) = range {
+        request = request.header("Range", format!("bytes={first}-{last}"));
+    }
+    let mut response = request.call().map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let wanted = range.map(|(first, last)| last + 1 - first);
+    let whole = status == 200 && range.is_some_and(|(first, _)| first == 0);
+    if wanted.is_some() && status != 206 && !whole {
+        return Err(format!("answered {status} to a range"));
+    }
     let mut body = Vec::new();
     response
         .body_mut()
         .as_reader()
-        .take(MAX_BODY)
+        .take(wanted.map_or(MAX_BODY, |n| n + 1))
         .read_to_end(&mut body)
         .map_err(|e| e.to_string())?;
+    if let Some(n) = wanted
+        && body.len() as u64 != n
+    {
+        return Err(format!("sent {} bytes for a range of {n}", body.len()));
+    }
     Ok(body)
 }
 

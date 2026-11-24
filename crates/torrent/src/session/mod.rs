@@ -46,6 +46,7 @@ pub struct Session {
     now: Time,
     online: bool,
     loads: IdMap<u64, (InfoHash, u32)>,
+    web: IdMap<u64, InfoHash>,
     /// Each torrent's share of the disk cache.
     disk_share: u64,
     upload: Bucket,
@@ -72,6 +73,7 @@ macro_rules! ctx {
             online: $self.online,
             disk: $self.disk_share,
             loads: &mut $self.loads,
+            web: &mut $self.web,
             upload: &mut $self.upload,
         }
     };
@@ -117,6 +119,7 @@ impl Session {
             now,
             online: true,
             loads: IdMap::default(),
+            web: IdMap::default(),
             disk_share: 0,
             upload,
             lsd_cookie: format!("{:016x}", secret.rotate_left(17)),
@@ -692,6 +695,13 @@ impl Session {
 
     /// The body of an HTTP GET, or why there is none.
     pub fn fetched(&mut self, id: u64, result: Result<Vec<u8>, String>, now: Time) {
+        if let Some(hash) = self.web.remove(&id) {
+            let memory = self.memory_share();
+            if let Some(t) = self.torrents.get_mut(&hash) {
+                t.web_fetched(id, result, &mut ctx!(self, now, memory));
+            }
+            return;
+        }
         if self.trackers.fetched(id, result) {
             self.route_tracker_results(now);
         }

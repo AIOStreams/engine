@@ -5,6 +5,7 @@ pub(crate) mod pieces;
 mod schedule;
 pub(crate) mod status;
 mod upload;
+mod web;
 
 use crate::action::{Action, Event, Failure, Read};
 use crate::ctx::Ctx;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use upload::Bucket;
 use upload::Upload;
+use web::WebSeeds;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -121,6 +123,7 @@ pub(crate) struct Torrent {
     /// Peers a relay introduced us to, whose uTP connections we take though we don't listen.
     punching: HashMap<SocketAddr, Time>,
     keep: Option<Keep>,
+    web: WebSeeds,
     parked: bool,
     last_used: Time,
     /// Pieces being read back from the disk cache.
@@ -165,6 +168,7 @@ impl Torrent {
             upload: Upload::default(),
             punching: HashMap::new(),
             keep: None,
+            web: WebSeeds::default(),
             parked: false,
             last_used: now,
             loading: HashSet::new(),
@@ -204,6 +208,7 @@ impl Torrent {
                 });
             }
         }
+        self.web.add(&source.web_seeds);
         for addr in source.peers.into_iter().filter(|a| !config.blocks(*a)) {
             self.book.add(addr, Origin::Hint, false);
         }
@@ -425,6 +430,7 @@ impl Torrent {
         if !ctx.online || self.parked {
             return;
         }
+        self.start_web(ctx);
         let target = self.peer_target(ctx.config, ctx.now);
         while self.peers.len() < target && *ctx.half_open < ctx.config.half_open {
             let Some(dial) = self.book.next() else {
@@ -531,6 +537,13 @@ impl Torrent {
             }
         }
         self.fetch.forget(conn);
+        if let Some(web) = &p.web {
+            if p.bad_pieces > 0 {
+                self.web.drop(&web.url);
+            }
+            self.web.forget(conn);
+            return self.dial(ctx);
+        }
         if !close && p.state == State::Handshaking && !p.encrypted {
             self.book.retry_encrypted(p.addr);
         }
@@ -613,7 +626,7 @@ impl Torrent {
         let mut live: Vec<&Peer> = self
             .peers
             .values()
-            .filter(|p| p.good_pieces > 0 && p.bad_pieces == 0)
+            .filter(|p| p.good_pieces > 0 && p.bad_pieces == 0 && !p.is_web())
             .collect();
         live.sort_by(|a, b| b.rate.get().total_cmp(&a.rate.get()));
         let mut out: Vec<SocketAddr> = live.iter().map(|p| p.addr).collect();
@@ -1382,7 +1395,11 @@ impl Torrent {
                 }
             }
             let doubts = sent.into_iter().map(|sent| Doubt {
-                addr: self.peers.get(&sent.from).map(|p| p.addr),
+                addr: self
+                    .peers
+                    .get(&sent.from)
+                    .filter(|p| !p.is_web())
+                    .map(|p| p.addr),
                 sent,
             });
             self.doubts.entry(piece).or_default().extend(doubts);
@@ -1429,8 +1446,9 @@ impl Torrent {
     fn ban(&mut self, conn: ConnId, ctx: &mut Ctx) {
         if let Some(p) = self.peers.get_mut(&conn) {
             p.bad_pieces += 1;
-            let addr = p.addr;
-            self.book.ban(addr);
+            if !p.is_web() {
+                self.book.ban(p.addr);
+            }
             self.remove_peer(conn, true, ctx);
         }
     }
@@ -2167,6 +2185,7 @@ impl Torrent {
         if pieces.partial_bytes() > started {
             self.evict(ctx.memory);
         }
+        self.fetch_web(ctx);
     }
 
     /// A stream is waiting for its first bytes.
@@ -2183,6 +2202,8 @@ impl Torrent {
             .peers
             .values()
             .filter(|p| match p.state {
+                // A web seed says nothing between its fetches.
+                _ if p.is_web() => false,
                 State::Connecting => now.since(p.started) > CONNECT_TIMEOUT,
                 State::Handshaking => now.since(p.started) > HANDSHAKE_TIMEOUT,
                 State::Active if p.framer.payload().is_some() => {
@@ -2240,6 +2261,7 @@ impl Torrent {
                 );
             }
         }
+        self.fetch_web(ctx);
         if now.since(self.trimmed) >= TRIM_EVERY {
             self.trimmed = now;
             self.trim(ctx);

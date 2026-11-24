@@ -11,6 +11,8 @@ pub struct Magnet {
     pub name: Option<String>,
     pub trackers: Vec<String>,
     pub peers: Vec<SocketAddr>,
+    /// BEP 19 `ws`: addresses serving the files over HTTP.
+    pub web_seeds: Vec<String>,
     /// BEP 53 `so`: the file indices to download.
     pub select_only: Vec<usize>,
 }
@@ -28,6 +30,7 @@ impl FromStr for Magnet {
             name: None,
             trackers: Vec::new(),
             peers: Vec::new(),
+            web_seeds: Vec::new(),
             select_only: Vec::new(),
         };
         for pair in query.split('&') {
@@ -57,6 +60,12 @@ impl FromStr for Magnet {
                     let addr = String::from_utf8_lossy(&percent_decode(value, false)).into_owned();
                     if let Ok(addr) = addr.parse() {
                         magnet.peers.push(addr);
+                    }
+                }
+                "ws" => {
+                    let url = String::from_utf8_lossy(&percent_decode(value, false)).into_owned();
+                    if url.starts_with("http") && !magnet.web_seeds.contains(&url) {
+                        magnet.web_seeds.push(url);
                     }
                 }
                 "so" => magnet.select_only = parse_ranges(value),
@@ -99,6 +108,9 @@ impl fmt::Display for Magnet {
         for peer in &self.peers {
             write!(f, "&x.pe={}", percent_encode(peer.to_string().as_bytes()))?;
         }
+        for url in &self.web_seeds {
+            write!(f, "&ws={}", percent_encode(url.as_bytes()))?;
+        }
         if !self.select_only.is_empty() {
             let list: Vec<String> = self.select_only.iter().map(usize::to_string).collect();
             write!(f, "&so={}", list.join(","))?;
@@ -113,7 +125,7 @@ mod tests {
 
     #[test]
     fn parses_a_full_link() {
-        let m: Magnet = "magnet:?xt=urn:btih:5b1e0d988fc7a0c9e99bd852071681a59974b39f&dn=Some+Name&tr=udp%3A%2F%2Ft.example%3A80&tr.1=http%3A%2F%2Fx%2Fa&tr=udp%3A%2F%2Ft.example%3A80&x.pe=1.2.3.4%3A5&so=0,2,4-6"
+        let m: Magnet = "magnet:?xt=urn:btih:5b1e0d988fc7a0c9e99bd852071681a59974b39f&dn=Some+Name&tr=udp%3A%2F%2Ft.example%3A80&tr.1=http%3A%2F%2Fx%2Fa&tr=udp%3A%2F%2Ft.example%3A80&x.pe=1.2.3.4%3A5&ws=http%3A%2F%2Fw%2Ff&so=0,2,4-6"
             .parse()
             .unwrap();
         assert_eq!(
@@ -123,6 +135,7 @@ mod tests {
         assert_eq!(m.name.as_deref(), Some("Some Name"));
         assert_eq!(m.trackers, ["udp://t.example:80", "http://x/a"]);
         assert_eq!(m.peers, ["1.2.3.4:5".parse().unwrap()]);
+        assert_eq!(m.web_seeds, ["http://w/f"]);
         assert_eq!(m.select_only, [0, 2, 4, 5, 6]);
         let again: Magnet = m.to_string().parse().unwrap();
         assert_eq!(again, m);

@@ -355,7 +355,7 @@ impl Reactor {
                 Action::Resolve { id, host, port } => {
                     self.workers.run(Job::Resolve { id, host, port })
                 }
-                Action::Get { id, url } => self.workers.run(Job::Get { id, url }),
+                Action::Get { id, url, range } => self.workers.run(Job::Get { id, url, range }),
                 Action::Hash { id, data } => self.workers.run(Job::Hash { id, data }),
                 Action::OpenCache { torrent, keep } => {
                     let meta = keep.then(|| self.session.metainfo(torrent)).flatten();

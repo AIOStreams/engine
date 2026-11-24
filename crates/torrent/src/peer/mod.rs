@@ -33,6 +33,8 @@ pub(crate) struct Inflight {
 const PROVEN_SHARE: f64 = 0.25;
 const PROVEN_RATE: f64 = 256.0 * 1024.0;
 const SLOW_START: u32 = 16;
+/// Blocks a web seed is given at once, enough for its requests to run long.
+const WEB_PIPELINE: u32 = 256;
 const MIN_PIPELINE: u32 = 8;
 /// Seconds of its rate read-ahead may keep queued at a peer near us.
 const AHEAD_SECS: f64 = 0.5;
@@ -101,6 +103,18 @@ pub(crate) struct Peer {
     pub up: Rate,
     /// Addresses sent to it by peer exchange.
     pub pex_sent: HashSet<SocketAddr>,
+    pub web: Option<Box<Web>>,
+}
+
+/// A server holding the torrent's files, asked for blocks over HTTP rather than the wire.
+pub(crate) struct Web {
+    pub url: String,
+    /// Blocks asked for and not yet fetched, in the order asked.
+    pub asked: Vec<BlockRef>,
+    /// Requests out to it.
+    pub fetching: u32,
+    /// Requests in a row that failed.
+    pub fails: u32,
 }
 
 impl Peer {
@@ -147,15 +161,49 @@ impl Peer {
             asked: VecDeque::new(),
             up: Rate::default(),
             pex_sent: HashSet::new(),
+            web: None,
         }
     }
 
+    /// A web seed: never connecting, never choking, holding every piece.
+    pub fn web(conn: ConnId, url: String, now: Time) -> Peer {
+        let mut p = Peer::new(conn, SocketAddr::from(([0, 0, 0, 0], 0)), now);
+        p.state = State::Active;
+        p.choking_us = false;
+        p.am_interested = true;
+        p.holdings.set_all();
+        p.cap = WEB_PIPELINE;
+        p.web = Some(Box::new(Web {
+            url,
+            asked: Vec::new(),
+            fetching: 0,
+            fails: 0,
+        }));
+        p
+    }
+
+    pub fn is_web(&self) -> bool {
+        self.web.is_some()
+    }
+
+    /// A web seed keeps the blocks asked of it to fetch, and takes nothing else.
     pub fn send(&mut self, message: &Message, out: &mut Outbox) {
+        if let Some(web) = self.web.as_mut() {
+            match message {
+                Message::Request(b) => web.asked.push(*b),
+                Message::Cancel(b) => web.asked.retain(|a| a != b),
+                _ => {}
+            }
+            return;
+        }
         self.send_with(out, |buf| message.write(buf));
     }
 
     /// Queues what `f` writes, encrypted when the connection is.
     pub fn send_with(&mut self, out: &mut Outbox, f: impl FnOnce(&mut Vec<u8>)) {
+        if self.is_web() {
+            return;
+        }
         let start = self.send.len();
         f(&mut self.send);
         if let Some(c) = self.cipher.as_mut() {
@@ -195,6 +243,9 @@ impl Peer {
 
     /// Where others can reach it: where we reached it, or the port it named if it came to us.
     pub fn listen_addr(&self) -> Option<SocketAddr> {
+        if self.is_web() {
+            return None;
+        }
         if !self.incoming {
             return Some(self.addr);
         }
@@ -212,6 +263,9 @@ impl Peer {
     }
 
     pub fn reqq(&self) -> u32 {
+        if self.is_web() {
+            return WEB_PIPELINE;
+        }
         self.ext
             .as_ref()
             .and_then(|e| e.reqq)
@@ -287,7 +341,7 @@ impl Peer {
 
     /// Sizes the pipeline to a second of its measured rate, or two round trips when longer.
     pub fn resize_pipeline(&mut self) {
-        if self.rate.get() > 0.0 {
+        if self.rate.get() > 0.0 && !self.is_web() {
             let secs = self.rtt_secs().map_or(1.0, |r| (2.0 * r).max(1.0));
             let blocks = (self.rate.get() * secs / BLOCK as f64).ceil() as u32;
             self.cap = blocks.max(MIN_PIPELINE).min(self.reqq());
