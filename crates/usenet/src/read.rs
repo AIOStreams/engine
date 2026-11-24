@@ -70,6 +70,22 @@ impl Release {
         &self.keys
     }
 
+    /// A posted file's size, when it is known exactly.
+    pub fn known_size(&self, file: u32) -> Option<u64> {
+        self.files[file as usize].size()
+    }
+
+    pub fn segments(&self, file: u32) -> u32 {
+        self.files[file as usize].segments
+    }
+
+    /// Learns a posted file's grid and size from one of its articles, without keeping it.
+    pub fn learn(&mut self, part: Part, article: Arc<Article>) {
+        let posted = &mut self.files[part.file as usize];
+        posted.learn(part.segment, article);
+        posted.articles.remove(&part.segment);
+    }
+
     pub fn save(&self) -> Saved {
         Saved {
             password: self.keys.password().map(str::to_string),
