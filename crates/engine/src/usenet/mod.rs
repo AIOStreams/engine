@@ -2,7 +2,11 @@ mod fetch;
 mod import;
 mod stream;
 
+use crate::parse_size;
 use std::error::Error;
+use std::io;
+use std::path::PathBuf;
+use usenet_engine::Options;
 use usenet_engine::usenet::fetch::ProviderConfig;
 
 pub const USAGE: &str = "       engine usenet fetch <file.nzb> --provider PREFIX... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1]
@@ -18,6 +22,25 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Some("stream") => stream::run(&args[1..]),
         _ => Err(format!("usage:\n{USAGE}").into()),
     }
+}
+
+/// The usenet engine's options from the environment: `ENGINE_STATE`, the route, and
+/// `ENGINE_USENET_` followed by `MEMORY`, `DISK` (articles kept on disk) and `CACHE`
+/// (their folder, `cache` in the state folder when not given).
+pub fn options() -> io::Result<Options> {
+    let var = |name: &str| std::env::var(format!("ENGINE_USENET_{name}")).ok();
+    let state = crate::state("usenet");
+    let mut options = Options {
+        cache: var("CACHE").map(PathBuf::from).or_else(|| state.as_ref().map(|s| s.join("cache"))),
+        route: Some(crate::route("USENET")?),
+        state,
+        ..Options::default()
+    };
+    if let Some(memory) = var("MEMORY").and_then(|s| parse_size(&s)) {
+        options.memory = memory as usize;
+    }
+    options.fetch.disk_cache = var("DISK").and_then(|s| parse_size(&s)).unwrap_or(0);
+    Ok(options)
 }
 
 /// A provider from `PREFIX_` environment variables.

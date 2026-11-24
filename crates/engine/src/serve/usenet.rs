@@ -15,7 +15,7 @@ use usenet_engine::usenet::import::{Listed, Listing};
 use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
 use usenet_engine::usenet::read::Check;
-use usenet_engine::{Engine, Error, Opened, Options, WINDOW};
+use usenet_engine::{Added, Engine, Error, Opened, WINDOW};
 
 #[derive(Default)]
 pub struct Usenet {
@@ -60,10 +60,11 @@ struct Provider {
     pipeline: Option<usize>,
 }
 
-/// An imported release, kept until it is deleted or the configuration changes.
+/// An imported release in memory, until it is deleted or the configuration changes.
 struct Held {
     listing: Listing,
     took: Duration,
+    kept: bool,
     password: Option<String>,
     release: Arc<Opened>,
     window: u32,
@@ -77,7 +78,7 @@ impl Usenet {
                 Ok(json(200, &()))
             }
             ("POST", ["releases"]) => {
-                let password = param(query, "password").map(|p| decode(p, true));
+                let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
                 let (hash, held) = self.add(&request.body, password)?;
                 Ok(json(200, &describe(hash, &held)))
             }
@@ -90,6 +91,9 @@ impl Usenet {
                 let hash = release_hash(hash)?;
                 self.streams.close(|(h, _)| *h == hash);
                 self.releases.lock().unwrap().remove(&hash);
+                if let Ok((engine, _)) = self.engine() {
+                    engine.forget(hash);
+                }
                 Ok(json(200, &()))
             }
             ("GET" | "HEAD", ["releases", hash, "files", selector]) => {
@@ -141,7 +145,7 @@ impl Usenet {
                 pipeline: p.pipeline.unwrap_or(1),
             })
             .collect();
-        let mut options = Options::default();
+        let mut options = crate::usenet::options().map_err(|e| Failure(500, e.to_string()))?;
         if let Some(memory) = config.memory {
             options.memory = memory;
         }
@@ -153,44 +157,53 @@ impl Usenet {
         Ok(())
     }
 
+    fn engine(&self) -> Result<(Arc<Engine>, u32), Failure> {
+        let running = self.running.lock().unwrap();
+        let running = running.as_ref().ok_or(Failure(409, "no usenet configuration".into()))?;
+        Ok((running.engine.clone(), running.config.prefetch_segments.unwrap_or(WINDOW)))
+    }
+
     /// Imports an NZB, or answers with the release already imported with that password.
     fn add(&self, body: &[u8], password: Option<String>) -> Result<(ContentHash, Arc<Held>), Failure> {
-        let (engine, window) = {
-            let running = self.running.lock().unwrap();
-            let running = running.as_ref().ok_or(Failure(409, "no usenet configuration".into()))?;
-            (running.engine.clone(), running.config.prefetch_segments.unwrap_or(WINDOW))
-        };
+        let (engine, window) = self.engine()?;
         let nzb = Nzb::parse(body).map_err(|e| Failure::bad(&e.to_string()))?;
         let hash = nzb.hash;
         if let Some(held) = self.releases.lock().unwrap().get(&hash).filter(|h| h.password == password) {
             return Ok((hash, held.clone()));
         }
-        let (imported, release) = engine.import_release(nzb, password.as_deref()).map_err(failure)?;
+        let added = engine.add(nzb, body, password.as_deref()).map_err(failure)?;
+        Ok((hash, self.hold(&engine, added, window)?))
+    }
+
+    /// A release in memory, or kept by the engine from before.
+    fn held(&self, hash: ContentHash) -> Result<Arc<Held>, Failure> {
+        if let Some(held) = self.releases.lock().unwrap().get(&hash) {
+            return Ok(held.clone());
+        }
+        let (engine, window) = self.engine()?;
+        let added = engine.stored(hash).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
+        self.hold(&engine, added, window)
+    }
+
+    fn hold(&self, engine: &Arc<Engine>, added: Added, window: u32) -> Result<Arc<Held>, Failure> {
+        let hash = added.hash;
         let held = Arc::new(Held {
-            listing: imported.listing,
-            took: imported.took,
-            password,
-            release: engine.open(release),
+            password: added.release.keys().password().map(str::to_string),
+            listing: added.listing,
+            took: added.took,
+            kept: added.kept,
+            release: engine.open(added.release),
             window,
         });
         // A configuration change while importing stopped the engine this was opened on.
-        let current = self.running.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(&r.engine, &engine));
+        let current = self.running.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(&r.engine, engine));
         if !current {
             return Err(Failure(409, "the usenet configuration changed during the import".into()));
         }
         // Streams of the import with another password.
         self.streams.close(|(h, _)| *h == hash);
         self.releases.lock().unwrap().insert(hash, held.clone());
-        Ok((hash, held))
-    }
-
-    fn held(&self, hash: ContentHash) -> Result<Arc<Held>, Failure> {
-        self.releases
-            .lock()
-            .unwrap()
-            .get(&hash)
-            .cloned()
-            .ok_or(Failure(404, "release not added".into()))
+        Ok(held)
     }
 }
 
@@ -254,6 +267,7 @@ fn describe(hash: ContentHash, held: &Held) -> Value {
     json!({
         "hash": hash.to_string(),
         "importMs": held.took.as_millis() as u64,
+        "kept": held.kept,
         "streamable": listing.streamable,
         "dead": listing.dead,
         "unavailable": listing.unavailable,
