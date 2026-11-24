@@ -169,8 +169,9 @@ impl Torrent {
             return;
         }
         self.store.insert(piece, buf);
-        self.on_verified(piece, ctx);
+        // Served before anything is evicted, or a piece loaded for a peer can go before it's sent.
         self.serve_all(ctx);
+        self.on_verified(piece, ctx);
     }
 
     pub(super) fn rechecked(
