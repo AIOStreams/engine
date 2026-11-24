@@ -1,0 +1,193 @@
+//! Imported releases kept on disk, each as the NZB it was imported from and what reading
+//! its files needs, so another open or a restart never imports it again. Anything
+//! missing or unreadable is imported again from the NZB.
+
+use crate::{Engine, Error};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use usenet::import::Listing;
+use usenet::nzb::{ContentHash, Nzb};
+use usenet::read::{Release, Saved};
+
+/// Records of another version are imported again from their NZB.
+const VERSION: u32 = 1;
+
+pub(crate) struct Releases {
+    dir: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    version: u32,
+    took_ms: u64,
+    saved: Saved,
+    listing: Listing,
+}
+
+/// As much of a record as any version keeps.
+#[derive(Deserialize)]
+struct Head {
+    version: u32,
+    saved: HeadSaved,
+}
+
+#[derive(Deserialize)]
+struct HeadSaved {
+    password: Option<String>,
+}
+
+/// A release ready to read.
+pub struct Added {
+    pub hash: ContentHash,
+    pub listing: Listing,
+    /// How long its import took, now or when it was kept.
+    pub took: Duration,
+    /// Kept from before rather than imported now.
+    pub kept: bool,
+    pub release: Release,
+}
+
+enum Kept {
+    Ready(Added),
+    /// The NZB with nothing usable beside it, and the password it was last imported with.
+    Nzb(Nzb, Option<String>),
+}
+
+impl Releases {
+    pub fn new(dir: PathBuf) -> Releases {
+        Releases { dir }
+    }
+
+    fn save(&self, nzb: &[u8], added: &Added) -> io::Result<()> {
+        let dir = self.dir.join(added.hash.to_string());
+        fs::create_dir_all(&dir)?;
+        let kept = dir.join("nzb.gz");
+        if !kept.exists() {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(nzb)?;
+            write_whole(&kept, &gz.finish()?)?;
+        }
+        let record = Record {
+            version: VERSION,
+            took_ms: added.took.as_millis() as u64,
+            saved: added.release.save(),
+            listing: added.listing.clone(),
+        };
+        write_whole(&dir.join("release.json"), &serde_json::to_vec(&record)?)
+    }
+
+    fn load(&self, hash: ContentHash) -> io::Result<Option<Kept>> {
+        let dir = self.dir.join(hash.to_string());
+        let gz = match fs::read(dir.join("nzb.gz")) {
+            Ok(gz) => gz,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut text = Vec::new();
+        GzDecoder::new(&gz[..]).read_to_end(&mut text)?;
+        let nzb = Nzb::parse(&text).map_err(io::Error::other)?;
+        if nzb.hash != hash {
+            return Ok(None);
+        }
+        let record = match fs::read(dir.join("release.json")) {
+            Ok(record) => record,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Kept::Nzb(nzb, None))),
+            Err(e) => return Err(e),
+        };
+        let head: Head = serde_json::from_slice(&record)?;
+        if head.version != VERSION {
+            return Ok(Some(Kept::Nzb(nzb, head.saved.password)));
+        }
+        let record: Record = serde_json::from_slice(&record)?;
+        Ok(Some(match Release::restore(nzb, record.saved) {
+            Ok(release) => Kept::Ready(Added {
+                hash,
+                listing: record.listing,
+                took: Duration::from_millis(record.took_ms),
+                kept: true,
+                release,
+            }),
+            Err(nzb) => Kept::Nzb(nzb, head.saved.password),
+        }))
+    }
+
+    fn remove(&self, hash: ContentHash) -> io::Result<()> {
+        match fs::remove_dir_all(self.dir.join(hash.to_string())) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Engine {
+    /// The release `nzb`, parsed from `text`, holds: the kept one when it was imported
+    /// with this password, else imported now, from the kept NZB when there is one, and kept.
+    pub fn add(&self, nzb: Nzb, text: &[u8], password: Option<&str>) -> Result<Added, Error> {
+        let password = password.filter(|p| !p.is_empty());
+        let from = match self.kept(nzb.hash) {
+            Some(Kept::Ready(added)) if added.release.keys().password() == password => return Ok(added),
+            Some(Kept::Ready(added)) => added.release.nzb,
+            Some(Kept::Nzb(kept, _)) => kept,
+            None => nzb,
+        };
+        self.import_and_keep(text, from, password)
+    }
+
+    /// A kept release, imported again when it was kept by another version.
+    pub fn stored(&self, hash: ContentHash) -> Result<Option<Added>, Error> {
+        match self.kept(hash) {
+            Some(Kept::Ready(added)) => Ok(Some(added)),
+            // Its NZB is kept already, so saving it again writes nothing.
+            Some(Kept::Nzb(nzb, password)) => self.import_and_keep(&[], nzb, password.as_deref()).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn forget(&self, hash: ContentHash) {
+        if let Some(Err(e)) = self.releases.as_ref().map(|r| r.remove(hash)) {
+            log::warn!("release {hash} not removed: {e}");
+        }
+    }
+
+    fn kept(&self, hash: ContentHash) -> Option<Kept> {
+        match self.releases.as_ref()?.load(hash) {
+            Ok(kept) => kept,
+            Err(e) => {
+                log::warn!("release {hash} kept unreadably, importing again: {e}");
+                None
+            }
+        }
+    }
+
+    fn import_and_keep(&self, text: &[u8], nzb: Nzb, password: Option<&str>) -> Result<Added, Error> {
+        let hash = nzb.hash;
+        let (imported, release) = self.import_release(nzb, password)?;
+        let added = Added {
+            hash,
+            listing: imported.listing,
+            took: imported.took,
+            kept: false,
+            release,
+        };
+        // A post the providers couldn't be asked about is known nothing of yet.
+        if let Some(releases) = self.releases.as_ref().filter(|_| added.listing.unavailable.is_none())
+            && let Err(e) = releases.save(text, &added)
+        {
+            log::warn!("release {hash} not kept: {e}");
+        }
+        Ok(added)
+    }
+}
+
+/// Writes beside `path` and renames over it, so a crash never leaves half a file.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let partial = path.with_extension("partial");
+    fs::write(&partial, bytes)?;
+    fs::rename(&partial, path)
+}

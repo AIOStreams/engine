@@ -263,6 +263,7 @@ fn describe(hash: ContentHash, held: &Held) -> Value {
 
 fn failure(e: Error) -> Failure {
     let status = match e {
+        Error::Nzb(_) => 400,
         Error::Fetch(_) => 502,
         Error::TimedOut => 504,
         Error::Stopped => 503,

@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::disk::Disk;
 use crate::reactor::{Command, Fetched, Reactor, Reply, WAKER};
+use crate::releases::Releases;
 use mio::{Poll, Waker};
 use net::{Route, Sockets};
 use std::io;
@@ -37,6 +38,8 @@ pub struct Options {
     pub route: Option<Arc<Route>>,
     /// The folder for `fetch.disk_cache` bytes of articles; without it, none are kept.
     pub cache: Option<PathBuf>,
+    /// The folder imported releases are kept in; without it, every open imports.
+    pub state: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -46,6 +49,7 @@ impl Default for Options {
             memory: 256 << 20,
             route: None,
             cache: None,
+            state: None,
         }
     }
 }
@@ -55,6 +59,7 @@ pub struct Engine {
     pub(crate) shared: Arc<Shared>,
     memory: Memory,
     thread: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) releases: Option<Releases>,
 }
 
 impl Engine {
@@ -94,6 +99,7 @@ impl Engine {
             }),
             memory,
             thread: Mutex::new(Some(thread)),
+            releases: options.state.map(|dir| Releases::new(dir.join("releases"))),
         })
     }
 

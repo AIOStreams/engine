@@ -1175,10 +1175,13 @@ dependencies = [
 name = "usenet-engine"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "log",
  "mio",
  "net",
  "nntp-server",
+ "serde",
+ "serde_json",
  "stream",
  "usenet",
 ]
