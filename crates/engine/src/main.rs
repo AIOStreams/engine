@@ -4,25 +4,60 @@ mod signals;
 mod torrent;
 mod usage;
 
-use net::{Bind, Proxy, Route};
+use net::{Bind, Proxy, Route, WireGuard};
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 /// `ENGINE_STATE`: where an engine keeps what it learns between runs, in a folder of its own.
 fn state(engine: &str) -> Option<PathBuf> {
     std::env::var_os("ENGINE_STATE").map(|s| PathBuf::from(s).join(engine))
 }
 
-/// `ENGINE_BIND` and `ENGINE_PROXY`: how all traffic leaves.
-fn route() -> std::io::Result<Arc<Route>> {
-    let bind = std::env::var("ENGINE_BIND").ok().map(|b| Bind::parse(&b));
-    let proxy = std::env::var("ENGINE_PROXY")
-        .ok()
-        .and_then(|p| Proxy::parse(&p));
-    Ok(Arc::new(Route::new(bind, proxy)?))
+/// How an engine's traffic leaves: its own `ENGINE_<ENGINE>_BIND`, `_PROXY` and
+/// `_WIREGUARD` (a WireGuard `.conf` file) when any is set, else the shared `ENGINE_BIND`,
+/// `ENGINE_PROXY` and `ENGINE_WIREGUARD`. Engines set up alike share one route, and so
+/// one tunnel, as a WireGuard key can only be connected once.
+fn route(engine: &str) -> io::Result<Arc<Route>> {
+    static ROUTES: Mutex<Vec<(String, Weak<Route>)>> = Mutex::new(Vec::new());
+    let own = ["BIND", "PROXY", "WIREGUARD"]
+        .iter()
+        .any(|n| std::env::var_os(format!("ENGINE_{engine}_{n}")).is_some());
+    let prefix = if own {
+        format!("ENGINE_{engine}_")
+    } else {
+        "ENGINE_".into()
+    };
+    let var = |name: &str| std::env::var(format!("{prefix}{name}")).ok();
+    let (bind, proxy, wireguard) = (var("BIND"), var("PROXY"), var("WIREGUARD"));
+    let key = format!("{bind:?} {proxy:?} {wireguard:?}");
+    let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+    routes.retain(|(_, route)| route.strong_count() > 0);
+    if let Some(route) = routes
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, r)| r.upgrade())
+    {
+        return Ok(route);
+    }
+    let bind = bind.map(|b| Bind::parse(&b));
+    let route = Arc::new(match (proxy, wireguard) {
+        (Some(_), Some(_)) => {
+            let why = format!("{prefix}PROXY and {prefix}WIREGUARD can't both be set");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
+        (_, Some(path)) => {
+            let text = std::fs::read_to_string(&path)?;
+            let config = WireGuard::parse(&text)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{path}: {e}")))?;
+            Route::wireguard(config, bind)?
+        }
+        (proxy, None) => Route::new(bind, proxy.and_then(|p| Proxy::parse(&p)))?,
+    });
+    routes.push((key, Arc::downgrade(&route)));
+    Ok(route)
 }
-
 /// A size such as `512M`, `20G` or `1T`; a bare number is bytes.
 fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();

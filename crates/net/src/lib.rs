@@ -6,9 +6,11 @@ mod resolver;
 mod route;
 mod sockets;
 mod socks;
+mod tunnel;
 
 pub use bind::Bind;
 pub use portmap::PortMap;
 pub use route::Route;
 pub use sockets::{Handler, Sockets};
 pub use socks::Proxy;
+pub use wireguard::Config as WireGuard;

@@ -36,7 +36,7 @@ pub fn start(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<En
         map_port: var("MAP_PORT").is_some_and(|v| v == "1"),
         state: crate::state("torrent"),
         cache: var("CACHE").map(PathBuf::from),
-        route: Some(crate::route()?),
+        route: Some(crate::route("TORRENT")?),
     };
     let mut config = Config::new(profile);
     config.disk = var("DISK").and_then(|s| parse_size(&s)).unwrap_or(0);

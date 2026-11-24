@@ -109,6 +109,13 @@ impl Tunnel {
         Out::Network(&out[..len])
     }
 
+    /// Starts a handshake if there is no session and none under way; `poll` sends it.
+    pub fn connect(&mut self, now: Instant) {
+        if !self.is_up(now) {
+            self.start_handshake(now);
+        }
+    }
+
     /// A datagram from the peer. A packet in it is written into `out`.
     pub fn receive<'a>(&mut self, datagram: &[u8], out: &'a mut [u8], now: Instant) -> Out<'a> {
         match datagram.first() {

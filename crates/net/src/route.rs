@@ -1,17 +1,20 @@
 use crate::bind::{Bind, Opener};
 use crate::http;
 use crate::socks::Proxy;
+use crate::tunnel::Tunnel;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// How all of a process's traffic leaves: straight out, out of one network such as a
-/// VPN's, or through a SOCKS5 proxy. Every engine in the process shares it.
+/// How an engine's traffic leaves: straight out, out of one network such as a VPN's,
+/// through a SOCKS5 proxy, or through a WireGuard tunnel of our own. Engines may share one.
 #[derive(Debug)]
 pub struct Route {
     opener: Opener,
     /// With its address, looked up once.
     proxy: Option<(Proxy, SocketAddr)>,
+    tunnel: Option<Arc<Tunnel>>,
 }
 
 impl Route {
@@ -19,6 +22,7 @@ impl Route {
         Route {
             opener: Opener::new(None),
             proxy: None,
+            tunnel: None,
         }
     }
 
@@ -29,6 +33,19 @@ impl Route {
         Ok(Route {
             opener: Opener::new(bind),
             proxy,
+            tunnel: None,
+        })
+    }
+
+    /// Through a WireGuard tunnel, whose own datagrams leave as `bind` says. It starts
+    /// at once and stays up while anything uses the route.
+    pub fn wireguard(config: wireguard::Config, bind: Option<Bind>) -> io::Result<Route> {
+        let opener = Opener::new(bind);
+        let tunnel = Tunnel::start(config, &opener)?;
+        Ok(Route {
+            opener,
+            proxy: None,
+            tunnel: Some(Arc::new(tunnel)),
         })
     }
 
@@ -38,16 +55,26 @@ impl Route {
 
     /// Neither bound nor proxied, so the local network and the router may be talked to.
     pub fn is_direct(&self) -> bool {
-        self.proxy.is_none() && self.opener.bind().is_none()
+        self.proxy.is_none() && self.tunnel.is_none() && self.opener.bind().is_none()
     }
 
     pub fn has_v6(&self) -> bool {
-        self.proxy.is_none() && self.opener.has_v6()
+        match &self.tunnel {
+            Some(tunnel) => tunnel.inner().has_v6,
+            None => self.proxy.is_none() && self.opener.has_v6(),
+        }
     }
 
     /// An HTTP agent whose requests take this route.
     pub fn http(&self, user_agent: String, timeout: Duration) -> ureq::Agent {
-        http::agent(self, user_agent, timeout)
+        match &self.tunnel {
+            Some(tunnel) => crate::tunnel::http::agent(tunnel, user_agent, timeout),
+            None => http::agent(self, user_agent, timeout),
+        }
+    }
+
+    pub(crate) fn tunnel(&self) -> Option<&Arc<Tunnel>> {
+        self.tunnel.as_ref()
     }
 
     pub(crate) fn opener(&self) -> &Opener {

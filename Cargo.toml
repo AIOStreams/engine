@@ -14,6 +14,7 @@ net = { path = "crates/net" }
 stream = { path = "crates/stream" }
 torrent = { path = "crates/torrent" }
 torrent-engine = { path = "crates/torrent-engine" }
+wireguard = { path = "crates/wireguard" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 log = "0.4"

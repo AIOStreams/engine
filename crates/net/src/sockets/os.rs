@@ -1,3 +1,4 @@
+use super::Handler;
 use crate::bind::local_v4;
 use crate::dns;
 use crate::resolver::Resolver;
@@ -27,26 +28,6 @@ const SHORT_READ_DRAINS: bool = !cfg!(windows);
 const NET_CHECK: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The engine whose connections these are: it names them, holds their bytes and
-/// hears what happens to them.
-pub trait Handler {
-    /// Where the connection's next bytes go; `None`, or no room, closes it.
-    fn recv_bufs(&mut self, id: u64) -> Option<[&mut [u8]; 2]>;
-    fn received(&mut self, id: u64, n: usize);
-    /// What the connection has to send.
-    fn send_buf(&mut self, id: u64) -> &[u8];
-    fn sent(&mut self, id: u64, n: usize);
-    fn connected(&mut self, id: u64);
-    /// It closed, or never connected; the id is not used again.
-    fn closed(&mut self, id: u64);
-    /// Someone connected from `addr`: the id to know them by, or `None` to turn them away.
-    fn incoming(&mut self, addr: SocketAddr) -> Option<u64>;
-    fn datagram(&mut self, from: SocketAddr, data: &[u8]);
-    fn resolved(&mut self, id: u64, addrs: &[SocketAddr]);
-    /// Whether there is a network to send on. While there isn't, connections fail at once.
-    fn online(&mut self, online: bool);
-}
-
 struct Conn {
     id: u64,
     stream: TcpStream,
@@ -55,9 +36,8 @@ struct Conn {
     socks: Option<Box<Handshake>>,
 }
 
-/// One reactor's sockets, on the process's route: connections, datagrams, listeners
-/// and name lookups.
-pub struct Sockets {
+/// The system's sockets, straight out, bound or through a proxy.
+pub(crate) struct OsSockets {
     registry: Registry,
     route: Arc<Route>,
     /// The proxy's datagram relay: the connection that keeps it open, and its address.
@@ -84,7 +64,7 @@ pub struct Sockets {
     next_lookup: u16,
 }
 
-impl Sockets {
+impl OsSockets {
     /// `ipv6` if the engine wants it; the route may still rule it out. Through a proxy,
     /// this asks it to relay datagrams; without a relay there are none.
     pub fn new(
@@ -92,7 +72,7 @@ impl Sockets {
         route: Arc<Route>,
         waker: Arc<Waker>,
         ipv6: bool,
-    ) -> io::Result<Sockets> {
+    ) -> io::Result<OsSockets> {
         let relay = route.proxy().and_then(|(proxy, addr)| {
             match route
                 .opener()
@@ -107,7 +87,7 @@ impl Sockets {
             }
         });
         let resolver = route.proxy().is_none().then(|| Resolver::start(waker));
-        Ok(Sockets {
+        Ok(OsSockets {
             registry: registry.try_clone()?,
             ipv6: ipv6 && route.has_v6(),
             route,
@@ -171,10 +151,6 @@ impl Sockets {
     /// call `pump` again without waiting.
     pub fn busy(&self) -> bool {
         !self.again.is_empty()
-    }
-
-    pub fn is_online(&self) -> bool {
-        self.udp.is_some()
     }
 
     /// Checks the network and gives up on lookups; call each time round.

@@ -11,7 +11,9 @@ publish.workspace = true
 if-addrs.workspace = true
 log.workspace = true
 mio.workspace = true
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async", "socket-tcp-cubic"] }
 socket2.workspace = true
+wireguard.workspace = true
 ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
