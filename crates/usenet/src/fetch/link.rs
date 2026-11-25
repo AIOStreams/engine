@@ -33,6 +33,8 @@ pub struct Link {
     pub last_byte: Time,
     /// When the front command became the front.
     pub front_since: Time,
+    /// A byte of the front command's reply has arrived.
+    pub front_heard: bool,
     pub sent: VecDeque<Sent>,
     pub last_work: Time,
     pub keepalive_sent: bool,
@@ -56,6 +58,7 @@ impl Link {
             opened: now,
             last_byte: now,
             front_since: now,
+            front_heard: false,
             sent: VecDeque::new(),
             last_work: now,
             keepalive_sent: false,

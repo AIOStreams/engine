@@ -105,9 +105,11 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             cpu as f64 / 1000.0 / (bytes as f64 / (1u64 << 30) as f64)
         );
     }
-    for (id, counters) in engine.counters()? {
-        println!("{id}: {counters:?}");
+    let (status, caching) = engine.status()?;
+    for p in status {
+        println!("{}: {:?}", p.id, p.counters);
     }
+    println!("{caching:?}");
     println!(
         "memory: {:.1} MiB held, {:.1} MiB mapped",
         engine.memory().held() as f64 / (1 << 20) as f64,

@@ -42,14 +42,13 @@ impl Session {
             let link = self.links.get_mut(&conn).expect("ready link");
             if link.sent.is_empty() {
                 link.front_since = self.now;
+                link.front_heard = false;
             }
             let idle = class == Priority::Idle;
             link.conn.send(command);
             link.sent.push_back(Sent { flight: Some(flight_id), body: false, idle });
             link.keepalive_sent = false;
-            let provider = &mut self.providers[p];
-            provider.in_flight += 1;
-            provider.idle_in_flight += usize::from(idle);
+            self.providers[p].started(idle, self.now);
             let flight = self.flights.get_mut(&flight_id).expect("sent flight");
             flight.place = Place::OnWire(conn);
             flight.sent_at = self.now;
@@ -87,13 +86,12 @@ impl Session {
         let link = self.links.get_mut(&conn).expect("ready link");
         if link.sent.is_empty() {
             link.front_since = self.now;
+            link.front_heard = false;
         }
         link.conn.send(command);
         link.sent.push_back(Sent { flight: Some(flight_id), body: true, idle });
         link.keepalive_sent = false;
-        let provider = &mut self.providers[p];
-        provider.in_flight += 1;
-        provider.idle_in_flight += usize::from(idle);
+        self.providers[p].started(idle, self.now);
         self.downloads += 1;
         let flight = self.flights.get_mut(&flight_id).expect("sent flight");
         flight.place = Place::OnWire(conn);
@@ -199,6 +197,12 @@ impl Session {
             return;
         };
         link.last_byte = now;
+        if !link.front_heard && link.sent.front().is_some_and(|s| s.flight.is_some()) {
+            link.front_heard = true;
+            let counters = &mut self.providers[link.provider].counters;
+            counters.ttfb_ms += now.since(link.front_since).as_millis() as u64;
+            counters.ttfb_samples += 1;
+        }
         link.conn.received(n);
         self.after_io(conn);
     }
@@ -275,13 +279,13 @@ impl Session {
         };
         debug_assert_eq!(sent.flight.unwrap_or(tag), tag);
         link.front_since = now;
+        link.front_heard = false;
         if sent.flight.is_some() {
             link.last_work = now;
         }
         let provider = &mut self.providers[p];
         if sent.flight.is_some() {
-            provider.in_flight -= 1;
-            provider.idle_in_flight -= usize::from(sent.idle);
+            provider.finished(sent.idle, now);
         }
         if sent.body {
             self.downloads -= 1;
@@ -305,6 +309,7 @@ impl Session {
                 provider.transfer_ok(article.size, took);
                 provider.counters.articles += 1;
                 provider.counters.bytes += article.size;
+                provider.counters.fetch_ms += took.as_millis() as u64;
                 provider.counters.zeroed += u64::from(article.is_zeroed());
                 if let Some(release) = release {
                     self.affinity.record(release, p, Outcome::Served, now);
@@ -425,10 +430,8 @@ impl Session {
         // the provider is resting.
         let again = !self.providers[p].tripped(now);
         for sent in link.sent {
-            let provider = &mut self.providers[p];
             if sent.flight.is_some() {
-                provider.in_flight -= 1;
-                provider.idle_in_flight -= usize::from(sent.idle);
+                self.providers[p].finished(sent.idle, now);
             }
             if sent.body {
                 self.downloads -= 1;
@@ -493,6 +496,7 @@ impl Session {
                     let link = self.links.get_mut(&conn).expect("expired link");
                     link.keepalive_sent = true;
                     link.front_since = now;
+                    link.front_heard = false;
                     link.conn.send(Command::Stat { tag, id: KEEPALIVE_ID.into() });
                     link.sent.push_back(Sent { flight: None, body: false, idle: false });
                     self.flush(conn);

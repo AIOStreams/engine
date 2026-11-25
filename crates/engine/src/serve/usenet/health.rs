@@ -124,7 +124,7 @@ pub(super) fn watch(
         }
         let runs = (h.missing.total() != total).then(|| h.missing.runs().to_vec());
         let message = (notify.is_some() && h.standing() != before).then(|| {
-            json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h) })
+            json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h, None) })
         });
         drop(all);
         if let (Some(runs), Some(engine)) = (runs, engine.upgrade()) {

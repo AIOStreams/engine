@@ -4,6 +4,7 @@
 mod config;
 mod files;
 mod health;
+mod providers;
 
 use super::api::{Failure, json, param, parse};
 use config::Config;
@@ -62,21 +63,37 @@ impl Usenet {
                 self.configure(parse(&request.body)?)?;
                 Ok(json(200, &()))
             }
+            // A provider as given, saved or not; neither touches the running engine.
+            ("POST", ["providers", "test"]) => Ok(json(200, &providers::test(&parse(&request.body)?))),
+            ("POST", ["providers", "speedtest"]) => Ok(json(200, &providers::speed_test(parse(&request.body)?)?)),
             ("GET", ["stats"]) => {
                 let engine = self.engine()?;
-                let providers: Vec<Value> = engine
-                    .counters()
-                    .map_err(failure)?
+                let (status, caching) = engine.status().map_err(failure)?;
+                let providers: Vec<Value> = status
                     .into_iter()
-                    .map(|(id, c)| {
+                    .map(|p| {
+                        let c = p.counters;
                         json!({
-                            "id": id,
+                            "id": p.id,
+                            "state": p.state,
+                            "open": p.open,
+                            "ready": p.ready,
+                            "allowed": p.allowed,
+                            "busy": p.busy,
+                            "queued": p.queued,
+                            "tripped": p.tripped,
+                            "rate": p.rate,
+                            "lastDialError": p.last_dial_error,
                             "articles": c.articles,
                             "bytes": c.bytes,
                             "missing": c.missing,
                             "undecodable": c.undecodable,
                             "errors": c.errors,
                             "zeroed": c.zeroed,
+                            "busyMs": c.busy_ms,
+                            "fetchMs": c.fetch_ms,
+                            "ttfbMs": c.ttfb_ms,
+                            "ttfbSamples": c.ttfb_samples,
                         })
                     })
                     .collect();
@@ -85,6 +102,13 @@ impl Usenet {
                     200,
                     &json!({
                         "memory": { "held": memory.held(), "budget": memory.budget() },
+                        "cache": {
+                            "memoryHits": caching.memory_hits,
+                            "diskHits": caching.disk_hits,
+                            "misses": caching.misses,
+                            "diskBytes": caching.disk_bytes,
+                            "diskArticles": caching.disk_articles,
+                        },
                         "releases": self.releases.lock().unwrap().len(),
                         "streams": self.streams.count(),
                         "providers": providers,
@@ -94,12 +118,12 @@ impl Usenet {
             ("POST", ["releases"]) => {
                 let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
                 let (hash, held) = self.add(&request.body, password)?;
-                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
+                Ok(json(200, &self.describe(hash, &held)))
             }
             ("GET", ["releases", hash]) => {
                 let hash = release_hash(hash)?;
                 let held = self.held(hash)?;
-                Ok(json(200, &describe(hash, &held, self.health.lock().unwrap().get(&hash))))
+                Ok(json(200, &self.describe(hash, &held)))
             }
             ("DELETE", ["releases", hash]) => {
                 let hash = release_hash(hash)?;
@@ -170,6 +194,15 @@ impl Usenet {
         let running = self.running.lock().unwrap();
         let running = running.as_ref().ok_or(Failure(409, "no usenet configuration".into()))?;
         Ok(running.engine.clone())
+    }
+
+    fn describe(&self, hash: ContentHash, held: &Held) -> Value {
+        let running = self.health.lock().unwrap().get(&hash).and_then(|h| h.census.map(|(id, _)| id));
+        // Asked of the reactor without the health lock, which its events thread takes.
+        let progress = running
+            .and_then(|id| self.engine().ok()?.census_snapshot(id))
+            .map(|(s, _)| (s.sampled, s.total));
+        describe(hash, held, self.health.lock().unwrap().get(&hash), progress)
     }
 
     /// The read-ahead window, and whether Matroska damage is rewritten, for new streams.

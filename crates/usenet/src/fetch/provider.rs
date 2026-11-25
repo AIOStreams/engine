@@ -54,6 +54,13 @@ pub struct Counters {
     pub errors: u64,
     /// Articles that decoded to all zeros.
     pub zeroed: u64,
+    /// Time with commands on the wire, however many at once.
+    pub busy_ms: u64,
+    /// Time articles took, from command to last byte.
+    pub fetch_ms: u64,
+    /// Time from a command reaching the front of its connection to its first byte.
+    pub ttfb_ms: u64,
+    pub ttfb_samples: u64,
 }
 
 pub struct Provider {
@@ -83,6 +90,7 @@ pub struct Provider {
     /// Commands on its connections, and how many of them are idle-class work.
     pub in_flight: usize,
     pub idle_in_flight: usize,
+    busy_since: Time,
     pub counters: Counters,
     pub last_dial_error: Option<String>,
 }
@@ -112,6 +120,7 @@ impl Provider {
             throughput: 0.0,
             in_flight: 0,
             idle_in_flight: 0,
+            busy_since: Time::ZERO,
             counters: Counters::default(),
             last_dial_error: None,
         }
@@ -119,6 +128,38 @@ impl Provider {
 
     pub fn depth(&self) -> usize {
         self.config.pipeline.max(1)
+    }
+
+    /// A flight's command went out on one of its connections.
+    pub fn started(&mut self, idle: bool, now: Time) {
+        if self.in_flight == 0 {
+            self.busy_since = now;
+        }
+        self.in_flight += 1;
+        self.idle_in_flight += usize::from(idle);
+    }
+
+    /// A flight's command was answered, or its connection lost.
+    pub fn finished(&mut self, idle: bool, now: Time) {
+        self.in_flight -= 1;
+        self.idle_in_flight -= usize::from(idle);
+        if self.in_flight == 0 {
+            self.counters.busy_ms += now.since(self.busy_since).as_millis() as u64;
+        }
+    }
+
+    /// Its counters, counting the time busy up to `now`.
+    pub fn counters_at(&self, now: Time) -> Counters {
+        let mut counters = self.counters;
+        if self.in_flight > 0 {
+            counters.busy_ms += now.since(self.busy_since).as_millis() as u64;
+        }
+        counters
+    }
+
+    /// The account never signed in with these credentials.
+    pub fn refused(&self) -> bool {
+        matches!(self.auth, Auth::Refused)
     }
 
     pub fn addresses_fresh(&self, now: Time) -> bool {

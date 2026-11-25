@@ -126,10 +126,10 @@ fn reads_byte_identical_through_faults_and_failover() {
     let engine = Engine::start(vec![first, second], options(fetch::Options::default())).unwrap();
 
     assert!(read_all(&engine, &nzb).unwrap() == data, "bytes differ from the posted file");
-    let counters = engine.counters().unwrap();
+    let (status, _) = engine.status().unwrap();
     // The primary may serve too few articles before failing over to show both faults.
-    assert!(counters[0].1.missing + counters[0].1.undecodable > 0, "{counters:?}");
-    assert!(counters[1].1.articles > 0, "{counters:?}");
+    assert!(status[0].counters.missing + status[0].counters.undecodable > 0, "{status:?}");
+    assert!(status[1].counters.articles > 0, "{status:?}");
 }
 
 #[test]

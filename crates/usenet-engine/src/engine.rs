@@ -169,11 +169,11 @@ impl Engine {
         &self.memory
     }
 
-    pub fn counters(&self) -> Result<Vec<(String, fetch::Counters)>, Error> {
+    /// What each provider is doing, and how fetches found their articles.
+    pub fn status(&self) -> Result<(Vec<fetch::ProviderStatus>, fetch::Caching), Error> {
         let (tx, rx) = sync_channel(1);
         let call = Box::new(move |session: &mut Session| {
-            let counters = session.providers().map(|(c, n)| (c.id.clone(), n)).collect();
-            let _ = tx.send(counters);
+            let _ = tx.send((session.status(), session.caching()));
         });
         if !self.shared.send(Command::Call(call)) {
             return Err(Error::Stopped);

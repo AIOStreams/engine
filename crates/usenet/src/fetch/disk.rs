@@ -37,6 +37,11 @@ impl Disk {
         self.budget > 0
     }
 
+    /// Bytes and articles held.
+    pub fn size(&self) -> (u64, u64) {
+        (self.used, self.entries.len() as u64)
+    }
+
     pub fn has(&self, key: DiskKey) -> bool {
         self.entries.contains_key(&key)
     }

@@ -33,6 +33,37 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What a provider is doing, for a dashboard.
+#[derive(Debug, Clone)]
+pub struct ProviderStatus {
+    pub id: String,
+    /// `online`, `connecting`, `offline` or `auth_failed`.
+    pub state: &'static str,
+    /// Connections open or opening, and those signed in.
+    pub open: usize,
+    pub ready: usize,
+    /// Connections it may have now; less than configured once the server said it was full.
+    pub allowed: usize,
+    /// Commands on its connections.
+    pub busy: usize,
+    pub queued: usize,
+    pub tripped: bool,
+    /// Bytes a second one transfer gets.
+    pub rate: u64,
+    pub last_dial_error: Option<String>,
+    pub counters: Counters,
+}
+
+/// Where fetches found their articles: memory, the disk cache, or a provider.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Caching {
+    pub memory_hits: u64,
+    pub disk_hits: u64,
+    pub misses: u64,
+    pub disk_bytes: u64,
+    pub disk_articles: u64,
+}
+
 /// Memory set aside for an article whose NZB entry declares no size.
 const UNDECLARED: usize = 1 << 20;
 /// The message-id a keepalive asks about; any answer shows the connection works.
@@ -261,6 +292,7 @@ pub struct Session {
     resolving: HashMap<u64, usize>,
     ram: Ram,
     disk: Disk,
+    caching: Caching,
     misses: Misses,
     affinity: Affinity,
     memory: Memory,
@@ -301,6 +333,7 @@ impl Session {
             abandoned: HashSet::new(),
             resolving: HashMap::new(),
             ram: Ram::default(),
+            caching: Caching::default(),
             misses: Misses::default(),
             affinity: Affinity::default(),
             memory,
@@ -329,6 +362,7 @@ impl Session {
         let fetch = FetchId(self.id());
         let shape = request.keep.map_or(Shape::Whole, Shape::Head);
         if let Some(article) = self.ram.get(&request.id) {
+            self.caching.memory_hits += 1;
             self.events.push_back(Event::Fetched { fetch, result: Ok(article) });
             return fetch;
         }
@@ -347,6 +381,10 @@ impl Session {
         let candidates = order::candidates(&self.providers, &self.affinity, request.release, now);
         let key = DiskKey::of(&request.id);
         let on_disk = self.disk.has(key);
+        match on_disk {
+            true => self.caching.disk_hits += 1,
+            false => self.caching.misses += 1,
+        }
         self.by_id.entry(request.id.clone()).or_default().push(flight_id);
         self.flights.insert(
             flight_id,
@@ -642,8 +680,46 @@ impl Session {
         self.providers.iter().map(|p| p.config.id.clone()).collect()
     }
 
-    pub fn providers(&self) -> impl Iterator<Item = (&ProviderConfig, Counters)> {
-        self.providers.iter().map(|p| (&p.config, p.counters))
+    pub fn caching(&self) -> Caching {
+        let (disk_bytes, disk_articles) = self.disk.size();
+        Caching {
+            disk_bytes,
+            disk_articles,
+            ..self.caching
+        }
+    }
+
+    pub fn status(&self) -> Vec<ProviderStatus> {
+        let now = self.now;
+        self.providers
+            .iter()
+            .map(|p| {
+                let ready = p
+                    .conns
+                    .iter()
+                    .filter(|c| self.links.get(c).is_some_and(|l| l.state == State::Ready))
+                    .count();
+                let state = match () {
+                    _ if p.refused() => "auth_failed",
+                    _ if ready > 0 => "online",
+                    _ if !p.conns.is_empty() => "connecting",
+                    _ => "offline",
+                };
+                ProviderStatus {
+                    id: p.config.id.clone(),
+                    state,
+                    open: p.conns.len(),
+                    ready,
+                    allowed: p.allowed,
+                    busy: p.in_flight,
+                    queued: p.queued(),
+                    tripped: p.tripped(now),
+                    rate: (p.measures().1 * 1000.0) as u64,
+                    last_dial_error: p.last_dial_error.clone(),
+                    counters: p.counters_at(now),
+                }
+            })
+            .collect()
     }
 
     /// Drops the articles in memory no reader holds.

@@ -77,7 +77,8 @@ pub(super) fn servable(f: &Listed) -> bool {
     f.inner.is_empty() && f.error.is_none()
 }
 
-pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) -> Value {
+/// `progress` is the running census's articles checked and its total.
+pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>, progress: Option<(u32, u32)>) -> Value {
     let listing = &held.listing;
     let files: Vec<Value> = listing
         .files
@@ -87,13 +88,15 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) 
                 .inner
                 .iter()
                 .map(|i| {
+                    let streamable = i.streamable() && i.layout.is_some();
                     json!({
                         "path": i.path,
                         "size": i.size,
                         "category": format!("{:?}", i.kind.category).to_lowercase(),
                         "format": i.kind.format,
+                        "streamable": streamable,
                         "reason": i.reason.map(|r| r.as_str()),
-                        "selector": (i.streamable() && i.layout.is_some()).then_some(&i.path),
+                        "selector": streamable.then_some(&i.path),
                     })
                 })
                 .collect();
@@ -104,6 +107,7 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) 
                 "exact": f.exact,
                 "category": format!("{:?}", f.kind.category).to_lowercase(),
                 "format": f.kind.format,
+                "streamable": servable(f) && f.kind.streamable,
                 "error": f.error,
                 "selector": servable(f).then(|| f.index.to_string()),
                 "inner": inner,
@@ -117,13 +121,14 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>) 
         "streamable": listing.streamable,
         "dead": listing.dead,
         "unavailable": listing.unavailable,
-        "damage": health.map(damage),
+        "damage": health.map(|h| damage(h, progress)),
         "files": files,
     })
 }
 
-pub(super) fn damage(h: &Health) -> Value {
+pub(super) fn damage(h: &Health, progress: Option<(u32, u32)>) -> Value {
     json!({
+        "progress": progress.map(|(sampled, total)| json!({ "sampled": sampled, "total": total })),
         "verdict": h.verdict,
         "why": h.why,
         "holes": h.missing.runs().iter().map(|r| [r.file, r.start, r.count]).collect::<Vec<_>>(),

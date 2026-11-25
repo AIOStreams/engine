@@ -33,7 +33,7 @@ impl Engine {
     }
 
     /// A census's findings so far, and whether it is done; `None` once it has ended.
-    pub(crate) fn census_snapshot(&self, id: u64) -> Option<(Snapshot, bool)> {
+    pub fn census_snapshot(&self, id: u64) -> Option<(Snapshot, bool)> {
         let (reply, answer) = sync_channel(1);
         if !self.shared.send(Command::CensusSnapshot { id, reply }) {
             return None;

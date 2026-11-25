@@ -8,6 +8,8 @@ pub(super) struct Config {
     pub(super) providers: Vec<Provider>,
     /// Bytes for articles in flight and in memory.
     pub(super) memory: Option<usize>,
+    /// Bytes of articles kept on disk; `ENGINE_USENET_DISK` when not given.
+    pub(super) disk: Option<u64>,
     /// Articles a stream's read-ahead may keep in flight.
     pub(super) prefetch_segments: Option<u32>,
     /// Seconds a player may take no bytes before its connection is dropped, for every
@@ -21,6 +23,56 @@ pub(super) struct Config {
     pub(super) verify_budget_ms: Option<u64>,
     /// Articles a census checks at a time once its import has ended.
     pub(super) census_shadow_concurrency: Option<usize>,
+    #[serde(flatten)]
+    pub(super) fetching: Fetching,
+}
+
+/// How articles are fetched; the engine's defaults where not given. Times in seconds.
+#[derive(Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Fetching {
+    /// Article downloads in flight across providers; zero for no cap beyond connections.
+    max_downloads: Option<usize>,
+    /// The share of contended turns playback gets over other work.
+    streaming_priority: Option<f64>,
+    /// Zero for no limit.
+    article_timeout: Option<u64>,
+    stall_timeout: Option<u64>,
+    dial_timeout: Option<u64>,
+    idle_timeout: Option<u64>,
+    /// Failures in a row that rest a provider, and for how long.
+    breaker_threshold: Option<u32>,
+    breaker_cooldown: Option<u64>,
+}
+
+impl Fetching {
+    fn apply(&self, options: &mut usenet_engine::usenet::fetch::Options) {
+        let seconds = Duration::from_secs;
+        if let Some(n) = self.max_downloads {
+            options.max_downloads = n;
+        }
+        if let Some(share) = self.streaming_priority {
+            options.streaming_priority = share;
+        }
+        if let Some(s) = self.article_timeout {
+            options.article_timeout = seconds(s);
+        }
+        if let Some(s) = self.stall_timeout {
+            options.stall_timeout = seconds(s);
+        }
+        if let Some(s) = self.dial_timeout {
+            options.dial_timeout = seconds(s);
+        }
+        if let Some(s) = self.idle_timeout {
+            options.idle_timeout = seconds(s);
+        }
+        if let Some(n) = self.breaker_threshold {
+            options.breaker_threshold = n;
+        }
+        if let Some(s) = self.breaker_cooldown {
+            options.breaker_cooldown = seconds(s);
+        }
+    }
 }
 
 impl Config {
@@ -28,9 +80,11 @@ impl Config {
     pub(super) fn restarts_for(&self, next: &Config) -> bool {
         self.providers != next.providers
             || self.memory != next.memory
+            || self.disk != next.disk
             || self.verify_mode != next.verify_mode
             || self.verify_budget_ms != next.verify_budget_ms
             || self.census_shadow_concurrency != next.census_shadow_concurrency
+            || self.fetching != next.fetching
     }
 }
 
@@ -55,6 +109,25 @@ pub(super) struct Provider {
     pub(super) pipeline: Option<usize>,
 }
 
+impl Provider {
+    /// As the engine takes it; `place` in the list orders it when no priority is given.
+    pub(super) fn engine_config(&self, place: usize) -> ProviderConfig {
+        ProviderConfig {
+            id: self.id.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            tls: self.tls,
+            tls_skip_verify: self.tls_skip_verify,
+            user: self.user.clone(),
+            pass: self.pass.clone(),
+            connections: self.connections,
+            priority: self.priority.unwrap_or(place as i32),
+            backup: self.backup,
+            pipeline: self.pipeline.unwrap_or(1),
+        }
+    }
+}
+
 impl Usenet {
     pub(super) fn configure(&self, config: Config) -> Result<(), Failure> {
         if let Some(seconds) = config.stream_idle_timeout {
@@ -71,28 +144,15 @@ impl Usenet {
         self.streams.clear();
         self.releases.lock().unwrap().clear();
         running.take();
-        let providers = config
-            .providers
-            .iter()
-            .enumerate()
-            .map(|(i, p)| ProviderConfig {
-                id: p.id.clone(),
-                host: p.host.clone(),
-                port: p.port,
-                tls: p.tls,
-                tls_skip_verify: p.tls_skip_verify,
-                user: p.user.clone(),
-                pass: p.pass.clone(),
-                connections: p.connections,
-                priority: p.priority.unwrap_or(i as i32),
-                backup: p.backup,
-                pipeline: p.pipeline.unwrap_or(1),
-            })
-            .collect();
+        let providers = config.providers.iter().enumerate().map(|(i, p)| p.engine_config(i)).collect();
         let mut options = crate::usenet::options().map_err(|e| Failure(500, e.to_string()))?;
         if let Some(memory) = config.memory {
             options.memory = memory;
         }
+        if let Some(disk) = config.disk {
+            options.fetch.disk_cache = disk;
+        }
+        config.fetching.apply(&mut options.fetch);
         options.census.on = config.verify_mode.as_deref() != Some("none");
         if let Some(ms) = config.verify_budget_ms {
             options.census.budget = Duration::from_millis(ms);
