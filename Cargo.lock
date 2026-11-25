@@ -1173,6 +1173,7 @@ dependencies = [
  "sha2",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "yenc",
 ]
 
 [[package]]
@@ -1358,6 +1359,10 @@ dependencies = [
  "bit-vec",
  "time",
 ]
+
+[[package]]
+name = "yenc"
+version = "0.2.0"
 
 [[package]]
 name = "zeroize"

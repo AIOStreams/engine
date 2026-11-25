@@ -223,8 +223,8 @@ impl Body {
                 &mut scratch[..]
             };
             let n = (input.len() - at).min(dst.len());
-            let (read, written, stop) = self.decoder.decode(&input[at..at + n], &mut dst[..n]);
-            self.crc = yenc::crc32(&dst[..written], self.crc);
+            let (read, written, stop, crc) = self.decoder.decode_crc(&input[at..at + n], &mut dst[..n], self.crc);
+            self.crc = crc;
             if keeping {
                 self.out.commit(written);
             }

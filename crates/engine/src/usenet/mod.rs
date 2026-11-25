@@ -24,6 +24,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// `ENGINE_USENET_YENC`: `native` (the default) or `rapidyenc`.
+pub fn set_yenc() {
+    use usenet_engine::usenet::yenc::{Backend, set_backend};
+    match std::env::var("ENGINE_USENET_YENC").as_deref() {
+        Ok("rapidyenc") => set_backend(Backend::Rapidyenc),
+        Ok("native") | Err(_) => set_backend(Backend::Native),
+        Ok(other) => log::warn!("ENGINE_USENET_YENC={other} is neither native nor rapidyenc"),
+    }
+}
+
 /// The usenet engine's options from the environment: `ENGINE_STATE`, the route, and
 /// `ENGINE_USENET_` followed by `MEMORY`, `DISK` (articles kept on disk) and `CACHE`
 /// (their folder, `cache` in the state folder when not given).
