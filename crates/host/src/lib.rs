@@ -3,10 +3,13 @@
 //! engine starts with its first stream and stops once none has been open for a while.
 
 mod message;
+mod pick;
 mod usenet;
 mod worker;
 
-pub use message::{FileChoice, Message, Request, Scrape, Settings, TorrentSource, UsenetSource};
+pub use message::{
+    FileChoice, Held, Message, Request, Scrape, Settings, TorrentSource, UsenetSource,
+};
 pub use torrent_engine::torrent::Profile;
 
 use std::io;
@@ -48,27 +51,22 @@ impl Host {
         }
     }
 
-    /// Opens a file for the app itself rather than its page, such as for a download: it is
-    /// served only as verified, and stays open until `release` whatever the page sends.
-    /// Waits up to `timeout` for the loopback address to read it at.
-    pub fn hold(
-        &self,
-        key: &str,
-        torrent: TorrentSource,
-        timeout: Duration,
-    ) -> Result<String, String> {
+    /// Opens a file for the app itself rather than its page, such as for a download: a
+    /// torrent's is served only as verified, and it stays open until `release` whatever the
+    /// page sends. Waits up to `timeout` for the loopback address to read it at.
+    pub fn hold(&self, key: &str, held: Held, timeout: Duration) -> Result<String, String> {
         let (answer, answered) = sync_channel(1);
         let hold = Input::Hold {
             key: key.to_string(),
-            torrent,
+            held,
             answer,
         };
         if self.worker.send(hold).is_err() {
-            return Err("the torrent host has stopped".into());
+            return Err("the engine host has stopped".into());
         }
         let result = answered
             .recv_timeout(timeout)
-            .unwrap_or_else(|_| Err("the torrent didn't start in time".into()));
+            .unwrap_or_else(|_| Err("the file wasn't ready in time".into()));
         if result.is_err() {
             self.release(key);
         }

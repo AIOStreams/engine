@@ -55,7 +55,7 @@ pub struct TorrentSource {
 }
 
 /// A usenet release as Stremio streams one: its NZB and the servers to fetch it from.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsenetSource {
     pub nzb_url: String,
@@ -63,13 +63,27 @@ pub struct UsenetSource {
     pub servers: Vec<String>,
     /// The file to play; without it, the release's only playable file, else the page
     /// chooses one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     /// Sent when fetching the NZB.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
 }
 
+/// A torrent or usenet release the app holds itself, such as for a download.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    pub torrent: Option<TorrentSource>,
+    pub usenet: Option<UsenetSource>,
+    /// Where to ask which file to serve when the release holds several and names none: the
+    /// files are posted as `{"Files": [{"Name", "Size"}]}`, and the answer's `Index` picks
+    /// one. Without it, the largest.
+    pub choose: Option<String>,
+}
+
 /// A file the page may choose, by its selector.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FileChoice {
     pub selector: String,
     pub name: String,

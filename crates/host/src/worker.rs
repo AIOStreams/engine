@@ -14,8 +14,10 @@ use torrent_engine::{Engine, Options, Stream};
 use usenet_engine::files::File;
 use usenet_engine::usenet::import::Listing;
 
-use crate::message::{self, Message, Request, Scrape, Settings, TorrentSource, UsenetSource};
-use crate::usenet;
+use crate::message::{
+    self, Held, Message, Request, Scrape, Settings, TorrentSource, UsenetSource,
+};
+use crate::{pick, usenet};
 
 const STATS_EVERY: Duration = Duration::from_millis(500);
 /// How long the engine runs on with no stream open, for one opened again soon.
@@ -30,10 +32,15 @@ pub(crate) enum Input {
     Emit(Message),
     Hold {
         key: String,
-        torrent: TorrentSource,
+        held: Held,
         answer: Answer,
     },
     Release(String),
+    /// The file an app's stream serves, picked on its own thread.
+    Pick {
+        owner: Owner,
+        selector: Option<String>,
+    },
     /// A usenet release fetched and imported for a stream, on its own thread.
     Imported {
         owner: Owner,
@@ -107,6 +114,8 @@ struct Open {
     stats: bool,
     /// Where the app waits for the address.
     answer: Option<Answer>,
+    /// Where the app's stream asks which file to serve.
+    choose: Option<String>,
 }
 
 enum What {
@@ -152,22 +161,12 @@ impl Worker {
                 Ok(Input::Request(request)) => self.request(request),
                 Ok(Input::Event(event)) => self.event(event),
                 Ok(Input::Emit(message)) => (self.emit)(message),
-                Ok(Input::Hold {
-                    key,
-                    torrent,
-                    answer,
-                }) => {
-                    let options = StreamOptions {
-                        bitrate: None,
-                        verified_only: true,
-                    };
-                    if let Err(reason) = self.open(Owner::App(key.clone()), torrent, options) {
-                        let _ = answer.send(Err(reason));
-                    } else if let Some(open) = self.streams.get_mut(&Owner::App(key)) {
-                        open.answer = Some(answer);
-                    }
-                }
+                Ok(Input::Hold { key, held, answer }) => self.hold(Owner::App(key), held, answer),
                 Ok(Input::Release(key)) => self.close(&Owner::App(key)),
+                Ok(Input::Pick { owner, selector }) => match selector {
+                    Some(selector) => self.choose(owner, selector),
+                    None => self.fail(&owner, "the release has no file to serve".into()),
+                },
                 Ok(Input::Imported { owner, result }) => self.imported(owner, result),
                 Ok(Input::Chosen { owner, result }) => match result {
                     Ok(file) => self.serve_usenet(owner, file),
@@ -254,6 +253,43 @@ impl Worker {
         }
     }
 
+    fn hold(&mut self, owner: Owner, held: Held, answer: Answer) {
+        let options = StreamOptions {
+            bitrate: None,
+            verified_only: true,
+        };
+        let opened = match (held.torrent, held.usenet) {
+            (Some(torrent), _) => self.open(owner.clone(), torrent, options),
+            (None, Some(usenet)) => self.open_usenet(owner.clone(), usenet),
+            (None, None) => Err("nothing to hold: no torrent or usenet release".into()),
+        };
+        match opened {
+            Err(reason) => {
+                let _ = answer.send(Err(reason));
+            }
+            Ok(()) => {
+                if let Some(open) = self.streams.get_mut(&owner) {
+                    open.answer = Some(answer);
+                    open.choose = held.choose;
+                }
+            }
+        }
+    }
+
+    /// Picks the file of an app's stream on a thread of its own, as the server may be asked.
+    fn pick(&mut self, owner: Owner, files: Vec<message::FileChoice>) {
+        let choose = self.streams.get(&owner).and_then(|o| o.choose.clone());
+        let to = self.inputs.clone();
+        let picking = owner.clone();
+        let spawned = thread::Builder::new().name("file-pick".into()).spawn(move || {
+            let selector = pick::pick(choose.as_deref(), &files);
+            let _ = to.send(Input::Pick { owner: picking, selector });
+        });
+        if let Err(e) = spawned {
+            self.fail(&owner, e.to_string());
+        }
+    }
+
     fn open(
         &mut self,
         owner: Owner,
@@ -286,6 +322,7 @@ impl Worker {
                 ready: false,
                 stats: false,
                 answer: None,
+                choose: None,
             },
         );
         Ok(())
@@ -304,6 +341,7 @@ impl Worker {
                 ready: false,
                 stats: false,
                 answer: None,
+                choose: None,
             },
         );
         let to = self.inputs.clone();
@@ -351,8 +389,9 @@ impl Worker {
                 release: Some((imported.release, imported.listing)),
             };
         }
-        if let Some(id) = owner.page() {
-            (self.emit)(Message::StreamFiles { id, files });
+        match owner.page() {
+            Some(id) => (self.emit)(Message::StreamFiles { id, files }),
+            None => self.pick(owner, files),
         }
     }
 
@@ -399,6 +438,9 @@ impl Worker {
         open.route = Some(route);
         open.ready = true;
         log::info!("usenet file {} ready", file.name);
+        if let Some(answer) = open.answer.take() {
+            let _ = answer.send(Ok(url.clone()));
+        }
         if let Some(id) = owner.page() {
             (self.emit)(Message::StreamReady { id, url });
         }
@@ -491,20 +533,18 @@ impl Worker {
             }
             Event::Readable { .. } => open.readable = true,
             Event::StreamFiles { files, .. } => {
-                if let Some(id) = page {
-                    let files = files
-                        .into_iter()
-                        .map(|f| message::FileChoice {
-                            selector: f.index.to_string(),
-                            name: f.path,
-                            size: f.length,
-                        })
-                        .collect();
-                    (self.emit)(Message::StreamFiles { id, files });
-                } else if let Some(largest) = files.iter().max_by_key(|f| f.length)
-                    && let Err(e) = torrent.choose(largest.index)
-                {
-                    log::warn!("torrent {} file not chosen: {e}", short(hash));
+                let owner = owner.clone();
+                let files = files
+                    .into_iter()
+                    .map(|f| message::FileChoice {
+                        selector: f.index.to_string(),
+                        name: f.path,
+                        size: f.length,
+                    })
+                    .collect();
+                match page {
+                    Some(id) => (self.emit)(Message::StreamFiles { id, files }),
+                    None => self.pick(owner, files),
                 }
                 return;
             }
