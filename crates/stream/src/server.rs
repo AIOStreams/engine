@@ -21,8 +21,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 /// See `set_stall`; an hour unless set.
 static STALL_MS: AtomicU64 = AtomicU64::new(3_600_000);
 const MAX_HEAD: usize = 16 * 1024;
-/// The largest request body taken, enough for a `.torrent` file.
-const MAX_BODY: usize = 16 << 20;
+/// The largest request body taken: an NZB of a large pack runs to a few hundred MB.
+const MAX_BODY: usize = 512 << 20;
 
 type Routes = Arc<RwLock<HashMap<String, Arc<dyn Source>>>>;
 
