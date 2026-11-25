@@ -169,8 +169,26 @@ fn drive(
     outgoing: &mut Vec<u8>,
     reader: &mut Reader,
 ) -> Result<(), String> {
+    // rustls takes one record a call, so the rest moves to the front once, at the end.
+    let mut start = 0;
+    let result = run(tls, incoming, &mut start, *received, outgoing, reader);
+    if start > 0 {
+        incoming.copy_within(start..*received, 0);
+        *received -= start;
+    }
+    result
+}
+
+fn run(
+    tls: &mut UnbufferedClientConnection,
+    incoming: &mut [u8],
+    start: &mut usize,
+    received: usize,
+    outgoing: &mut Vec<u8>,
+    reader: &mut Reader,
+) -> Result<(), String> {
     loop {
-        let UnbufferedStatus { mut discard, state } = tls.process_tls_records(&mut incoming[..*received]);
+        let UnbufferedStatus { mut discard, state } = tls.process_tls_records(&mut incoming[*start..received]);
         let state = state.map_err(|e| format!("TLS: {e}"))?;
         let waiting = match state {
             ConnectionState::ReadTraffic(mut traffic) => {
@@ -216,10 +234,7 @@ fn drive(
             }
             _ => return Err("unexpected TLS state".into()),
         };
-        if discard > 0 {
-            incoming.copy_within(discard..*received, 0);
-            *received -= discard;
-        }
+        *start += discard;
         if waiting || reader.broken {
             return Ok(());
         }
