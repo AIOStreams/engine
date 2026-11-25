@@ -28,6 +28,10 @@ use usenet::read::{Check, Part, Read, Reader, Release};
 
 pub(crate) const WAKER: Token = Token(0);
 
+/// How long bytes may pile up in the sockets while nothing waits on them, so one wakeup
+/// reads many packets.
+const REST: Duration = Duration::from_millis(10);
+
 pub(crate) type Fetched = Result<Arc<Article>, FetchError>;
 
 /// Where a fetch's article goes: its own channel, or one shared by many fetches, tagged.
@@ -175,19 +179,27 @@ impl Reactor {
 
     pub fn run(mut self) {
         let mut events = Events::with_capacity(1024);
+        let mut rest = false;
         loop {
+            // Commands unpark the thread, so only socket bytes wait out the rest.
+            if rest {
+                std::thread::park_timeout(REST);
+            }
             let now = self.now();
             let timeout = if self.sockets.busy() {
                 Duration::ZERO
             } else {
                 self.session.deadline().since(now)
             };
+            let polled = Instant::now();
             if let Err(e) = self.poll.poll(&mut events, Some(timeout))
                 && e.kind() != ErrorKind::Interrupted
             {
                 log::error!("poll failed: {e}");
                 return;
             }
+            // Only while bytes come often: after a long wait, resting adds a wakeup.
+            let streaming = polled.elapsed() < REST && events.iter().any(|e| e.token() != WAKER);
             let now = self.now();
             let mut core = Core {
                 session: &mut self.session,
@@ -216,7 +228,17 @@ impl Reactor {
                     break;
                 }
             }
+            rest = streaming && !self.sockets.busy() && self.unwatched();
         }
+    }
+
+    /// Whether only read-ahead well ahead of its player, and background checks, are in
+    /// flight.
+    fn unwatched(&self) -> bool {
+        self.replies.is_empty()
+            && self.sizings.is_empty()
+            && self.readers.values().all(|r| r.waiting.is_none() && r.reader.ahead())
+            && self.censuses.values().all(|a| a.priority == Priority::Idle)
     }
 
     fn handle_commands(&mut self, now: Time) -> bool {

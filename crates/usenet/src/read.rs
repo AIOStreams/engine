@@ -301,6 +301,12 @@ impl Reader {
         out
     }
 
+    /// Whether the read is well ahead of the player: a window of articles in hand, or
+    /// nothing on its way.
+    pub fn ahead(&self) -> bool {
+        self.in_flight.is_empty() || self.held >= self.window * self.article
+    }
+
     /// An article no longer wanted after a seek.
     pub fn poll_cancel(&mut self) -> Option<Part> {
         self.cancelled.pop()

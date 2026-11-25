@@ -8,17 +8,32 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 use usenet::Time;
 use usenet::article::Article;
 use usenet::fetch::{self, ProviderConfig, Request, Session};
 use usenet::memory::Memory;
 
+/// Wakes the reactor from its poll, or from resting while sockets fill.
+pub(crate) struct Wake {
+    waker: Arc<Waker>,
+    reactor: OnceLock<Thread>,
+}
+
+impl Wake {
+    pub fn wake(&self) -> io::Result<()> {
+        if let Some(thread) = self.reactor.get() {
+            thread.unpark();
+        }
+        self.waker.wake()
+    }
+}
+
 pub(crate) struct Shared {
     commands: Sender<Command>,
-    waker: Arc<Waker>,
+    waker: Arc<Wake>,
     pub(crate) tickets: AtomicU64,
 }
 
@@ -87,8 +102,12 @@ impl Engine {
     pub fn start(providers: Vec<ProviderConfig>, mut options: Options) -> io::Result<Engine> {
         let route = options.route.unwrap_or_else(|| Arc::new(Route::direct()));
         let poll = Poll::new()?;
-        let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
-        let sockets = Sockets::new(poll.registry(), route.clone(), waker.clone(), route.has_v6())?;
+        let mio_waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
+        let sockets = Sockets::new(poll.registry(), route.clone(), mio_waker.clone(), route.has_v6())?;
+        let waker = Arc::new(Wake {
+            waker: mio_waker,
+            reactor: OnceLock::new(),
+        });
         let memory = Memory::new(options.memory);
         let woken = waker.clone();
         memory.on_release(Arc::new(move || {
@@ -113,6 +132,7 @@ impl Engine {
         let thread = thread::Builder::new()
             .name("usenet-reactor".into())
             .spawn(move || reactor.run())?;
+        let _ = waker.reactor.set(thread.thread().clone());
         Ok(Engine {
             shared: Arc::new(Shared {
                 commands,

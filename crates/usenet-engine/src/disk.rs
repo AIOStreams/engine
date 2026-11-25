@@ -1,7 +1,7 @@
 //! The disk article cache: one file per article, written aside and renamed into place,
 //! and read back only when it is whole and is the article asked for.
 
-use mio::Waker;
+use crate::engine::Wake;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -44,7 +44,7 @@ impl Disk {
         dir: PathBuf,
         memory: Memory,
         done: Sender<Loaded>,
-        waker: Arc<Waker>,
+        waker: Arc<Wake>,
     ) -> io::Result<(Disk, Vec<(DiskKey, u64)>)> {
         fs::create_dir_all(&dir)?;
         let (jobs, rx) = channel();
@@ -95,7 +95,7 @@ struct Worker {
     dir: PathBuf,
     memory: Memory,
     done: Sender<Loaded>,
-    waker: Arc<Waker>,
+    waker: Arc<Wake>,
     writes: Arc<AtomicUsize>,
     temp: u64,
 }
