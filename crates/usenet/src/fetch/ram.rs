@@ -50,4 +50,24 @@ impl Ram {
     pub fn clear(&mut self) {
         while self.evict_one() {}
     }
+
+    /// Keeps the most recently used articles no one else holds, up to `limit` bytes.
+    pub fn fit(&mut self, limit: u64) {
+        let mut kept = 0;
+        let mut over = Vec::new();
+        for (&used, id) in self.by_use.iter().rev() {
+            let article = &self.articles[id.as_str()].0;
+            if Arc::strong_count(article) > 1 {
+                continue;
+            }
+            kept += article.data.capacity() as u64;
+            if kept > limit {
+                over.push((used, id.clone()));
+            }
+        }
+        for (used, id) in over {
+            self.by_use.remove(&used);
+            self.articles.remove(&id);
+        }
+    }
 }

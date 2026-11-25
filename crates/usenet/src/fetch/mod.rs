@@ -71,6 +71,8 @@ const KEEPALIVE_ID: &str = "keepalive@engine.invalid";
 /// After this long with nothing asked for, articles in memory are dropped and the memory
 /// goes back to the OS.
 const IDLE_TRIM: Duration = Duration::from_secs(5 * 60);
+/// Bytes of articles no reader holds kept in memory while the disk cache has them too.
+const RAM_BESIDE_DISK: u64 = 16 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -636,6 +638,9 @@ impl Session {
         let article = Arc::new(article);
         if article.is_whole() {
             self.ram.insert(&flight.id, article.clone());
+            if self.disk.enabled() {
+                self.ram.fit(RAM_BESIDE_DISK);
+            }
             if store && self.disk.enabled() {
                 let key = DiskKey::of(&flight.id);
                 let evicted = self.disk.add(key, article.data.len() as u64);
