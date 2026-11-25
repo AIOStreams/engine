@@ -72,7 +72,9 @@ pub fn detect(sample: &[u8], name: Option<&str>) -> FileType {
     };
     let ext = ext.as_str();
     if VIDEO.contains(&ext) {
-        return FileType::new(Category::Video, ext, true);
+        // As magic names it.
+        let format = if matches!(ext, "mkv" | "mka" | "webm") { "matroska" } else { ext };
+        return FileType::new(Category::Video, format, true);
     }
     if AUDIO.contains(&ext) {
         return FileType::audio(ext);
