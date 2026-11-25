@@ -1,7 +1,10 @@
 //! Sockets handed over on the IPC channel by the process that started this one, each
 //! with a request it read and the engine path that answers it, so the bytes go straight
-//! from here to the player. Its `{"type":"closed","id":...}` message says when one ends;
-//! other news for the parent goes the same way.
+//! from here to the player; the connection closes after that one response. Each
+//! stream's bytes sent go back as
+//! `{"type":"progress","id":...}` while it runs and `{"type":"closed","id":...}` when it
+//! ends; `{"type":"stop","id":...}` from the parent ends it. Other news for the parent
+//! goes the same way.
 
 use super::api::Api;
 use super::channel::Channel;
@@ -9,23 +12,29 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use stream::Request;
+use std::time::Duration;
+use stream::{Progress, Request};
+
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 /// What the parent sends with a socket.
 #[derive(Deserialize)]
 struct Handed {
-    /// Its own name for the stream, given back when the connection ends.
+    /// Its own name for the stream, given back in what is reported about it.
     id: Value,
     /// The engine's path that answers it.
     path: String,
-    /// The path the player asked for; later requests on the connection must ask for it.
-    url: String,
     method: String,
     #[serde(default)]
     headers: Vec<(String, String)>,
+    /// Headers the response carries.
+    #[serde(default)]
+    extra: Vec<(String, String)>,
 }
 
 pub struct Handoff {
@@ -33,6 +42,8 @@ pub struct Handoff {
     sending: Mutex<()>,
     /// Sockets open per server the parent took them from, as Node keeps count.
     servers: Mutex<HashMap<String, Server>>,
+    /// Streams serving now, by the parent's id.
+    live: Mutex<HashMap<String, Live>>,
 }
 
 #[derive(Default)]
@@ -42,15 +53,34 @@ struct Server {
     closing: bool,
 }
 
+struct Live {
+    id: Value,
+    progress: Arc<Progress>,
+    reported: (u64, u64),
+    /// For stopping it.
+    socket: Option<TcpStream>,
+}
+
 pub fn start(channel: Channel, api: Arc<Api>) -> io::Result<Arc<Handoff>> {
     let handoff = Arc::new(Handoff {
         channel,
         sending: Mutex::new(()),
         servers: Mutex::default(),
+        live: Mutex::default(),
     });
     thread::Builder::new().name("engine-handoff".into()).spawn({
         let handoff = handoff.clone();
         move || handoff.run(&api)
+    })?;
+    thread::Builder::new().name("engine-progress".into()).spawn({
+        let handoff = Arc::downgrade(&handoff);
+        move || {
+            while let Some(handoff) = handoff.upgrade() {
+                handoff.report();
+                drop(handoff);
+                thread::sleep(REPORT_EVERY);
+            }
+        }
     })?;
     Ok(handoff)
 }
@@ -81,6 +111,13 @@ impl Handoff {
     }
 
     fn message(self: &Arc<Self>, message: Value, sockets: &mut VecDeque<TcpStream>, api: &Arc<Api>) {
+        if message["type"] == "stop" {
+            let live = self.live.lock().unwrap();
+            if let Some(socket) = live.get(&message["id"].to_string()).and_then(|l| l.socket.as_ref()) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            return;
+        }
         let key = message["key"].as_str().map(str::to_string);
         match message["cmd"].as_str() {
             Some("NODE_HANDLE") => {
@@ -99,14 +136,31 @@ impl Handoff {
                 if let Some(key) = &key {
                     self.servers.lock().unwrap().entry(key.clone()).or_default().open += 1;
                 }
+                let progress = Arc::new(Progress::default());
+                let name = handed.id.to_string();
+                self.live.lock().unwrap().insert(
+                    name.clone(),
+                    Live {
+                        id: handed.id.clone(),
+                        progress: progress.clone(),
+                        reported: (0, 0),
+                        socket: socket.try_clone().ok(),
+                    },
+                );
                 let (handoff, api) = (self.clone(), api.clone());
                 let spawned = thread::Builder::new().name("stream-handed".into()).spawn(move || {
-                    let first = Request::new(&handed.method, &handed.url, handed.headers.clone());
-                    let reply = api.answer(&Request::new(&handed.method, &handed.path, handed.headers));
-                    if let Err(e) = stream::serve_handed(socket, first, reply) {
-                        log::debug!("handed stream ended: {e}");
+                    // Caught so the copy of the socket kept for stopping it is let go.
+                    let served = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let request = Request::new(&handed.method, &handed.path, handed.headers);
+                        let reply = api.answer(&request);
+                        stream::serve_handed(socket, request, reply, &handed.extra, &progress)
+                    }));
+                    match served {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => log::debug!("handed stream ended: {e}"),
+                        Err(_) => log::warn!("a handed stream failed: {}", handed.path),
                     }
-                    handoff.closed(handed.id, key);
+                    handoff.closed(&name, handed.id, &progress, key);
                 });
                 if let Err(e) = spawned {
                     log::warn!("no thread for a handed socket: {e}");
@@ -134,8 +188,25 @@ impl Handoff {
         }
     }
 
-    fn closed(&self, id: Value, key: Option<String>) {
-        self.send(&json!({ "type": "closed", "id": id }));
+    /// Tells the parent what each stream that moved has sent.
+    fn report(&self) {
+        let mut moved = Vec::new();
+        for live in self.live.lock().unwrap().values_mut() {
+            let now = (live.progress.bytes.load(Ordering::Relaxed), live.progress.start.load(Ordering::Relaxed));
+            if now != live.reported {
+                live.reported = now;
+                moved.push(json!({ "type": "progress", "id": live.id, "bytes": now.0, "start": now.1 }));
+            }
+        }
+        for message in moved {
+            self.send(&message);
+        }
+    }
+
+    fn closed(&self, name: &str, id: Value, progress: &Progress, key: Option<String>) {
+        self.live.lock().unwrap().remove(name);
+        let bytes = progress.bytes.load(Ordering::Relaxed);
+        self.send(&json!({ "type": "closed", "id": id, "bytes": bytes }));
         let Some(key) = key else { return };
         let mut servers = self.servers.lock().unwrap();
         let Some(server) = servers.get_mut(&key) else { return };

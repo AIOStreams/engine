@@ -214,13 +214,33 @@ fn serve(mut conn: TcpStream, routes: &Routes, handler: Option<&dyn Handler>) ->
     Ok(())
 }
 
-/// Answers `first`, a request another process read before handing its connection over,
-/// with `reply`; when that is a source, the requests after it on the connection for the
-/// same path too. Any other request closes the connection.
-pub fn serve_handed(mut conn: TcpStream, first: Request, reply: Reply) -> io::Result<()> {
+/// What a handed connection has sent, for the process that handed it over.
+#[derive(Default)]
+pub struct Progress {
+    pub bytes: AtomicU64,
+    /// Where the latest request's range starts.
+    pub start: AtomicU64,
+}
+
+/// Answers `request`, which another process read before handing its connection over,
+/// with `reply` and `extra` headers, then closes the connection: a proxy or browser may
+/// share it with requests that aren't the engine's.
+pub fn serve_handed(
+    mut conn: TcpStream,
+    mut request: Request,
+    reply: Reply,
+    extra: &[(String, String)],
+    progress: &Progress,
+) -> io::Result<()> {
     prepare(&conn)?;
-    let source = match reply {
-        Reply::Source(source) => source,
+    request.keep_alive = false;
+    match reply {
+        Reply::Source(source) => match request.method.as_str() {
+            "OPTIONS" => options(&mut conn, false),
+            _ => send(&mut conn, &request, &*source, extra, Some(progress)),
+        }
+        .map(drop)
+        .map_err(|e| reset(&conn, e)),
         Reply::Body {
             status,
             content_type,
@@ -233,24 +253,7 @@ pub fn serve_handed(mut conn: TcpStream, first: Request, reply: Reply) -> io::Re
                 false,
                 &[("Content-Type", content_type.into()), ("Content-Length", length)],
             )?;
-            return conn.write_all(&body);
-        }
-    };
-    let mut input = BufReader::new(conn.try_clone()?);
-    let mut request = first;
-    let path = request.path.clone();
-    loop {
-        let keep = match request.method.as_str() {
-            "OPTIONS" => options(&mut conn, request.keep_alive),
-            _ => send(&mut conn, &request, &*source),
-        }
-        .map_err(|e| reset(&conn, e))?;
-        if !keep {
-            return Ok(());
-        }
-        match read_request(&mut input)? {
-            Some(next) if next.path == path => request = next,
-            _ => return Ok(()),
+            conn.write_all(&body)
         }
     }
 }
@@ -362,13 +365,19 @@ fn respond(
         (None, None) => None,
     };
     match source {
-        Some(source) => send(conn, request, &*source),
+        Some(source) => send(conn, request, &*source, &[], None),
         None => status(conn, 404, keep, &[]),
     }
 }
 
 /// Answers a GET or HEAD for `source`'s bytes.
-fn send(conn: &mut TcpStream, request: &Request, source: &dyn Source) -> io::Result<bool> {
+fn send(
+    conn: &mut TcpStream,
+    request: &Request,
+    source: &dyn Source,
+    more: &[(String, String)],
+    progress: Option<&Progress>,
+) -> io::Result<bool> {
     let keep = request.keep_alive;
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return status(conn, 405, keep, &[]);
@@ -400,16 +409,26 @@ fn send(conn: &mut TcpStream, request: &Request, source: &dyn Source) -> io::Res
     if code == 206 {
         extra.push(("Content-Range", format!("bytes {start}-{end}/{length}")));
     }
+    extra.extend(more.iter().map(|(name, value)| (name.as_str(), value.clone())));
     head(conn, code, keep, &extra)?;
     if request.method == "HEAD" || body == 0 {
         return Ok(keep);
+    }
+    if let Some(progress) = progress {
+        progress.start.store(start, Ordering::Relaxed);
     }
     let mut reader = source.open()?;
     reader.bound(end + 1);
     let mut offset = start;
     while offset <= end {
         let max = (end + 1 - offset).min(CHUNK as u64) as usize;
-        let sent = reader.read(offset, max, &mut |bytes| conn.write_all(bytes))?;
+        let sent = reader.read(offset, max, &mut |bytes| {
+            conn.write_all(bytes)?;
+            if let Some(progress) = progress {
+                progress.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
         if sent == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
