@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// Articles fetched ahead before the player has taken any bytes.
 const FLOOR: u64 = 4;
+/// What is in flight and in hand, as a multiple of the bytes taken since the last seek.
+const RAMP: u64 = 4;
 /// A volume's start that shows its first block.
 const HEAD: u64 = 64 << 10;
 
@@ -271,14 +273,14 @@ impl Reader {
     }
 
     /// The articles to fetch now, in order from the position: at most a window of them
-    /// in flight, and what is in flight and in hand together no more than the request
+    /// in flight, and what is in flight and in hand together bounded by what the request
     /// has taken since its last seek, between a few articles and two windows. The
     /// article at the position is always fetched, so what is held ahead of it can't
     /// stall the read. Drops what the read-ahead no longer covers.
     pub fn poll_fetch(&mut self) -> Vec<Part> {
         let plan = self.plan(self.horizon());
         self.keep(&plan);
-        let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(self.consumed));
+        let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(RAMP * self.consumed));
         let mut used = self.held + self.in_flight.len() as u64 * self.article;
         let mut out = Vec::new();
         let mut head = true;
