@@ -86,7 +86,17 @@ pub enum FileChoice {
     Name(String),
     /// The largest video file, else the largest file.
     Largest,
+    /// The named file, else the video at `index`, else the only main video, else the stream
+    /// waits for a choice from `Event::StreamFiles`. Indexes from elsewhere may count a
+    /// pack's files differently, so the name comes first.
+    Hint {
+        name: Option<String>,
+        index: Option<usize>,
+    },
 }
+
+/// A video smaller than the largest divided by this is a sample or an extra.
+const MAIN_VIDEO_DIVISOR: u64 = 10;
 
 impl Metainfo {
     /// From a `.torrent` file.
@@ -335,27 +345,54 @@ impl Metainfo {
     }
 
     pub fn choose(&self, choice: &FileChoice) -> Option<usize> {
-        let files = &self.files;
         match choice {
-            FileChoice::Index(i) => files.get(*i).filter(|f| !f.padding).map(|_| *i),
-            FileChoice::Name(name) => {
-                let exact = |f: &File| f.name() == name || f.path().join("/") == *name;
-                let loose = |f: &File| f.name().eq_ignore_ascii_case(name);
-                let real = || files.iter().enumerate().filter(|(_, f)| !f.padding);
-                real()
-                    .find(|(_, f)| exact(f))
-                    .or_else(|| real().find(|(_, f)| loose(f)))
-                    .map(|(i, _)| i)
-            }
-            FileChoice::Largest => {
-                let real = || files.iter().enumerate().filter(|(_, f)| !f.padding);
-                real()
-                    .filter(|(_, f)| f.is_video())
-                    .max_by_key(|(_, f)| f.length)
-                    .or_else(|| real().max_by_key(|(_, f)| f.length))
-                    .map(|(i, _)| i)
-            }
+            FileChoice::Index(i) => self.at(*i),
+            FileChoice::Name(name) => self.named(name),
+            FileChoice::Largest => self.largest(),
+            FileChoice::Hint { name, index } => name
+                .as_deref()
+                .and_then(|name| self.named(name))
+                .or_else(|| index.and_then(|i| self.at(i)).filter(|i| self.files[*i].is_video()))
+                .or_else(|| match self.main_videos().as_slice() {
+                    [only] => Some(*only),
+                    [] => self.largest(),
+                    _ => None,
+                }),
         }
+    }
+
+    pub fn main_videos(&self) -> Vec<usize> {
+        let videos = || self.real().filter(|(_, f)| f.is_video());
+        let largest = videos().map(|(_, f)| f.length).max().unwrap_or(0);
+        videos()
+            .filter(|(_, f)| f.length * MAIN_VIDEO_DIVISOR >= largest)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn real(&self) -> impl Iterator<Item = (usize, &File)> {
+        self.files.iter().enumerate().filter(|(_, f)| !f.padding)
+    }
+
+    fn at(&self, index: usize) -> Option<usize> {
+        self.files.get(index).filter(|f| !f.padding).map(|_| index)
+    }
+
+    fn named(&self, name: &str) -> Option<usize> {
+        let exact = |f: &File| f.name() == name || f.path().join("/") == name;
+        let loose = |f: &File| f.name().eq_ignore_ascii_case(name);
+        self.real()
+            .find(|(_, f)| exact(f))
+            .or_else(|| self.real().find(|(_, f)| loose(f)))
+            .map(|(i, _)| i)
+    }
+
+    fn largest(&self) -> Option<usize> {
+        self.real()
+            .filter(|(_, f)| f.is_video())
+            .max_by_key(|(_, f)| f.length)
+            .or_else(|| self.real().max_by_key(|(_, f)| f.length))
+            .map(|(i, _)| i)
     }
 
     /// A `.torrent` file for it, with its trackers.
@@ -669,6 +706,16 @@ pub(crate) mod tests {
         assert_eq!(m.choose(&FileChoice::Index(9)), None);
         assert_eq!(m.choose(&FileChoice::Name("movie.mkv".into())), Some(2));
         assert_eq!(m.choose(&FileChoice::Name("Show/x".into())), None);
+        let hint = |name: Option<&str>, index| FileChoice::Hint {
+            name: name.map(String::from),
+            index,
+        };
+        assert_eq!(m.choose(&hint(Some("Show.S01"), Some(3))), Some(3));
+        assert_eq!(m.choose(&hint(None, Some(0))), Some(2));
+        let pack = torrent(&[("S01E01.mkv", 400_000), ("S01E02.mkv", 410_000)], 16384);
+        let pack = Metainfo::from_torrent(&pack).unwrap();
+        assert_eq!(pack.choose(&hint(None, None)), None);
+        assert_eq!(pack.main_videos(), [0, 1]);
     }
 
     #[test]

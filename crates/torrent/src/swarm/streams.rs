@@ -2,7 +2,7 @@
 
 use super::demand::{FileSpan, Reader, Stream, StreamOptions};
 use super::{Torrent, schedule, wait};
-use crate::action::{Event, Failure, Read};
+use crate::action::{Candidate, Event, Failure, Read};
 use crate::ctx::Ctx;
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::Peer;
@@ -21,7 +21,7 @@ impl Torrent {
         for s in self
             .streams
             .iter_mut()
-            .filter(|s| s.file.is_none() && !s.failed)
+            .filter(|s| s.file.is_none() && !s.failed && !s.asked)
         {
             match meta.choose(&s.choice) {
                 Some(index) => {
@@ -36,6 +36,25 @@ impl Torrent {
                         file: index,
                         name: f.name().to_string(),
                         length: f.length(),
+                    });
+                }
+                None if matches!(s.choice, FileChoice::Hint { .. }) => {
+                    s.asked = true;
+                    let files = meta
+                        .main_videos()
+                        .into_iter()
+                        .map(|index| {
+                            let f = &meta.files()[index];
+                            Candidate {
+                                index,
+                                path: f.path().join("/"),
+                                length: f.length(),
+                            }
+                        })
+                        .collect();
+                    ctx.out.emit(Event::StreamFiles {
+                        stream: s.id,
+                        files,
                     });
                 }
                 None => {
@@ -56,6 +75,17 @@ impl Torrent {
         self.resolve_streams(ctx);
         self.wants_dirty = true;
         self.dial(ctx);
+        self.assign_due = true;
+    }
+
+    pub fn choose(&mut self, id: StreamId, index: usize, ctx: &mut Ctx) {
+        let Some(s) = self.streams.iter_mut().find(|s| s.id == id && s.asked) else {
+            return;
+        };
+        s.choice = FileChoice::Index(index);
+        s.asked = false;
+        self.resolve_streams(ctx);
+        self.wants_dirty = true;
         self.assign_due = true;
     }
 

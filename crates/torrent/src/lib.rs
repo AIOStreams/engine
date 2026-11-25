@@ -17,7 +17,7 @@ pub mod url;
 mod utp;
 pub mod wire;
 
-pub use action::{Action, Digest, Event, Failure, Read};
+pub use action::{Action, Candidate, Digest, Event, Failure, Read};
 pub use bitfield::Bitfield;
 pub use config::{Config, DEFAULT_DHT_BOOTSTRAP, DEFAULT_TRACKERS, Profile};
 pub use discovery::lsd::GROUP as LSD_GROUP;

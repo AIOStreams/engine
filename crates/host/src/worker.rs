@@ -266,11 +266,9 @@ impl Worker {
             .map_err(|e| e.to_string())?
             .sources(&torrent.sources);
         let hash = engine.add(source).map_err(|e| e.to_string())?;
-        // Addons number a pack's files in different orders, so a name decides when given.
-        let choice = match (torrent.filename, torrent.file_idx) {
-            (Some(name), _) => FileChoice::Name(name),
-            (None, Some(index)) => FileChoice::Index(index),
-            (None, None) => FileChoice::Largest,
+        let choice = FileChoice::Hint {
+            name: torrent.filename,
+            index: torrent.file_idx,
         };
         let stream = engine
             .open(hash, choice, options)
@@ -358,8 +356,19 @@ impl Worker {
         }
     }
 
-    /// Finds the file the page chose on a thread of its own: its size may cost an article.
+    /// A usenet file is found on a thread of its own, as its size may cost an article.
     fn choose(&mut self, owner: Owner, selector: String) {
+        if let Some((_, stream)) = self.streams.get(&owner).and_then(Open::torrent) {
+            let stream = stream.clone();
+            let chosen = selector
+                .parse()
+                .map_err(|_| format!("no file {selector} in the torrent"))
+                .and_then(|index| stream.choose(index).map_err(|e| e.to_string()));
+            if let Err(reason) = chosen {
+                self.fail(&owner, reason);
+            }
+            return;
+        }
         let release = match self.streams.get(&owner).map(|o| &o.what) {
             Some(What::Usenet { release: Some((release, listing)) }) => (release.clone(), listing.clone()),
             _ => return,
@@ -458,6 +467,7 @@ impl Worker {
         let stream = match &event {
             Event::StreamReady { stream, .. }
             | Event::StreamFailed { stream, .. }
+            | Event::StreamFiles { stream, .. }
             | Event::Corrupt { stream }
             | Event::Verdict { stream, .. }
             | Event::Readable { stream } => *stream,
@@ -480,6 +490,24 @@ impl Worker {
                 }
             }
             Event::Readable { .. } => open.readable = true,
+            Event::StreamFiles { files, .. } => {
+                if let Some(id) = page {
+                    let files = files
+                        .into_iter()
+                        .map(|f| message::FileChoice {
+                            selector: f.index.to_string(),
+                            name: f.path,
+                            size: f.length,
+                        })
+                        .collect();
+                    (self.emit)(Message::StreamFiles { id, files });
+                } else if let Some(largest) = files.iter().max_by_key(|f| f.length)
+                    && let Err(e) = torrent.choose(largest.index)
+                {
+                    log::warn!("torrent {} file not chosen: {e}", short(hash));
+                }
+                return;
+            }
             Event::StreamFailed { reason, .. } => {
                 log::info!("torrent {} failed: {reason}", short(hash));
                 let reason = reason.to_string();

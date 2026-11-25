@@ -95,6 +95,11 @@ pub enum Event {
         stream: StreamId,
         reason: Failure,
     },
+    /// The stream's hint names no file; it waits for `Session::choose` with one of these.
+    StreamFiles {
+        stream: StreamId,
+        files: Vec<Candidate>,
+    },
     /// Bytes read before their piece was verified were wrong; whatever played them should load again.
     Corrupt {
         stream: StreamId,
@@ -123,6 +128,14 @@ pub enum Event {
         id: u64,
         counts: Vec<(InfoHash, Option<Counts>)>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub index: usize,
+    /// Its path in the torrent, `/`-separated.
+    pub path: String,
+    pub length: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

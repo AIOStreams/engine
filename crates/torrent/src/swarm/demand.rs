@@ -38,6 +38,8 @@ pub(crate) struct Stream {
     pub choice: FileChoice,
     pub file: Option<FileSpan>,
     pub failed: bool,
+    /// `Event::StreamFiles` was sent and no choice has come yet.
+    pub asked: bool,
     pub opts: StreamOptions,
     pub readers: Vec<Reader>,
     /// Where the latest read was, for when no reader is open.
@@ -75,6 +77,7 @@ impl Stream {
             choice,
             file: None,
             failed: false,
+            asked: false,
             opts,
             readers: Vec::new(),
             cursor: 0,

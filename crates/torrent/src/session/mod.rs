@@ -506,6 +506,16 @@ impl Session {
         Ok(id)
     }
 
+    /// Streams the file at `index` once `StreamFiles` asked for a choice.
+    pub fn choose(&mut self, stream: StreamId, index: usize, now: Time) -> Result<(), Error> {
+        let hash = *self.streams.get(&stream).ok_or(Error::UnknownStream)?;
+        let memory = self.memory_share();
+        let t = self.torrents.get_mut(&hash).ok_or(Error::UnknownTorrent)?;
+        t.choose(stream, index, &mut ctx!(self, now, memory));
+        self.next_tick = now;
+        Ok(())
+    }
+
     /// Closes the stream and returns the readers it had.
     pub fn close(&mut self, stream: StreamId) -> Vec<ReaderId> {
         let Some(hash) = self.streams.remove(&stream) else {

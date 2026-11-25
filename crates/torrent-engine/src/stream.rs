@@ -43,6 +43,13 @@ impl Stream {
         }
     }
 
+    pub fn choose(&self, index: usize) -> Result<(), Error> {
+        let stream = self.id;
+        self.shared
+            .call(move |session, now| session.choose(stream, index, now))??;
+        Ok(())
+    }
+
     /// A consumer of the stream, such as one HTTP request.
     pub fn reader(&self) -> Result<Reader, Error> {
         let stream = self.id;
