@@ -48,7 +48,7 @@ impl Engine {
                 id,
                 of: Audited::Nzb(Box::new(nzb.clone())),
                 width: self.census.width,
-                samples: None,
+                samples: self.census.samples,
                 priority: Priority::Idle,
                 dead: Some(Reply::Tagged(DEAD, tx.clone())),
                 targets: Vec::new(),

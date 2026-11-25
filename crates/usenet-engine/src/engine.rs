@@ -68,6 +68,8 @@ pub struct CensusOptions {
     /// Articles checked at a time while the import runs, and after.
     pub width: usize,
     pub shadow_width: usize,
+    /// A spot check of this many articles rather than all of them.
+    pub samples: Option<u32>,
 }
 
 impl Default for Options {
@@ -83,6 +85,7 @@ impl Default for Options {
                 budget: Duration::ZERO,
                 width: 40,
                 shadow_width: 12,
+                samples: None,
             },
         }
     }

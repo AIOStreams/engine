@@ -236,12 +236,13 @@ impl Usenet {
 
     fn hold(&self, engine: &Arc<Engine>, added: Added) -> Result<Arc<Held>, Failure> {
         let hash = added.hash;
+        let spot = self.running.lock().unwrap().as_ref().is_some_and(|r| r.config.spot_checks());
         {
             let mut health = self.health.lock().unwrap();
             let h = health.entry(hash).or_default();
             h.missing = Runs::from(&added.release.holes);
             if let Some(id) = added.census {
-                h.census = Some((id, false));
+                h.census = Some((id, spot));
             }
         }
         let held = Arc::new(Held {

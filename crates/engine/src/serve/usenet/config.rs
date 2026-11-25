@@ -17,8 +17,10 @@ pub(super) struct Config {
     pub(super) stream_idle_timeout: Option<u64>,
     /// Rewrite a Matroska file's lost bytes as Void elements; on when not given.
     pub(super) matroska_hole_fill: Option<bool>,
-    /// `census` (the default) checks every import's articles; `none` doesn't.
+    /// `census` (the default) checks every import's articles; `sample` checks
+    /// `verify_samples` of them, and all once it finds damage; `none` checks none.
     pub(super) verify_mode: Option<String>,
+    pub(super) verify_samples: Option<u32>,
     /// Milliseconds an import waits past its end for its census.
     pub(super) verify_budget_ms: Option<u64>,
     /// Articles a census checks at a time once its import has ended.
@@ -75,13 +77,21 @@ impl Fetching {
     }
 }
 
+/// Articles an import's spot check takes when the configuration names no number.
+const SAMPLES: u32 = 1000;
+
 impl Config {
+    pub(super) fn spot_checks(&self) -> bool {
+        self.verify_mode.as_deref() == Some("sample")
+    }
+
     /// Whether moving to `next` changes what only a fresh engine takes up.
     pub(super) fn restarts_for(&self, next: &Config) -> bool {
         self.providers != next.providers
             || self.memory != next.memory
             || self.disk != next.disk
             || self.verify_mode != next.verify_mode
+            || self.verify_samples != next.verify_samples
             || self.verify_budget_ms != next.verify_budget_ms
             || self.census_shadow_concurrency != next.census_shadow_concurrency
             || self.fetching != next.fetching
@@ -154,6 +164,9 @@ impl Usenet {
         }
         config.fetching.apply(&mut options.fetch);
         options.census.on = config.verify_mode.as_deref() != Some("none");
+        if config.spot_checks() {
+            options.census.samples = Some(config.verify_samples.unwrap_or(SAMPLES).max(1));
+        }
         if let Some(ms) = config.verify_budget_ms {
             options.census.budget = Duration::from_millis(ms);
         }
