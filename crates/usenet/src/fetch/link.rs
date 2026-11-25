@@ -66,6 +66,16 @@ impl Link {
         }
     }
 
+    /// Before a command goes out: on an idle connection, the reply's waits start now, not
+    /// at its last byte.
+    pub fn start(&mut self, now: Time) {
+        if self.sent.is_empty() {
+            self.front_since = now;
+            self.front_heard = false;
+            self.last_byte = now;
+        }
+    }
+
     pub fn deadline(&self, options: &Options) -> (Time, Expiry) {
         if self.state == State::Dialing {
             return (self.opened + options.dial_timeout, Expiry::DialTimeout);

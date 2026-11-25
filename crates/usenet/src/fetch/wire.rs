@@ -40,10 +40,7 @@ impl Session {
                 id: flight.id.clone(),
             };
             let link = self.links.get_mut(&conn).expect("ready link");
-            if link.sent.is_empty() {
-                link.front_since = self.now;
-                link.front_heard = false;
-            }
+            link.start(self.now);
             let idle = class == Priority::Idle;
             link.conn.send(command);
             link.sent.push_back(Sent { flight: Some(flight_id), body: false, idle });
@@ -84,10 +81,7 @@ impl Session {
         };
         let idle = class == Priority::Idle;
         let link = self.links.get_mut(&conn).expect("ready link");
-        if link.sent.is_empty() {
-            link.front_since = self.now;
-            link.front_heard = false;
-        }
+        link.start(self.now);
         link.conn.send(command);
         link.sent.push_back(Sent { flight: Some(flight_id), body: true, idle });
         link.keepalive_sent = false;
@@ -495,8 +489,7 @@ impl Session {
                     let tag = self.id();
                     let link = self.links.get_mut(&conn).expect("expired link");
                     link.keepalive_sent = true;
-                    link.front_since = now;
-                    link.front_heard = false;
+                    link.start(now);
                     link.conn.send(Command::Stat { tag, id: KEEPALIVE_ID.into() });
                     link.sent.push_back(Sent { flight: None, body: false, idle: false });
                     self.flush(conn);
