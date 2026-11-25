@@ -1,11 +1,12 @@
-//! Runs the engine for an app: streams opened under the app's own ids, served on loopback
-//! to its player, with what happens to them sent back as messages. The engine starts with
-//! the first stream and stops once none has been open for a while.
+//! Runs the engines for an app: torrent and usenet streams opened under the app's own ids,
+//! served on loopback to its player, with what happens to them sent back as messages. An
+//! engine starts with its first stream and stops once none has been open for a while.
 
 mod message;
+mod usenet;
 mod worker;
 
-pub use message::{Message, Request, Scrape, Settings, TorrentSource};
+pub use message::{FileChoice, Message, Request, Scrape, Settings, TorrentSource, UsenetSource};
 pub use torrent_engine::torrent::Profile;
 
 use std::io;

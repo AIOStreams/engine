@@ -1,6 +1,7 @@
 mod census;
 mod disk;
 mod engine;
+pub mod files;
 mod import;
 mod reactor;
 mod releases;
@@ -19,6 +20,8 @@ use std::fmt;
 pub enum Error {
     Fetch(usenet::fetch::FetchError),
     Nzb(usenet::nzb::NzbError),
+    /// No article shows a posted file's size.
+    NoSize,
     Stopped,
     TimedOut,
 }
@@ -28,6 +31,7 @@ impl fmt::Display for Error {
         match self {
             Error::Fetch(e) => e.fmt(f),
             Error::Nzb(e) => e.fmt(f),
+            Error::NoSize => f.write_str("no article shows the file's size"),
             Error::Stopped => f.write_str("the usenet engine has stopped"),
             Error::TimedOut => f.write_str("timed out"),
         }

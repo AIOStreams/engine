@@ -21,13 +21,10 @@ use std::time::Duration;
 use stream::{Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
-use usenet_engine::usenet::filetype::FileType;
 use usenet_engine::usenet::census::Snapshot;
 use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
-use usenet_engine::usenet::import::{Listed, Listing};
-use usenet_engine::usenet::layout::Layout;
+use usenet_engine::usenet::import::Listing;
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
-use usenet_engine::usenet::read::Check;
 use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
 type Releases = Arc<Mutex<HashMap<ContentHash, Arc<Held>>>>;
@@ -262,8 +259,9 @@ impl Usenet {
         // Streams of the import with another password.
         self.streams.close(|(h, _)| *h == hash);
         self.releases.lock().unwrap().insert(hash, held.clone());
-        if let Some(layout) = held.best() {
-            held.release.warm(layout);
+        // A season pack's episode is warmed when its stream is minted instead.
+        if let Some(file) = usenet_engine::files::best(&held.listing).and_then(|s| held.file(&s).ok()) {
+            held.release.warm(file.layout);
         }
         Ok(held)
     }
@@ -273,6 +271,7 @@ fn failure(e: Error) -> Failure {
     let status = match e {
         Error::Nzb(_) => 400,
         Error::Fetch(_) => 502,
+        Error::NoSize => 409,
         Error::TimedOut => 504,
         Error::Stopped => 503,
     };
@@ -286,8 +285,4 @@ fn release_hash(text: &str) -> Result<ContentHash, Failure> {
 /// `plus` reads `+` as a space, as a query does and a path doesn't.
 fn decode(text: &str, plus: bool) -> String {
     String::from_utf8_lossy(&percent_decode(text, plus)).into_owned()
-}
-
-fn short(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }

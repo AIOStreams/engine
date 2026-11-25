@@ -11,8 +11,11 @@ use torrent_engine::torrent::{
     Config, Event, FileChoice, InfoHash, Profile, Source, StreamOptions, Verdict,
 };
 use torrent_engine::{Engine, Options, Stream};
+use usenet_engine::files::File;
+use usenet_engine::usenet::import::Listing;
 
-use crate::message::{Message, Request, Scrape, Settings, TorrentSource};
+use crate::message::{self, Message, Request, Scrape, Settings, TorrentSource, UsenetSource};
+use crate::usenet;
 
 const STATS_EVERY: Duration = Duration::from_millis(500);
 /// How long the engine runs on with no stream open, for one opened again soon.
@@ -31,6 +34,16 @@ pub(crate) enum Input {
         answer: Answer,
     },
     Release(String),
+    /// A usenet release fetched and imported for a stream, on its own thread.
+    Imported {
+        owner: Owner,
+        result: Result<usenet::Imported, String>,
+    },
+    /// The file the page chose, found on its own thread.
+    Chosen {
+        owner: Owner,
+        result: Result<File, String>,
+    },
     Quit,
 }
 
@@ -45,33 +58,49 @@ pub(crate) fn spawn(
         profile,
         emit,
         settings: None,
+        server: None,
         running: None,
+        usenet: None,
         streams: HashMap::new(),
         idle_since: None,
         inputs: inputs.0,
     };
     thread::Builder::new()
-        .name("torrent-host".into())
+        .name("engine-host".into())
         .spawn(move || worker.run(inputs.1))?;
     Ok(())
 }
+
 struct Running {
     engine: Arc<Engine>,
-    server: Server,
     events: JoinHandle<()>,
+}
+
+/// The usenet engine, started for one set of servers.
+struct Usenet {
+    engine: Arc<usenet_engine::Engine>,
+    servers: Vec<String>,
 }
 
 /// Who opened a stream: the page, under its id, or the app itself under a key, which a
 /// page loading again doesn't close.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Owner {
+pub(crate) enum Owner {
     Page(String),
     App(String),
 }
 
+impl Owner {
+    fn page(&self) -> Option<String> {
+        match self {
+            Owner::Page(id) => Some(id.clone()),
+            Owner::App(_) => None,
+        }
+    }
+}
+
 struct Open {
-    hash: InfoHash,
-    stream: Arc<Stream>,
+    what: What,
     route: Option<Route>,
     readable: bool,
     ready: bool,
@@ -80,13 +109,31 @@ struct Open {
     answer: Option<Answer>,
 }
 
+enum What {
+    Torrent { hash: InfoHash, stream: Arc<Stream> },
+    /// Importing until `release` is set, then waiting for the page to choose a file.
+    Usenet { release: Option<(Arc<usenet_engine::Opened>, Listing)> },
+}
+
+impl Open {
+    fn torrent(&self) -> Option<(InfoHash, &Arc<Stream>)> {
+        match &self.what {
+            What::Torrent { hash, stream } => Some((*hash, stream)),
+            What::Usenet { .. } => None,
+        }
+    }
+}
+
 struct Worker {
     dir: PathBuf,
     profile: Profile,
     emit: Box<dyn Fn(Message) + Send>,
     /// The app's, once it sends them.
     settings: Option<Settings>,
+    /// Serves both engines' streams to the player on loopback.
+    server: Option<Server>,
     running: Option<Running>,
+    usenet: Option<Usenet>,
     streams: HashMap<Owner, Open>,
     idle_since: Option<Instant>,
     inputs: Sender<Input>,
@@ -121,6 +168,11 @@ impl Worker {
                     }
                 }
                 Ok(Input::Release(key)) => self.close(&Owner::App(key)),
+                Ok(Input::Imported { owner, result }) => self.imported(owner, result),
+                Ok(Input::Chosen { owner, result }) => match result {
+                    Ok(file) => self.serve_usenet(owner, file),
+                    Err(reason) => self.fail(&owner, reason),
+                },
                 Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return self.stop(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -128,7 +180,7 @@ impl Worker {
                 stats_due = Instant::now() + STATS_EVERY;
                 self.send_stats();
             }
-            if !self.streams.is_empty() || self.running.is_none() {
+            if !self.streams.is_empty() || (self.running.is_none() && self.usenet.is_none()) {
                 self.idle_since = None;
             } else if self.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE {
                 self.stop();
@@ -141,16 +193,24 @@ impl Worker {
             Request::StreamOpen {
                 id,
                 torrent,
+                usenet,
                 bitrate,
             } => {
                 let options = StreamOptions {
                     bitrate,
                     verified_only: false,
                 };
-                if let Err(reason) = self.open(Owner::Page(id.clone()), torrent, options) {
+                let owner = Owner::Page(id.clone());
+                let opened = match (torrent, usenet) {
+                    (Some(torrent), _) => self.open(owner, torrent, options),
+                    (None, Some(usenet)) => self.open_usenet(owner, usenet),
+                    (None, None) => Err("the stream names no torrent or usenet release".into()),
+                };
+                if let Err(reason) = opened {
                     (self.emit)(Message::StreamFailed { id, reason });
                 }
             }
+            Request::StreamChoose { id, selector } => self.choose(Owner::Page(id), selector),
             Request::StreamClose { id: Some(id) } => self.close(&Owner::Page(id)),
             Request::StreamClose { id: None } => {
                 let pages: Vec<Owner> = self
@@ -219,8 +279,10 @@ impl Worker {
         self.streams.insert(
             owner,
             Open {
-                hash,
-                stream: Arc::new(stream),
+                what: What::Torrent {
+                    hash,
+                    stream: Arc::new(stream),
+                },
                 route: None,
                 readable: false,
                 ready: false,
@@ -231,15 +293,162 @@ impl Worker {
         Ok(())
     }
 
+    /// Imports the release on a thread of its own; `imported` takes it from there.
+    fn open_usenet(&mut self, owner: Owner, source: UsenetSource) -> Result<(), String> {
+        self.close(&owner);
+        let engine = self.usenet_engine(&source.servers)?;
+        self.streams.insert(
+            owner.clone(),
+            Open {
+                what: What::Usenet { release: None },
+                route: None,
+                readable: true,
+                ready: false,
+                stats: false,
+                answer: None,
+            },
+        );
+        let to = self.inputs.clone();
+        thread::Builder::new()
+            .name("usenet-import".into())
+            .spawn(move || {
+                let result = usenet::import(
+                    &engine,
+                    &source.nzb_url,
+                    source.filename.as_deref(),
+                    source.user_agent.as_deref(),
+                );
+                let _ = to.send(Input::Imported { owner, result });
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn imported(&mut self, owner: Owner, result: Result<usenet::Imported, String>) {
+        // Closed while it imported.
+        if !self.streams.contains_key(&owner) {
+            return;
+        }
+        let imported = match result {
+            Ok(imported) => imported,
+            Err(reason) => return self.fail(&owner, reason),
+        };
+        if let Some(file) = imported.file {
+            if let Some(open) = self.streams.get_mut(&owner) {
+                open.what = What::Usenet {
+                    release: Some((imported.release, imported.listing)),
+                };
+            }
+            return self.serve_usenet(owner, file);
+        }
+        let files = usenet_engine::files::playable(&imported.listing)
+            .map(|p| message::FileChoice {
+                selector: p.selector,
+                name: p.name.to_string(),
+                size: p.size,
+            })
+            .collect();
+        if let Some(open) = self.streams.get_mut(&owner) {
+            open.what = What::Usenet {
+                release: Some((imported.release, imported.listing)),
+            };
+        }
+        if let Some(id) = owner.page() {
+            (self.emit)(Message::StreamFiles { id, files });
+        }
+    }
+
+    /// Finds the file the page chose on a thread of its own: its size may cost an article.
+    fn choose(&mut self, owner: Owner, selector: String) {
+        let release = match self.streams.get(&owner).map(|o| &o.what) {
+            Some(What::Usenet { release: Some((release, listing)) }) => (release.clone(), listing.clone()),
+            _ => return,
+        };
+        let to = self.inputs.clone();
+        let spawned = thread::Builder::new().name("usenet-choose".into()).spawn(move || {
+            let result = usenet::choose(&release.0, &release.1, &selector);
+            let _ = to.send(Input::Chosen { owner, result });
+        });
+        if let Err(e) = spawned {
+            log::warn!("usenet file not chosen: {e}");
+        }
+    }
+
+    /// Publishes the release's file to the player.
+    fn serve_usenet(&mut self, owner: Owner, file: File) {
+        if let Err(reason) = self.server() {
+            return self.fail(&owner, reason);
+        }
+        let (Some(server), Some(open)) = (self.server.as_ref(), self.streams.get_mut(&owner)) else { return };
+        let What::Usenet { release: Some((release, _)) } = &open.what else { return };
+        let mut stream = release.stream(file.name.clone(), file.layout, file.checks);
+        if file.matroska {
+            stream.fill_matroska();
+        }
+        let route = server.publish(Arc::new(stream), &file.name);
+        let url = route.url().to_string();
+        open.route = Some(route);
+        open.ready = true;
+        log::info!("usenet file {} ready", file.name);
+        if let Some(id) = owner.page() {
+            (self.emit)(Message::StreamReady { id, url });
+        }
+    }
+
+    fn fail(&mut self, owner: &Owner, reason: String) {
+        log::info!("stream failed: {reason}");
+        let Some(mut open) = self.streams.remove(owner) else { return };
+        if let Some(answer) = open.answer.take() {
+            let _ = answer.send(Err(reason.clone()));
+        }
+        if let Some(id) = owner.page() {
+            (self.emit)(Message::StreamFailed { id, reason });
+        }
+    }
+
+    /// The usenet engine for `servers`; one started for others stops, ending its streams.
+    fn usenet_engine(&mut self, servers: &[String]) -> Result<Arc<usenet_engine::Engine>, String> {
+        if let Some(running) = self.usenet.as_ref().filter(|u| u.servers == servers) {
+            return Ok(running.engine.clone());
+        }
+        if self.usenet.take().is_some() {
+            let usenet: Vec<Owner> = self
+                .streams
+                .iter()
+                .filter(|(_, o)| matches!(o.what, What::Usenet { .. }))
+                .map(|(owner, _)| owner.clone())
+                .collect();
+            for owner in usenet {
+                self.fail(&owner, "the usenet servers changed".into());
+            }
+        }
+        let engine = usenet::start(&self.dir, self.profile, servers)?;
+        log::info!("usenet engine started");
+        self.usenet = Some(Usenet {
+            engine: engine.clone(),
+            servers: servers.to_vec(),
+        });
+        Ok(engine)
+    }
+
+    fn server(&mut self) -> Result<&Server, String> {
+        if self.server.is_none() {
+            let server = Server::bind(SocketAddr::from(([127, 0, 0, 1], 0))).map_err(|e| e.to_string())?;
+            self.server = Some(server);
+        }
+        Ok(self.server.as_ref().expect("bound"))
+    }
+
     /// Drops the torrent of a stream that never got ready, which would otherwise go on
     /// looking for peers.
     fn close(&mut self, owner: &Owner) {
         let Some(open) = self.streams.remove(owner) else {
             return;
         };
-        let (hash, ready) = (open.hash, open.ready);
+        let Some((hash, _)) = open.torrent() else { return };
+        let ready = open.ready;
         drop(open);
-        let shared = self.streams.values().any(|o| o.hash == hash);
+        let shared = self.streams.values().any(|o| o.torrent().is_some_and(|(h, _)| h == hash));
         if let (false, false, Some(running)) = (ready, shared, &self.running) {
             let _ = running.engine.remove(hash);
         }
@@ -257,23 +466,22 @@ impl Worker {
         let Some((owner, open)) = self
             .streams
             .iter_mut()
-            .find(|(_, o)| o.stream.id() == stream)
+            .find(|(_, o)| o.torrent().is_some_and(|(_, s)| s.id() == stream))
         else {
             return;
         };
-        let page = match owner {
-            Owner::Page(id) => Some(id.clone()),
-            Owner::App(_) => None,
-        };
+        let page = owner.page();
+        let Some((hash, torrent)) = open.torrent() else { return };
+        let torrent = torrent.clone();
         match event {
             Event::StreamReady { name, .. } => {
-                if let Some(running) = &self.running {
-                    open.route = Some(running.server.publish(open.stream.clone(), &name));
+                if let Some(server) = &self.server {
+                    open.route = Some(server.publish(torrent, &name));
                 }
             }
             Event::Readable { .. } => open.readable = true,
             Event::StreamFailed { reason, .. } => {
-                log::info!("torrent {} failed: {reason}", short(open.hash));
+                log::info!("torrent {} failed: {reason}", short(hash));
                 let reason = reason.to_string();
                 if let Some(answer) = open.answer.take() {
                     let _ = answer.send(Err(reason.clone()));
@@ -290,7 +498,7 @@ impl Worker {
                 return;
             }
             Event::Verdict { verdict, .. } => {
-                log::info!("torrent {}: {verdict:?}", short(open.hash));
+                log::info!("torrent {}: {verdict:?}", short(hash));
                 let problem = match verdict {
                     Verdict::NoPeers => "noPeers",
                     Verdict::NoMetadata => "noMetadata",
@@ -305,7 +513,7 @@ impl Worker {
         }
         if let (Some(route), true, false) = (&open.route, open.readable, open.ready) {
             open.ready = true;
-            log::info!("torrent {} readable", short(open.hash));
+            log::info!("torrent {} readable", short(hash));
             let url = route.url().to_string();
             if let Some(answer) = open.answer.take() {
                 let _ = answer.send(Ok(url.clone()));
@@ -318,7 +526,8 @@ impl Worker {
 
     fn send_stats(&self) {
         for (owner, open) in self.streams.iter().filter(|(_, o)| o.stats) {
-            let (Owner::Page(id), Ok(Some(stats))) = (owner, open.stream.stats()) else {
+            let Some((_, stream)) = open.torrent() else { continue };
+            let (Owner::Page(id), Ok(Some(stats))) = (owner, stream.stats()) else {
                 continue;
             };
             (self.emit)(Message::StreamStats {
@@ -380,9 +589,8 @@ impl Worker {
             map_port: settings.incoming,
             ..Options::default()
         };
+        self.server()?;
         let engine = Arc::new(Engine::start_with(config, options).map_err(|e| e.to_string())?);
-        let server =
-            Server::bind(SocketAddr::from(([127, 0, 0, 1], 0))).map_err(|e| e.to_string())?;
         let events = thread::Builder::new()
             .name("torrent-events".into())
             .spawn({
@@ -393,7 +601,6 @@ impl Worker {
         log::info!("torrent engine started");
         self.running = Some(Running {
             engine: engine.clone(),
-            server,
             events,
         });
         Ok(engine)
@@ -405,13 +612,17 @@ impl Worker {
             .unwrap_or_else(|| defaults(self.profile))
     }
 
-    /// Returns once the engine has let go of its state folder, so the next can take it.
+    /// Returns once the engines have let go of their state folders, so the next can take
+    /// them.
     fn stop(&mut self) {
-        let Some(running) = self.running.take() else {
+        self.streams.clear();
+        self.server = None;
+        if self.usenet.take().is_some() {
+            log::info!("usenet engine stopped");
+        }
+        let Some(Running { engine, events }) = self.running.take() else {
             return;
         };
-        self.streams.clear();
-        let Running { engine, events, .. } = running;
         drop(engine);
         let _ = events.join();
         log::info!("torrent engine stopped");

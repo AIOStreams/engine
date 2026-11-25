@@ -456,10 +456,13 @@ name = "host"
 version = "0.2.0"
 dependencies = [
  "log",
+ "net",
  "serde",
  "serde_json",
  "stream",
  "torrent-engine",
+ "ureq",
+ "usenet-engine",
 ]
 
 [[package]]

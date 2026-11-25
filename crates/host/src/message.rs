@@ -11,13 +11,18 @@ use torrent_engine::Stats;
     rename_all_fields = "camelCase"
 )]
 pub enum Request {
-    /// Streams a file; answered with `stream-ready` once a player can open it.
+    /// Streams a file of a torrent or a usenet release; answered with `stream-ready` once
+    /// a player can open it, or `stream-files` when the release's file is the page's to
+    /// choose.
     StreamOpen {
         id: String,
-        torrent: TorrentSource,
+        torrent: Option<TorrentSource>,
+        usenet: Option<UsenetSource>,
         /// Bytes a second.
         bitrate: Option<u64>,
     },
+    /// The file of a `stream-files` list to play, by its selector.
+    StreamChoose { id: String, selector: String },
     /// Closes every stream without an `id`, as a page that loaded again sends.
     StreamClose { id: Option<String> },
     /// Sends `stream-stats` for the stream twice a second while on.
@@ -49,6 +54,28 @@ pub struct TorrentSource {
     pub sources: Vec<String>,
 }
 
+/// A usenet release as Stremio streams one: its NZB and the servers to fetch it from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsenetSource {
+    pub nzb_url: String,
+    /// `nntps://user:password@host:port/connections`, or `nntp://` without TLS.
+    pub servers: Vec<String>,
+    /// The file to play; without it, the release's only playable file, else the page
+    /// chooses one.
+    pub filename: Option<String>,
+    /// Sent when fetching the NZB.
+    pub user_agent: Option<String>,
+}
+
+/// A file the page may choose, by its selector.
+#[derive(Debug, Serialize)]
+pub struct FileChoice {
+    pub selector: String,
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -72,6 +99,11 @@ pub enum Message {
     StreamReady {
         id: String,
         url: String,
+    },
+    /// The release's playable files, for the page to answer with `stream-choose`.
+    StreamFiles {
+        id: String,
+        files: Vec<FileChoice>,
     },
     /// Why the stream looks unable to start: `noPeers`, `noMetadata` or `unavailable`. It
     /// keeps trying.
@@ -119,8 +151,8 @@ mod tests {
     #[test]
     fn speaks_the_page_shapes() {
         let open = r#"{"type":"stream-open","id":"1","torrent":{"infoHash":"ab","fileIdx":2,"sources":["tracker:udp://t"]},"bitrate":null}"#;
-        let Ok(Request::StreamOpen { id, torrent, .. }) = serde_json::from_str(open) else {
-            panic!("not a stream-open");
+        let Ok(Request::StreamOpen { id, torrent: Some(torrent), .. }) = serde_json::from_str(open) else {
+            panic!("not a torrent stream-open");
         };
         assert_eq!((id.as_str(), torrent.file_idx), ("1", Some(2)));
         let ready = Message::StreamReady {
