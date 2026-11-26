@@ -89,6 +89,9 @@ impl SevenSet {
                     Stop::Missing(_) => Failure::Missing,
                     _ => Failure::Parse,
                 });
+                if let (Stop::Missing(need), Some(solved)) = (&stop, &mut self.solved) {
+                    solved.missing.extend(self.volumes.iter().position(|v| v.posted == Some(need.file)));
+                }
                 Vec::new()
             }
             Ok(files) => {
