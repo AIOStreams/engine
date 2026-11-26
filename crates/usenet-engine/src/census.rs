@@ -29,6 +29,12 @@ impl Engine {
         id
     }
 
+    /// Has an import's census read its NZB from `release`, opened from that import, and
+    /// drop its own copy.
+    pub fn census_reads(&self, id: u64, release: &Opened) {
+        self.shared.send(Command::CensusReads { id, release: release.id() });
+    }
+
     pub fn cancel_census(&self, id: u64) {
         self.shared.send(Command::CancelCensus(id));
     }

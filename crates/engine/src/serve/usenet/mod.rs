@@ -283,16 +283,26 @@ impl Usenet {
         if !current {
             return Err(Failure(409, "the usenet configuration changed during the import".into()));
         }
-        {
+        let kept = {
             let mut releases = self.releases.lock().unwrap();
             match releases.get(&hash) {
                 // Another request read it back first: one copy in the reactor.
-                Some(other) if other.password == held.password => return Ok(other.touch()),
-                // Streams of the import with another password.
-                Some(_) => self.streams.close(|(h, _)| *h == hash),
-                None => {}
+                Some(other) if other.password == held.password => other.touch(),
+                other => {
+                    // Streams of the import with another password.
+                    if other.is_some() {
+                        self.streams.close(|(h, _)| *h == hash);
+                    }
+                    releases.insert(hash, held.clone());
+                    held.clone()
+                }
             }
-            releases.insert(hash, held.clone());
+        };
+        if let Some(id) = added.census {
+            engine.census_reads(id, &kept.release);
+        }
+        if !Arc::ptr_eq(&kept, &held) {
+            return Ok(kept);
         }
         // A season pack's episode is warmed when its stream is minted instead.
         if let Some(file) = usenet_engine::files::best(&held.listing).and_then(|s| held.file(&s).ok()) {

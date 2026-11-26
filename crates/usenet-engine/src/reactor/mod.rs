@@ -83,6 +83,7 @@ pub(crate) enum Command {
     /// Fewer checks at a time, at a lower priority, as an import's census once it ends;
     /// `targets` are the files it is judged for.
     NarrowCensus { id: u64, width: usize, priority: Priority, targets: Vec<(String, Vec<u32>)> },
+    CensusReads { id: u64, release: u64 },
     CancelCensus(u64),
     Stop,
 }
@@ -345,6 +346,13 @@ impl Reactor {
                         a.census.narrow(width);
                         a.priority = priority;
                         a.targets = targets;
+                    }
+                }
+                Ok(Command::CensusReads { id, release }) => {
+                    if let (Some(a), Some(r)) = (self.censuses.get_mut(&id), self.releases.get(&release))
+                        && matches!(&a.of, Audited::Nzb(nzb) if nzb.hash == r.nzb.hash)
+                    {
+                        a.of = Audited::Release(release);
                     }
                 }
                 Ok(Command::CancelCensus(id)) => {
