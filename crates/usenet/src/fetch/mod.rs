@@ -69,9 +69,6 @@ pub struct Caching {
 const UNDECLARED: usize = 1 << 20;
 /// The message-id a keepalive asks about; any answer shows the connection works.
 const KEEPALIVE_ID: &str = "keepalive@engine.invalid";
-/// After this long with nothing asked for, articles in memory are dropped and the memory
-/// goes back to the OS.
-const IDLE_TRIM: Duration = Duration::from_secs(5 * 60);
 /// Bytes of articles no reader holds kept in memory while the disk cache has them too.
 const RAM_BESIDE_DISK: u64 = 16 << 20;
 
@@ -96,6 +93,9 @@ pub struct Options {
     pub queue_timeout: Duration,
     /// Bytes of articles kept on disk; zero for none.
     pub disk_cache: u64,
+    /// After this long with nothing asked for, articles in memory are dropped and the
+    /// memory goes back to the OS.
+    pub idle_trim: Duration,
 }
 
 impl Default for Options {
@@ -111,6 +111,7 @@ impl Default for Options {
             breaker_cooldown: Duration::from_secs(30),
             queue_timeout: Duration::from_secs(20),
             disk_cache: 0,
+            idle_trim: Duration::from_secs(5 * 60),
         }
     }
 }

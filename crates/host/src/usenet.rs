@@ -8,7 +8,7 @@ use std::time::Duration;
 use torrent_engine::torrent::Profile;
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::files::{self, File};
-use usenet_engine::usenet::fetch::ProviderConfig;
+use usenet_engine::usenet::fetch::{self, ProviderConfig};
 use usenet_engine::usenet::import::Listing;
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{CensusOptions, Engine, Opened, Options};
@@ -18,6 +18,7 @@ const MAX_NZB: u64 = 150 << 20;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections to a server whose address names none.
 const CONNECTIONS: usize = 8;
+const IDLE_TRIM: Duration = Duration::from_secs(60);
 
 /// A release imported, with its file when one could be chosen without the page.
 pub(crate) struct Imported {
@@ -39,6 +40,10 @@ pub(crate) fn start(dir: &Path, profile: Profile, servers: &[String]) -> Result<
     }
     let defaults = Options::default();
     let options = Options {
+        fetch: fetch::Options {
+            idle_trim: IDLE_TRIM,
+            ..defaults.fetch.clone()
+        },
         memory: memory(profile),
         state: Some(dir.join("usenet")),
         census: CensusOptions {

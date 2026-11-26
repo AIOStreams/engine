@@ -453,7 +453,7 @@ impl Session {
             }
         }
         if !self.trimmed {
-            next = next.min(self.last_asked + IDLE_TRIM);
+            next = next.min(self.last_asked + self.options.idle_trim);
         }
         next
     }
@@ -467,7 +467,7 @@ impl Session {
         for provider in &mut self.providers {
             provider.tick(now);
         }
-        if !self.trimmed && now >= self.last_asked + IDLE_TRIM {
+        if !self.trimmed && now >= self.last_asked + self.options.idle_trim {
             self.trimmed = true;
             self.ram.clear();
             self.memory.trim();
