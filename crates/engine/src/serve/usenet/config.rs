@@ -27,6 +27,9 @@ pub(super) struct Config {
     pub(super) census_shadow_concurrency: Option<usize>,
     /// Seconds a census may run; zero for no limit.
     pub(super) census_max_lifetime: Option<u64>,
+    /// What imports list a Blu-ray or DVD as; its titles when not given.
+    #[serde(default)]
+    pub(super) discs: Discs,
     #[serde(flatten)]
     pub(super) fetching: Fetching,
 }
@@ -150,6 +153,10 @@ impl Usenet {
         if let Some(running) = running.as_mut()
             && !running.config.restarts_for(&config)
         {
+            // Releases in memory were imported for the other setting.
+            if running.config.discs != config.discs {
+                self.releases.lock().unwrap().clear();
+            }
             running.config = config;
             return Ok(());
         }

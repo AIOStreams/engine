@@ -9,7 +9,7 @@ use torrent_engine::torrent::Profile;
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::files::{self, File};
 use usenet_engine::usenet::fetch::{self, ProviderConfig};
-use usenet_engine::usenet::import::Listing;
+use usenet_engine::usenet::import::{Discs, Listing};
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{CensusOptions, Engine, Opened, Options};
 
@@ -135,7 +135,7 @@ pub(crate) fn import(
         .read_to_vec()
         .map_err(|e| format!("the NZB could not be read: {e}"))?;
     let nzb = Nzb::parse(&text).map_err(|e| e.to_string())?;
-    let added = engine.add(nzb, &text, None).map_err(|e| e.to_string())?;
+    let added = engine.add(nzb, &text, None, Discs::Titles).map_err(|e| e.to_string())?;
     let listing = added.listing;
     if !listing.streamable {
         let why = match (&listing.dead, &listing.unavailable) {

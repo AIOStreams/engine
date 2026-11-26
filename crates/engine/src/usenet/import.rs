@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::error::Error;
 use usenet_engine::usenet::layout::Layout;
+use usenet_engine::usenet::import::Discs;
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{Engine, Options};
 
@@ -31,7 +32,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let nzb = Nzb::parse(&std::fs::read(&path)?)?;
     let engine = Engine::start(providers, Options::default())?;
     let before = crate::usage::now();
-    let imported = engine.import(nzb, password.as_deref())?;
+    let imported = engine.import(nzb, password.as_deref(), Discs::default())?;
     let after = crate::usage::now();
     let listing = &imported.listing;
     let files: Vec<Value> = listing

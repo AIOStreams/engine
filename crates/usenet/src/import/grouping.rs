@@ -2,14 +2,16 @@
 //! progress: volume sizes, read costs, archives inside archives, and where a file in a
 //! set has its bytes.
 
+use super::discset::DiscSet;
 use super::naming::is_par2;
 use super::rarset::{self, RarSet, Volume};
 use super::sevenset::SevenSet;
 use crate::store::PostedView;
-use super::{Import, Want};
+use super::{Discs, Import, Want};
 use crate::archive::Entry;
 use crate::archive::names::{self, Candidate, Kind};
 use crate::archive::rar::{self, Version, Walk};
+use crate::disc;
 use crate::filetype;
 use crate::layout::{Decrypt, Layout, Piece};
 use std::collections::HashSet;
@@ -38,6 +40,7 @@ pub(super) struct Set {
 pub(super) enum SetKind {
     Rar(RarSet),
     Seven(SevenSet),
+    Disc(DiscSet),
 }
 
 impl SetKind {
@@ -45,6 +48,7 @@ impl SetKind {
         match self {
             SetKind::Rar(s) => s.solved.as_ref(),
             SetKind::Seven(s) => s.solved.as_ref(),
+            SetKind::Disc(s) => s.solved.as_ref(),
         }
     }
 
@@ -52,6 +56,7 @@ impl SetKind {
         match self {
             SetKind::Rar(s) => &s.volumes,
             SetKind::Seven(s) => &s.volumes,
+            SetKind::Disc(s) => &s.volumes,
         }
     }
 }
@@ -133,6 +138,23 @@ impl Import {
         self.plain = (0..self.names.len() as u32)
             .filter(|i| !claimed.contains(i) && !self.names[*i as usize].as_deref().is_some_and(is_par2))
             .collect();
+        if self.discs == Discs::Titles {
+            let images: Vec<&str> = self.plain.iter().filter_map(|&f| self.names[f as usize].as_deref().filter(|n| is_image(n))).collect();
+            for &f in &self.plain {
+                let Some(name) = self.names[f as usize].as_deref().filter(|n| is_image(n)) else { continue };
+                let volume = Volume {
+                    layout: Layout::posted(f, u64::MAX),
+                    posted: Some(f),
+                };
+                self.sets.push(Set {
+                    kind: SetKind::Disc(DiscSet::image(volume, name, &images)),
+                    rep: f,
+                    depth: 0,
+                    parent: None,
+                    opened_nested: false,
+                });
+            }
+        }
     }
 
     /// The end blocks of RAR 4 volumes no name places: their ordinals order them.
@@ -237,10 +259,33 @@ impl Import {
             match &mut set.kind {
                 SetKind::Rar(r) => wants.extend(r.step(&self.store, &self.keys, &sizes, &costs, waiting)),
                 SetKind::Seven(z) => wants.extend(z.step(&self.store, &self.keys, &sizes, &inferred, waiting)),
+                SetKind::Disc(d) => wants.extend(d.step(&self.store, &self.keys, &sizes)),
             }
             if self.sets[s].kind.solved().is_some() && !self.sets[s].opened_nested {
                 self.sets[s].opened_nested = true;
-                self.open_nested(s);
+                match &self.sets[s].kind {
+                    SetKind::Disc(d) => {
+                        // Its titles and extras stand in for the whole disc.
+                        let replaced: Vec<usize> = match (d.dirs(), &self.sets[s].parent) {
+                            (Some(dirs), Some((p, _))) => self.sets[*p].kind.solved().map_or_else(Vec::new, |parent| {
+                                let under = |name: &str| {
+                                    let name = name.replace('\\', "/");
+                                    dirs.iter().any(|d| name.len() >= d.len() && name[..d.len()].eq_ignore_ascii_case(d))
+                                };
+                                parent.entries.iter().enumerate().filter(|(_, e)| under(&e.name)).map(|(i, _)| i).collect()
+                            }),
+                            (None, Some((_, entries))) => d.played().iter().map(|&v| entries[v]).collect(),
+                            (_, None) => Vec::new(),
+                        };
+                        if let Some((_, entries)) = &mut self.sets[s].parent {
+                            *entries = replaced;
+                        }
+                    }
+                    _ => {
+                        self.open_nested(s);
+                        self.open_discs(s);
+                    }
+                }
             }
             s += 1;
         }
@@ -284,6 +329,7 @@ impl Import {
         let sample = match set.kind {
             SetKind::Rar(_) => (n >= 3).then_some(n / 2),
             SetKind::Seven(_) => (n >= 2).then_some(0),
+            SetKind::Disc(_) => None,
         };
         if let Some(sample) = sample
             && let (Some(size), Some(sf)) = (sizes[sample], volumes[sample].posted)
@@ -353,6 +399,49 @@ impl Import {
         self.sets.extend(nested_sets);
     }
 
+    /// Sets for the discs among set `s`'s files: images, and discs posted as folders.
+    fn open_discs(&mut self, s: usize) {
+        let set = &self.sets[s];
+        let Some(solved) = set.kind.solved().filter(|_| self.discs == Discs::Titles) else { return };
+        let (rep, depth) = (set.rep, set.depth);
+        let mut discs = Vec::new();
+        let images: Vec<&str> = solved.entries.iter().filter(|e| e.reason().is_none() && is_image(&e.name)).map(|e| e.name.as_str()).collect();
+        for (i, e) in solved.entries.iter().enumerate() {
+            if e.reason().is_none() && is_image(&e.name) {
+                let volume = Volume {
+                    layout: self.entry_layout(s, e),
+                    posted: None,
+                };
+                discs.push((DiscSet::image(volume, &e.name, &images), vec![i]));
+            }
+        }
+        for folder in disc::folders(solved.entries.iter().map(|e| e.name.as_str())) {
+            let files = folder.files();
+            if files.iter().any(|&i| solved.entries[i].reason().is_some()) {
+                continue;
+            }
+            let volumes = files
+                .iter()
+                .map(|&i| Volume {
+                    layout: self.entry_layout(s, &solved.entries[i]),
+                    posted: None,
+                })
+                .collect();
+            let name = self.names[rep as usize].as_deref().unwrap_or("");
+            let fallback = names::base_name(name).map_or(name, |(base, _)| base);
+            discs.push((DiscSet::folders(folder, files.clone(), volumes, fallback), files));
+        }
+        for (disc, entries) in discs {
+            self.sets.push(Set {
+                kind: SetKind::Disc(disc),
+                rep,
+                depth: depth + 1,
+                parent: Some((s, entries)),
+                opened_nested: false,
+            });
+        }
+    }
+
     /// Where an entry of set `s` has its bytes.
     pub(super) fn entry_layout(&self, s: usize, e: &Entry) -> Layout {
         let volumes = self.sets[s].kind.volumes();
@@ -398,4 +487,9 @@ impl Import {
             None => cipher,
         }
     }
+}
+
+/// A disc image, by its name.
+fn is_image(name: &str) -> bool {
+    filetype::detect(&[], Some(name)).format.as_deref() == Some("iso")
 }

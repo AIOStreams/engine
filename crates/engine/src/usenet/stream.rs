@@ -6,6 +6,7 @@ use std::time::Duration;
 use stream::Server;
 use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::read::Check;
+use usenet_engine::usenet::import::Discs;
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{Engine, Options};
 
@@ -39,7 +40,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let nzb = Nzb::parse(&std::fs::read(&path)?)?;
     let engine = Engine::start(providers, Options::default())?;
-    let (imported, release) = engine.import_release(nzb, password.as_deref())?;
+    let (imported, release) = engine.import_release(nzb, password.as_deref(), Discs::default())?;
     eprintln!("imported in {} ms", imported.took.as_millis());
 
     let mut playable: Vec<(u64, String, Layout, Vec<Check>)> = Vec::new();

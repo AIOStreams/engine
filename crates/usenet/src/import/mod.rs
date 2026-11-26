@@ -4,6 +4,7 @@
 //! is asked for at once. No I/O: the caller fetches what `poll_fetch` asks for and hands
 //! the articles to `fetched`.
 
+mod discset;
 mod grouping;
 mod listing;
 mod naming;
@@ -23,9 +24,10 @@ use crate::nzb::Nzb;
 use crate::par2::Index;
 use crate::read::Release;
 use grouping::Set;
+use crate::store::{Posted, Store};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use crate::store::{Posted, Store};
 
 /// Decoded bytes kept of an article fetched only to see what a file is: enough for every
 /// magic check (ISO 9660's at 0x9001) and PAR2's 16 KiB hash.
@@ -45,6 +47,17 @@ pub struct Fetch {
     pub keep: Keep,
 }
 
+/// What a Blu-ray or DVD in a release is listed as.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Discs {
+    /// The titles it plays and its extras, in place of its image or folders.
+    #[default]
+    Titles,
+    /// As posted: an image whole, for players that mount one, and folders as their files.
+    Posted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Want {
     Bytes(Need),
@@ -59,6 +72,7 @@ pub(crate) enum Want {
 pub struct Import {
     nzb: Nzb,
     keys: Keys,
+    discs: Discs,
     store: Store,
     /// Each posted file's name, and whether it is settled.
     names: Vec<Option<String>>,
@@ -83,7 +97,7 @@ pub struct Import {
 }
 
 impl Import {
-    pub fn new(nzb: Nzb, password: Option<&str>) -> Import {
+    pub fn new(nzb: Nzb, password: Option<&str>, discs: Discs) -> Import {
         let n = nzb.files.len();
         let store = Store {
             files: nzb.files.iter().map(|f| Posted::new(f.segments.len() as u32)).collect(),
@@ -91,6 +105,7 @@ impl Import {
         let password = password.or(nzb.meta("password")).map(str::to_string);
         let mut import = Import {
             keys: Keys::new(password.as_deref()),
+            discs,
             names: nzb.files.iter().map(|f| f.name.clone()).collect(),
             settled: vec![false; n],
             distrust: false,

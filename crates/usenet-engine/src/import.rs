@@ -11,7 +11,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use usenet::fetch::{Priority, Request};
 use usenet::holes::{self, Run, Runs, Verdict};
-use usenet::import::{Fetch, Import, Listing};
+use usenet::import::{Discs, Fetch, Import, Listing};
 use usenet::nzb::Nzb;
 use usenet::read::Release;
 
@@ -34,12 +34,12 @@ pub struct Imported {
 }
 
 impl Engine {
-    pub fn import(&self, nzb: Nzb, password: Option<&str>) -> Result<Imported, Error> {
-        self.import_release(nzb, password).map(|(imported, _)| imported)
+    pub fn import(&self, nzb: Nzb, password: Option<&str>, discs: Discs) -> Result<Imported, Error> {
+        self.import_release(nzb, password, discs).map(|(imported, _)| imported)
     }
 
     /// Imports, keeping what reading the files needs.
-    pub fn import_release(&self, nzb: Nzb, password: Option<&str>) -> Result<(Imported, Release), Error> {
+    pub fn import_release(&self, nzb: Nzb, password: Option<&str>, discs: Discs) -> Result<(Imported, Release), Error> {
         let started = Instant::now();
         let release = nzb.hash;
         let (tx, rx) = channel();
@@ -57,7 +57,7 @@ impl Engine {
             });
             id
         });
-        let mut import = Import::new(nzb, password);
+        let mut import = Import::new(nzb, password, discs);
         let mut tags: HashMap<u64, (u64, Fetch, u64)> = HashMap::new();
         let mut next = 0u64;
         let mut target_at = None;

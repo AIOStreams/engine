@@ -156,7 +156,7 @@ impl Import {
         };
         for &f in &self.plain {
             let posted = &self.store.files[f as usize];
-            if posted.failed.contains_key(&0) {
+            if posted.failed.contains_key(&0) || self.expanded(f) {
                 continue;
             }
             let name = self.names[f as usize].as_deref();
@@ -181,6 +181,13 @@ impl Import {
             }
         }
         best.map(|(_, name, layout)| (name, layout))
+    }
+
+    /// A posted image its titles stand in for.
+    fn expanded(&self, f: u32) -> bool {
+        self.sets.iter().any(|set| {
+            set.parent.is_none() && set.rep == f && matches!(set.kind, SetKind::Disc(_)) && set.kind.solved().is_some_and(|x| x.failure.is_none())
+        })
     }
 
     fn is_nested_member(&self, s: usize, entry: usize) -> bool {

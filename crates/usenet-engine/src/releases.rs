@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use usenet::holes::Run;
-use usenet::import::Listing;
+use usenet::import::{Discs, Listing};
 use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Release, Saved};
 
@@ -29,6 +29,8 @@ struct Record {
     took_ms: u64,
     saved: Saved,
     listing: Listing,
+    #[serde(default)]
+    discs: Discs,
 }
 
 /// As much of a record as any version keeps.
@@ -54,6 +56,7 @@ pub struct Added {
     pub release: Release,
     /// The import's census, still checking the release.
     pub census: Option<u64>,
+    pub discs: Discs,
 }
 
 enum Kept {
@@ -81,6 +84,7 @@ impl Releases {
             took_ms: added.took.as_millis() as u64,
             saved: added.release.save(),
             listing: added.listing.clone(),
+            discs: added.discs,
         };
         write_whole(&dir.join("release.json"), &serde_json::to_vec(&record)?)
     }
@@ -116,6 +120,7 @@ impl Releases {
                 kept: true,
                 release,
                 census: None,
+                discs: record.discs,
             })),
             Err(nzb) => Kept::Nzb(nzb, head.saved.password),
         }))
@@ -141,24 +146,30 @@ impl Releases {
 
 impl Engine {
     /// The release `nzb`, parsed from `text`, holds: the kept one when it was imported
-    /// with this password, else imported now, from the kept NZB when there is one, and kept.
-    pub fn add(&self, nzb: Nzb, text: &[u8], password: Option<&str>) -> Result<Added, Error> {
+    /// with this password and `discs`, else imported now, from the kept NZB when there is one,
+    /// and kept.
+    pub fn add(&self, nzb: Nzb, text: &[u8], password: Option<&str>, discs: Discs) -> Result<Added, Error> {
         let password = password.filter(|p| !p.is_empty());
         let from = match self.kept(nzb.hash) {
-            Some(Kept::Ready(added)) if added.release.keys().password() == password => return Ok(*added),
+            Some(Kept::Ready(added)) if added.release.keys().password() == password && added.discs == discs => return Ok(*added),
             Some(Kept::Ready(added)) => added.release.nzb,
             Some(Kept::Nzb(kept, _)) => kept,
             None => nzb,
         };
-        self.import_and_keep(text, from, password)
+        self.import_and_keep(text, from, password, discs)
     }
 
-    /// A kept release, imported again when it was kept by another version.
-    pub fn stored(&self, hash: ContentHash) -> Result<Option<Added>, Error> {
+    /// A kept release, imported again when it was kept by another version or with other
+    /// `discs`.
+    pub fn stored(&self, hash: ContentHash, discs: Discs) -> Result<Option<Added>, Error> {
+        // Its NZB is kept already, so saving it again writes nothing.
         match self.kept(hash) {
-            Some(Kept::Ready(added)) => Ok(Some(*added)),
-            // Its NZB is kept already, so saving it again writes nothing.
-            Some(Kept::Nzb(nzb, password)) => self.import_and_keep(&[], nzb, password.as_deref()).map(Some),
+            Some(Kept::Ready(added)) if added.discs == discs => Ok(Some(*added)),
+            Some(Kept::Ready(added)) => {
+                let password = added.release.keys().password().map(str::to_string);
+                self.import_and_keep(&[], added.release.nzb, password.as_deref(), discs).map(Some)
+            }
+            Some(Kept::Nzb(nzb, password)) => self.import_and_keep(&[], nzb, password.as_deref(), discs).map(Some),
             None => Ok(None),
         }
     }
@@ -186,9 +197,9 @@ impl Engine {
         }
     }
 
-    fn import_and_keep(&self, text: &[u8], nzb: Nzb, password: Option<&str>) -> Result<Added, Error> {
+    fn import_and_keep(&self, text: &[u8], nzb: Nzb, password: Option<&str>, discs: Discs) -> Result<Added, Error> {
         let hash = nzb.hash;
-        let (imported, release) = self.import_release(nzb, password)?;
+        let (imported, release) = self.import_release(nzb, password, discs)?;
         let added = Added {
             hash,
             listing: imported.listing,
@@ -196,6 +207,7 @@ impl Engine {
             kept: false,
             release,
             census: imported.census,
+            discs,
         };
         // A post the providers couldn't be asked about is known nothing of yet.
         if let Some(releases) = self.releases.as_ref().filter(|_| added.listing.unavailable.is_none())

@@ -4,6 +4,7 @@ pub mod archive;
 pub mod article;
 pub mod census;
 pub mod container;
+pub mod disc;
 pub mod ebml;
 pub mod fetch;
 pub mod filetype;

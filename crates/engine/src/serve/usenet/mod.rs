@@ -23,7 +23,7 @@ use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
 use usenet_engine::usenet::census::Snapshot;
 use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
-use usenet_engine::usenet::import::Listing;
+use usenet_engine::usenet::import::{Discs, Listing};
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
 use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
@@ -237,6 +237,10 @@ impl Usenet {
         )
     }
 
+    fn discs(&self) -> Discs {
+        self.running.lock().unwrap().as_ref().map(|r| r.config.discs).unwrap_or_default()
+    }
+
     /// Imports an NZB, or answers with the release already imported with that password.
     fn add(&self, body: &[u8], password: Option<String>) -> Result<(ContentHash, Arc<Held>), Failure> {
         let engine = self.engine()?;
@@ -245,7 +249,7 @@ impl Usenet {
         if let Some(held) = self.releases.lock().unwrap().get(&hash).filter(|h| h.password == password) {
             return Ok((hash, held.touch()));
         }
-        let added = engine.add(nzb, body, password.as_deref()).map_err(failure)?;
+        let added = engine.add(nzb, body, password.as_deref(), self.discs()).map_err(failure)?;
         Ok((hash, self.hold(&engine, added)?))
     }
 
@@ -255,7 +259,7 @@ impl Usenet {
             return Ok(held.touch());
         }
         let engine = self.engine()?;
-        let added = engine.stored(hash).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
+        let added = engine.stored(hash, self.discs()).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
         self.hold(&engine, added)
     }
 
