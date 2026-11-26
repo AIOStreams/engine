@@ -14,7 +14,7 @@ pub use listing::{Inner, Listed, Listing};
 
 use crate::archive::Need;
 use crate::archive::crypto::Keys;
-use crate::article::Article;
+use crate::article::{Article, Keep};
 use crate::fetch::FetchError;
 use crate::filetype::FileType;
 use crate::holes::Runs;
@@ -32,15 +32,17 @@ use crate::store::{Posted, Store};
 const PROBE_KEEP: u32 = 64 << 10;
 /// How much of a file's start shows what it is.
 const MAGIC_BYTES: u64 = 40 << 10;
+/// What is kept of an article read for a few bytes, in whole windows so reads near each
+/// other share a fetch: a header, or the end of a volume.
+const WINDOW: u64 = 64 << 10;
 /// Articles gone everywhere, with none arriving, that make a post dead.
 const DEAD_MIN: u32 = 3;
 
-/// An article to fetch: whole, or only its first `keep` decoded bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fetch {
     pub file: u32,
     pub segment: u32,
-    pub keep: Option<u32>,
+    pub keep: Keep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +74,7 @@ pub struct Import {
     plain: Vec<u32>,
     /// Typed by their bytes: archived files by set and entry.
     magic: HashMap<(usize, usize), FileType>,
-    asked: HashMap<(u32, u32), u32>,
+    asked: HashMap<(u32, u32), Keep>,
     queue: VecDeque<Fetch>,
     /// Fetches handed out and not yet back; a head and then the whole article may both be.
     in_flight: usize,
@@ -126,8 +128,8 @@ impl Import {
         let posted = &mut self.store.files[file as usize];
         match result {
             Ok(article) => {
-                // A head can't replace a whole article in hand.
-                if posted.articles.get(&segment).is_none_or(|have| article.data.len() >= have.data.len()) {
+                // A narrower copy can't replace what is in hand.
+                if posted.articles.get(&segment).is_none_or(|have| article.holds(have.kept())) {
                     posted.learn(segment, article);
                 }
             }
@@ -271,36 +273,84 @@ impl Import {
     }
 
     fn want(&mut self, want: Want) {
-        let (file, segments, keep): (u32, Vec<u32>, Option<u32>) = match want {
+        let (file, wants): (u32, Vec<(u32, Keep)>) = match want {
             Want::Last(file) => {
                 let n = self.store.files[file as usize].segments;
-                (file, vec![n - 1], None)
+                (file, vec![(n - 1, Keep::Tail(WINDOW as u32))])
             }
-            Want::Head(file) => (file, vec![0], Some(PROBE_KEEP)),
-            Want::All(file) => (file, (0..self.store.files[file as usize].segments).collect(), None),
+            Want::Head(file) => (file, vec![(0, Keep::head(PROBE_KEEP))]),
+            Want::All(file) => (file, (0..self.store.files[file as usize].segments).map(|s| (s, Keep::All)).collect()),
             Want::Bytes(need) => {
                 let posted = &self.store.files[need.file as usize];
                 let first = posted.segment_at(need.start);
                 let last = posted.segment_at(need.start + need.len.max(1) - 1).max(first);
-                (need.file, (first..=last).collect(), None)
+                (need.file, (first..=last).map(|s| (s, window(posted, s, need))).collect())
             }
         };
-        for segment in segments {
+        for (segment, keep) in wants {
             let posted = &self.store.files[file as usize];
             if posted.failed.contains_key(&segment) {
                 continue;
             }
-            let have = posted.articles.get(&segment).map(|a| a.data.len() as u64);
-            let wanted = keep.unwrap_or(u32::MAX);
-            if have.is_some_and(|h| keep.is_some() || h == posted.articles[&segment].size) {
+            let held = posted.articles.get(&segment);
+            let len = held.map(|a| a.size).or_else(|| posted.range_of(segment).map(|(from, to)| to - from));
+            let keep = placed(keep, len);
+            let asked = self.asked.get(&(file, segment)).map(|&a| placed(a, len));
+            if held.is_some_and(|a| a.holds(keep)) || asked.is_some_and(|a| a.covers(keep)) {
                 continue;
             }
-            match self.asked.get(&(file, segment)) {
-                Some(&asked) if asked >= wanted => continue,
-                _ => {}
-            }
-            self.asked.insert((file, segment), wanted);
+            // What is in hand or asked for joins it, so reads at two places in one article
+            // don't take turns fetching it.
+            let keep = [held.map(|a| a.kept()), asked].into_iter().flatten().fold(keep, |k, other| union(k, other, len));
+            self.asked.insert((file, segment), keep);
             self.queue.push_back(Fetch { file, segment, keep });
         }
+    }
+}
+
+/// What of article `segment` holds the bytes `need` asks for, widened to whole windows
+/// with one more past them, as parsers read on from where they start: all of it when
+/// that is most of it, or when its place in the file isn't known.
+fn window(posted: &Posted, segment: u32, need: Need) -> Keep {
+    let Some((from, to)) = posted.range_of(segment) else { return Keep::All };
+    let (start, end) = (need.start.max(from), (need.start + need.len.max(1)).min(to));
+    if start >= end {
+        return Keep::All;
+    }
+    let skip = (start - from) / WINDOW * WINDOW;
+    let stop = (((end - from).div_ceil(WINDOW) + 1) * WINDOW).min(to - from);
+    span(skip, stop, to - from)
+}
+
+/// `keep` as a span of an article `len` bytes long, when that is known, so a tail and a
+/// span of the same bytes cover each other.
+fn placed(keep: Keep, len: Option<u64>) -> Keep {
+    match (keep, len) {
+        (Keep::Tail(n), Some(len)) if n as u64 >= len => Keep::All,
+        (Keep::Tail(n), Some(len)) => Keep::Span { skip: (len - n as u64) as u32, len: n },
+        _ => keep,
+    }
+}
+
+/// The least that keeps both of an article `len` bytes long, when that is known.
+fn union(a: Keep, b: Keep, len: Option<u64>) -> Keep {
+    let range = |k: Keep| match (k, len) {
+        (Keep::Span { skip, len: n }, _) => Some((skip as u64, skip as u64 + n as u64)),
+        (Keep::Tail(n), Some(len)) => Some((len.saturating_sub(n as u64), len)),
+        _ => None,
+    };
+    match (a, b, range(a), range(b), len) {
+        (Keep::Tail(n), Keep::Tail(m), ..) => Keep::Tail(n.max(m)),
+        (_, _, Some((a0, a1)), Some((b0, b1)), Some(len)) => span(a0.min(b0), a1.max(b1), len),
+        (_, _, Some((a0, a1)), Some((b0, b1)), None) => Keep::Span { skip: a0.min(b0) as u32, len: (a1.max(b1) - a0.min(b0)) as u32 },
+        _ => Keep::All,
+    }
+}
+
+/// Bytes `from..to` of an article `len` long, or all of it when that is most of it.
+fn span(from: u64, to: u64, len: u64) -> Keep {
+    match (to - from) * 2 >= len {
+        true => Keep::All,
+        false => Keep::Span { skip: from as u32, len: (to - from) as u32 },
     }
 }

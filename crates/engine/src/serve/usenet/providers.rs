@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Instant;
 use usenet_engine::Options;
+use usenet_engine::usenet::article::Keep;
 use usenet_engine::usenet::fetch::{FetchError, Priority, Request as Fetch};
 use usenet_engine::usenet::filetype;
 
@@ -53,7 +54,7 @@ pub(super) fn test(provider: &Provider) -> Value {
                 bytes: 0,
                 priority: Priority::High,
                 release: None,
-                keep: Some(1),
+                keep: Keep::head(1),
             })
             .wait(ANSWER_WAIT)
     };
@@ -94,7 +95,7 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
             bytes: work[i].bytes,
             priority: Priority::High,
             release: Some(nzb.hash),
-            keep: Some(0),
+            keep: Keep::head(0),
         })
     };
     let (mut next, mut pending) = (0, VecDeque::new());

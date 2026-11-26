@@ -5,12 +5,13 @@
 use crate::reactor::{Audited, Command, Reply};
 use crate::{Engine, Error};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use usenet::fetch::{Priority, Request};
 use usenet::holes::{self, Run, Runs, Verdict};
-use usenet::import::{Import, Listing};
+use usenet::import::{Fetch, Import, Listing};
 use usenet::nzb::Nzb;
 use usenet::read::Release;
 
@@ -57,7 +58,7 @@ impl Engine {
             id
         });
         let mut import = Import::new(nzb, password);
-        let mut tags: HashMap<u64, (u64, u32, u32, u64)> = HashMap::new();
+        let mut tags: HashMap<u64, (u64, Fetch, u64)> = HashMap::new();
         let mut next = 0u64;
         let mut target_at = None;
         let (mut articles, mut bytes) = (0u32, 0u64);
@@ -74,7 +75,7 @@ impl Engine {
                     keep: f.keep,
                 };
                 let ticket = self.fetch_tagged(request, next, tx.clone());
-                tags.insert(next, (ticket, f.file, f.segment, segment.bytes as u64));
+                tags.insert(next, (ticket, f, segment.bytes as u64));
                 next += 1;
             }
             if target_at.is_none() && import.target().is_some() {
@@ -122,12 +123,14 @@ impl Engine {
                 }
                 continue;
             }
-            let Some((_, file, segment, encoded)) = tags.remove(&tag) else { continue };
+            let Some((_, f, encoded)) = tags.remove(&tag) else { continue };
             if result.is_ok() {
                 articles += 1;
                 bytes += encoded;
             }
-            import.fetched(file, segment, result);
+            // A cache or a fetch shared with a reader can hand over the whole article.
+            let result = result.map(|a| a.trimmed(f.keep, self.memory()).map_or(a, Arc::new));
+            import.fetched(f.file, f.segment, result);
         }
     }
 

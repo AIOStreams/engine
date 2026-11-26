@@ -1,5 +1,5 @@
 use super::{Refusal, code, text};
-use crate::article::{Article, Body, DecodeError, Expected};
+use crate::article::{Article, Body, DecodeError, Expected, Keep};
 use crate::memory::Buffer;
 use rustls::client::UnbufferedClientConnection;
 use rustls::unbuffered::{
@@ -16,12 +16,12 @@ const LINE_CAP: usize = 4096;
 
 /// A command to send once the connection is ready; `tag` comes back with its reply.
 pub enum Command {
-    /// The article decoded into `out`, of which at most `keep` bytes are kept.
+    /// The article decoded into `out`, keeping what `keep` asks for.
     Body {
         tag: u64,
         id: String,
         out: Buffer,
-        keep: usize,
+        keep: Keep,
         expected: Expected,
     },
     Stat {
@@ -276,7 +276,7 @@ struct Pending {
 }
 
 enum Kind {
-    Body(Buffer, usize, Expected),
+    Body(Buffer, Keep, Expected),
     Stat,
 }
 

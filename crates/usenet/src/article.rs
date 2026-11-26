@@ -1,12 +1,46 @@
 //! Articles: a BODY response read into decoded bytes as it arrives, and the checks a
 //! decoded article must pass before anything uses it.
 
-use crate::memory::Buffer;
+use crate::memory::{Buffer, Memory};
 use crate::yenc::{self, Begin, Decoder, End, Stop};
 use std::fmt;
 
 /// Lines outside the data longer than this are cut short; real ones are far shorter.
 const LINE_CAP: usize = 4096;
+
+/// The decoded bytes of an article a fetch keeps; the rest is decoded only to be counted
+/// and checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    All,
+    Span { skip: u32, len: u32 },
+    /// The last `len` bytes.
+    Tail(u32),
+}
+
+impl Keep {
+    pub const fn head(len: u32) -> Keep {
+        Keep::Span { skip: 0, len }
+    }
+
+    /// The bytes set aside for what is kept, or `None` for the whole article.
+    pub fn bytes(self) -> Option<usize> {
+        match self {
+            Keep::All => None,
+            Keep::Span { len, .. } | Keep::Tail(len) => Some(len as usize),
+        }
+    }
+
+    /// Whether what this keeps includes what `other` keeps, whatever the article's size.
+    pub fn covers(self, other: Keep) -> bool {
+        match (self, other) {
+            (Keep::All, _) => true,
+            (Keep::Span { skip: a, len: n }, Keep::Span { skip: b, len: m }) => a <= b && b as u64 + m as u64 <= a as u64 + n as u64,
+            (Keep::Tail(n), Keep::Tail(m)) => n >= m,
+            _ => false,
+        }
+    }
+}
 
 /// What the NZB says of an article, to check it against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +53,9 @@ pub struct Expected {
 /// A decoded article that passed its checks.
 #[derive(Debug)]
 pub struct Article {
-    /// The decoded bytes, or the first of them when only a head was kept.
+    /// The decoded bytes kept, from `skip`.
     pub data: Buffer,
+    pub skip: u64,
     /// Decoded bytes in the whole article.
     pub size: u64,
     pub begin: Begin,
@@ -31,7 +66,58 @@ pub struct Article {
 
 impl Article {
     pub fn is_whole(&self) -> bool {
-        self.data.len() as u64 == self.size
+        self.skip == 0 && self.data.len() as u64 == self.size
+    }
+
+    /// The article's first bytes, as many as are kept.
+    pub fn head(&self) -> &[u8] {
+        if self.skip == 0 { &self.data } else { &[] }
+    }
+
+    pub fn has_end(&self) -> bool {
+        self.skip + self.data.len() as u64 == self.size
+    }
+
+    pub fn kept(&self) -> Keep {
+        match self.is_whole() {
+            true => Keep::All,
+            false => Keep::Span { skip: self.skip as u32, len: self.data.len() as u32 },
+        }
+    }
+
+    pub fn holds(&self, keep: Keep) -> bool {
+        let end = self.skip + self.data.len() as u64;
+        match keep {
+            Keep::All => self.is_whole(),
+            Keep::Span { skip, len } => self.skip <= skip as u64 && (skip as u64 + len as u64).min(self.size) <= end,
+            Keep::Tail(len) => self.has_end() && self.skip <= self.size.saturating_sub(len as u64),
+        }
+    }
+
+    /// A copy keeping only what `keep` asks for, when this keeps more.
+    pub fn trimmed(&self, keep: Keep, memory: &Memory) -> Option<Article> {
+        let (from, to) = match keep {
+            Keep::All => return None,
+            Keep::Span { skip, len } => (skip as u64, skip as u64 + len as u64),
+            Keep::Tail(len) => (self.size.saturating_sub(len as u64), self.size),
+        };
+        let held = (self.skip, self.skip + self.data.len() as u64);
+        let (from, to) = (from.max(held.0), to.min(held.1));
+        if from >= to || (from, to) == held {
+            return None;
+        }
+        let mut data = memory.take((to - from) as usize);
+        let bytes = &self.data[(from - self.skip) as usize..(to - self.skip) as usize];
+        data.spare()[..bytes.len()].copy_from_slice(bytes);
+        data.commit(bytes.len());
+        Some(Article {
+            data,
+            skip: from,
+            size: self.size,
+            begin: self.begin.clone(),
+            range: self.range,
+            crc: self.crc,
+        })
     }
 
     /// Whether what it holds is all zeros, as a post of a torrent's missing pieces is.
@@ -94,7 +180,7 @@ pub struct Body {
     line: Vec<u8>,
     decoder: Decoder,
     out: Buffer,
-    keep: usize,
+    keep: Keep,
     size: u64,
     crc: u32,
     begin: Option<Begin>,
@@ -105,9 +191,8 @@ pub struct Body {
 }
 
 impl Body {
-    /// Decodes into `out`, keeping at most `keep` bytes; the rest is decoded only to be
-    /// counted and checked.
-    pub fn new(out: Buffer, keep: usize) -> Body {
+    /// Decodes into `out` what `keep` asks for.
+    pub fn new(out: Buffer, keep: Keep) -> Body {
         Body {
             stage: Stage::Junk,
             line: Vec::with_capacity(256),
@@ -125,7 +210,7 @@ impl Body {
     }
 
     /// Takes payload bytes; returns how many it used and whether the article ended.
-    /// `scratch` receives decoded bytes past `keep`.
+    /// `scratch` receives decoded bytes that aren't kept.
     pub fn feed(&mut self, input: &[u8], scratch: &mut [u8]) -> (usize, bool) {
         let mut at = 0;
         while at < input.len() {
@@ -209,11 +294,18 @@ impl Body {
         ended
     }
 
-    /// Decodes data bytes into the kept bytes, or `scratch` past them.
+    /// Decodes data bytes into the kept bytes, or `scratch` outside them.
     fn decode(&mut self, input: &[u8], scratch: &mut [u8]) -> (usize, Stop) {
         let mut at = 0;
         while at < input.len() {
-            let keeping = (self.size as usize) < self.keep;
+            // Bytes before a span go to `scratch`, never reaching into it: a byte of input
+            // decodes to at most one.
+            let (keeping, room) = match self.keep {
+                Keep::All => (true, usize::MAX),
+                Keep::Span { skip, .. } if self.size < skip as u64 => (false, (skip as u64 - self.size) as usize),
+                Keep::Span { skip, len } => (self.size < skip as u64 + len as u64, usize::MAX),
+                Keep::Tail(_) => (false, usize::MAX),
+            };
             if keeping && self.out.spare().is_empty() {
                 self.out.reserve(input.len() - at);
             }
@@ -222,11 +314,13 @@ impl Body {
             } else {
                 &mut scratch[..]
             };
-            let n = (input.len() - at).min(dst.len());
+            let n = (input.len() - at).min(dst.len()).min(room);
             let (read, written, stop, crc) = self.decoder.decode_crc(&input[at..at + n], &mut dst[..n], self.crc);
             self.crc = crc;
             if keeping {
                 self.out.commit(written);
+            } else if let Keep::Tail(len) = self.keep {
+                self.keep_last(&scratch[..written], len as usize);
             }
             self.size += written as u64;
             at += read;
@@ -235,6 +329,20 @@ impl Body {
             }
         }
         (at, Stop::More)
+    }
+
+    /// Adds `bytes` to the kept ones, keeping only the last `len` of all added.
+    fn keep_last(&mut self, bytes: &[u8], len: usize) {
+        let bytes = &bytes[bytes.len().saturating_sub(len)..];
+        let stay = len - bytes.len();
+        let held = self.out.len();
+        if held > stay {
+            self.out.copy_within(held - stay..held, 0);
+            self.out.truncate(stay);
+        }
+        self.out.reserve(bytes.len());
+        self.out.spare()[..bytes.len()].copy_from_slice(bytes);
+        self.out.commit(bytes.len());
     }
 
     /// The article, once `feed` has reported its end.
@@ -278,9 +386,17 @@ impl Body {
             }
             _ => {}
         }
-        self.out.truncate(self.keep);
+        let skip = match self.keep {
+            Keep::All => 0,
+            Keep::Span { skip, len } => {
+                self.out.truncate(len as usize);
+                (skip as u64).min(self.size)
+            }
+            Keep::Tail(_) => self.size - self.out.len() as u64,
+        };
         Ok(Article {
             data: self.out,
+            skip,
             size: self.size,
             begin,
             range: self.range,
@@ -335,7 +451,7 @@ mod tests {
         stuffed
     }
 
-    fn read(wire: &[u8], keep: usize, split: usize, expected: u32) -> Result<Article, DecodeError> {
+    fn read(wire: &[u8], keep: Keep, split: usize, expected: u32) -> Result<Article, DecodeError> {
         let memory = Memory::new(64 << 20);
         let mut body = Body::new(memory.take(4096), keep);
         let mut scratch = vec![0u8; 1000];
@@ -357,22 +473,26 @@ mod tests {
         let data: Vec<u8> = (0..70_000u32).map(|i| (i * 7 + i / 255) as u8).collect();
         let wire = article(&data, 3, "junk line\r\n..dotted junk\r\n", None);
         for split in [1, 2, 3, 7, 128, 16 << 10, wire.len()] {
-            let a = read(&wire, usize::MAX, split, 3).expect("decodes");
+            let a = read(&wire, Keep::All, split, 3).expect("decodes");
             assert_eq!(&a.data[..], &data[..], "split {split}");
             assert_eq!(a.range, Some((0, data.len() as u64)));
             assert_eq!(a.begin.name.as_deref(), Some("a file.mkv"));
+            let span = read(&wire, Keep::Span { skip: 30_001, len: 5000 }, split, 3).expect("span");
+            assert_eq!((span.skip, &span.data[..]), (30_001, &data[30_001..35_001]), "split {split}");
+            let tail = read(&wire, Keep::Tail(3000), split, 3).expect("tail");
+            assert_eq!((tail.skip, &tail.data[..]), (67_000, &data[67_000..]), "split {split}");
         }
-        let head = read(&wire, 100, 5000, 3).expect("head");
+        let head = read(&wire, Keep::head(100), 5000, 3).expect("head");
         assert_eq!((head.data.len(), head.size), (100, data.len() as u64));
 
         assert_eq!(
-            read(&wire, usize::MAX, 4096, 4).unwrap_err(),
+            read(&wire, Keep::All, 4096, 4).unwrap_err(),
             DecodeError::WrongPart { found: 3, expected: 4 }
         );
         let bad = article(&data, 3, "", Some(1));
-        assert!(matches!(read(&bad, usize::MAX, 4096, 3), Err(DecodeError::CrcMismatch { .. })));
-        assert_eq!(read(b"no yenc here\r\n.\r\n", usize::MAX, 3, 1).unwrap_err(), DecodeError::NoStart);
+        assert!(matches!(read(&bad, Keep::All, 4096, 3), Err(DecodeError::CrcMismatch { .. })));
+        assert_eq!(read(b"no yenc here\r\n.\r\n", Keep::All, 3, 1).unwrap_err(), DecodeError::NoStart);
         let cut = b"=ybegin part=1 name=x\r\n=ypart begin=1 end=3\r\nabc\r\n.\r\n";
-        assert_eq!(read(cut, usize::MAX, 4, 1).unwrap_err(), DecodeError::NoEnd);
+        assert_eq!(read(cut, Keep::All, 4, 1).unwrap_err(), DecodeError::NoEnd);
     }
 }

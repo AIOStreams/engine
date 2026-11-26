@@ -59,6 +59,11 @@ impl Posted {
         self.size.or(self.claim)
     }
 
+    /// The file's first bytes, when its first article is in hand from its start.
+    pub fn head(&self) -> Option<&[u8]> {
+        self.articles.get(&0).filter(|a| a.skip == 0).map(|a| &a.data[..])
+    }
+
     /// The grid and size learned, without the articles.
     pub fn grid(&self) -> Posted {
         Posted::restored(self.saved())
@@ -207,7 +212,7 @@ impl Posted {
                     None => Stop::Need(need),
                 });
             };
-            let from = a.range.map_or(0, |r| r.0);
+            let from = a.range.map_or(0, |r| r.0) + a.skip;
             let held = from + a.data.len() as u64;
             if at < from || at >= held {
                 return Err(Stop::Need(need));
@@ -315,7 +320,7 @@ impl Store {
                         continue;
                     }
                     let Some(a) = posted.articles.get(&segment) else { break 'pieces };
-                    let from = a.range.map_or(0, |r| r.0);
+                    let from = a.range.map_or(0, |r| r.0) + a.skip;
                     let held = from + a.data.len() as u64;
                     if q < from || q >= held {
                         break 'pieces;

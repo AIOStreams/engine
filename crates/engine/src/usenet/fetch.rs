@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::io::Write;
 use std::time::{Duration, Instant};
+use usenet_engine::usenet::article::Keep;
 use usenet_engine::usenet::fetch::{Priority, Request};
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{Engine, Options};
@@ -62,7 +63,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         bytes: segments[i].bytes,
         priority: Priority::High,
         release: Some(nzb.hash),
-        keep: None,
+        keep: Keep::All,
     };
     let mut pending = VecDeque::new();
     let mut next = 0;

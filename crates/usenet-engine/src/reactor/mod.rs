@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 use usenet::Time;
 use usenet::archive::Stop;
-use usenet::article::Article;
+use usenet::article::{Article, Keep};
 use usenet::census::{self, Census, Judgement, Snapshot, Trust};
 use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session};
 use usenet::filetype::{self, Category};

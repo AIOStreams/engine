@@ -58,10 +58,10 @@ impl Session {
         if self.downloads >= self.max_downloads {
             return false;
         }
-        let size = match flight.shape {
-            Shape::Whole if flight.bytes > 0 => flight.bytes as usize,
-            Shape::Whole => UNDECLARED,
-            Shape::Head(keep) => keep as usize,
+        let size = match flight.keep.bytes() {
+            Some(kept) => kept,
+            None if flight.bytes > 0 => flight.bytes as usize,
+            None => UNDECLARED,
         };
         let out = loop {
             if let Some(out) = self.memory.try_take(size) {
@@ -71,15 +71,11 @@ impl Session {
                 return false;
             }
         };
-        let keep = match flight.shape {
-            Shape::Whole => usize::MAX,
-            Shape::Head(keep) => keep as usize,
-        };
         let command = Command::Body {
             tag: flight_id,
             id: flight.id.clone(),
             out,
-            keep,
+            keep: flight.keep,
             expected: Expected { part: flight.part },
         };
         let idle = class == Priority::Idle;

@@ -158,7 +158,7 @@ impl Import {
             }
             let last = posted.segments - 1;
             let have_last = posted.articles.contains_key(&last) || posted.failed.contains_key(&last);
-            let have_head = posted.articles.contains_key(&0) || posted.failed.contains_key(&0);
+            let have_head = posted.head().is_some() || posted.failed.contains_key(&0);
             if have_last || have_head {
                 // A name that places the file beats a better-looking one that doesn't.
                 let yenc = posted.yenc_name.as_deref();
@@ -201,8 +201,8 @@ impl Import {
                 wants.push(Want::Head(file));
                 continue;
             }
-            if let (Some(Some(index)), Some(head)) = (&self.par2, posted.articles.get(&0))
-                && let Some(d) = index.by_head(&head.data)
+            if let (Some(Some(index)), Some(head)) = (&self.par2, posted.head())
+                && let Some(d) = index.by_head(head)
             {
                 self.names[i] = Some(d.name.clone());
             }
@@ -247,8 +247,8 @@ impl Import {
         // RAR 4 volumes order by the ordinals in their end blocks: fetch those too.
         let rar4 = lasts.iter().any(|&i| {
             let p = &self.store.files[i];
-            p.articles.get(&(p.segments - 1)).is_some_and(|a| {
-                rar::tail(&PostedView { store: &self.store, file: i as u32 }, a.size, None).is_ok_and(|t| t.version == Version::Four)
+            p.articles.get(&(p.segments - 1)).filter(|a| a.has_end()).is_some_and(|a| {
+                rar::tail(&PostedView { store: &self.store, file: i as u32 }, a.data.len() as u64, None).is_ok_and(|t| t.version == Version::Four)
             })
         });
         if rar4 { Probe::HeadAndLast } else { Probe::Head }

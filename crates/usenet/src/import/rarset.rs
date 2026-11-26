@@ -263,7 +263,7 @@ impl RarSet {
                 let posted = &store.files[file as usize];
                 let last = posted.segments - 1;
                 match posted.articles.get(&last) {
-                    Some(a) if a.is_whole() => a.size,
+                    Some(a) if a.has_end() => a.data.len() as u64,
                     _ if posted.failed.contains_key(&last) => {
                         let gone = Err(Stop::Missing(Need { file, start: 0, len: 0 }));
                         self.tails[v] = Some(gone.clone());

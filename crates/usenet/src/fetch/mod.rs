@@ -15,7 +15,7 @@ pub use disk::DiskKey;
 pub use provider::{Counters, ProviderConfig};
 
 use crate::Time;
-use crate::article::{Article, DecodeError, Expected};
+use crate::article::{Article, DecodeError, Expected, Keep};
 use crate::ids::{IdMap, IdSet};
 use crate::memory::Memory;
 use crate::nntp::{self, Command, Connection, Event as Wire, Refusal, Reply};
@@ -134,8 +134,7 @@ pub struct Request {
     pub priority: Priority,
     /// The release it belongs to, for its provider order.
     pub release: Option<ContentHash>,
-    /// Only the first this many decoded bytes; the rest is checked and dropped.
-    pub keep: Option<u32>,
+    pub keep: Keep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,23 +220,6 @@ pub enum Probed {
     Unanswered,
 }
 
-/// What a fetch asked for: the whole article, or its first bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Whole,
-    Head(u32),
-}
-
-impl Shape {
-    fn covers(self, wanted: Shape) -> bool {
-        match (self, wanted) {
-            (Shape::Whole, _) => true,
-            (Shape::Head(have), Shape::Head(want)) => have >= want,
-            (Shape::Head(_), Shape::Whole) => false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Loading,
@@ -250,7 +232,7 @@ struct Flight {
     id: String,
     part: u32,
     bytes: u32,
-    shape: Shape,
+    keep: Keep,
     priority: Priority,
     release: Option<ContentHash>,
     candidates: Vec<usize>,
@@ -363,7 +345,6 @@ impl Session {
         self.last_asked = now;
         self.trimmed = false;
         let fetch = FetchId(self.id());
-        let shape = request.keep.map_or(Shape::Whole, Shape::Head);
         if let Some(article) = self.ram.get(&request.id) {
             self.caching.memory_hits += 1;
             self.events.push_back(Event::Fetched { fetch, result: Ok(article) });
@@ -374,7 +355,7 @@ impl Session {
             return fetch;
         }
         let shared = self.by_id.get(&request.id).and_then(|flights| {
-            flights.iter().copied().find(|f| self.flights[f].shape.covers(shape))
+            flights.iter().copied().find(|f| self.flights[f].keep.covers(request.keep))
         });
         if let Some(flight) = shared {
             self.join(flight, fetch, request.priority);
@@ -396,7 +377,7 @@ impl Session {
                 part: request.part,
                 bytes: request.bytes,
                 // An article on disk is read whole.
-                shape: if on_disk { Shape::Whole } else { shape },
+                keep: if on_disk { Keep::All } else { request.keep },
                 priority: request.priority,
                 release: request.release,
                 candidates,
@@ -440,7 +421,7 @@ impl Session {
                 id,
                 part,
                 bytes: 0,
-                shape: Shape::Head(1),
+                keep: Keep::head(1),
                 priority,
                 release: None,
                 candidates,

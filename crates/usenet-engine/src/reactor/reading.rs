@@ -158,6 +158,6 @@ pub(super) fn request(release: &Release, part: Part) -> Request {
         bytes: segment.bytes,
         priority: Priority::High,
         release: Some(release.nzb.hash),
-        keep: None,
+        keep: Keep::All,
     }
 }

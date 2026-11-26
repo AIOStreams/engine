@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use usenet_engine::usenet::article::Keep;
 use usenet_engine::usenet::fetch::{self, FetchError, Priority, ProviderConfig, Request};
 use usenet_engine::usenet::nzb::Nzb;
 use usenet_engine::{Engine, Error, Options};
@@ -88,7 +89,7 @@ fn read_all(engine: &Engine, nzb: &Nzb) -> Result<Vec<u8>, Error> {
         bytes: segments[i].bytes,
         priority: Priority::High,
         release: Some(nzb.hash),
-        keep: None,
+        keep: Keep::All,
     };
     let mut out = Vec::new();
     let mut pending: std::collections::VecDeque<_> = (0..segments.len().min(8)).map(|i| engine.fetch(request(i))).collect();
@@ -213,7 +214,7 @@ fn missing_is_definitive_only_when_every_provider_said_so() {
         bytes: nzb.segments.get(0).bytes,
         priority: Priority::High,
         release: None,
-        keep: None,
+        keep: Keep::All,
     };
 
     let both = Engine::start(vec![wrong, provider("empty", empty, 2)], options(fetch::Options::default())).unwrap();

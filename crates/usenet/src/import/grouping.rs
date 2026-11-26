@@ -143,7 +143,7 @@ impl Import {
             .filter(|&f| {
                 let p = &self.store.files[f as usize];
                 let last = p.segments.saturating_sub(1);
-                let head = p.articles.get(&0).map(|a| &a.data[..]).unwrap_or(&[]);
+                let head = p.head().unwrap_or(&[]);
                 head.starts_with(b"Rar!\x1a\x07\x00") && !p.articles.contains_key(&last) && !p.failed.contains_key(&last)
             })
             .map(Want::Last)
@@ -179,7 +179,7 @@ impl Import {
         let mut groups: Vec<((String, u64), Vec<Identity>)> = Vec::new();
         for &f in files {
             let posted = &self.store.files[f as usize];
-            if !posted.articles.contains_key(&0) {
+            if posted.head().is_none() {
                 continue;
             }
             let view = PostedView { store: &self.store, file: f };
@@ -189,7 +189,7 @@ impl Import {
                 Version::Five => Some(head.number.unwrap_or(0)),
                 Version::Four => {
                     let last = posted.segments - 1;
-                    posted.articles.get(&last).filter(|a| a.is_whole()).and_then(|a| rar::tail(&view, a.size, None).ok()).and_then(|t| t.number)
+                    posted.articles.get(&last).filter(|a| a.has_end()).and_then(|a| rar::tail(&view, a.data.len() as u64, None).ok()).and_then(|t| t.number)
                 }
             };
             let identity = Identity {

@@ -192,7 +192,7 @@ impl Import {
 
     /// What a posted file is: by its bytes when its head is in hand, else by name.
     fn kind_of(&self, f: u32) -> FileType {
-        let head = self.store.files[f as usize].articles.get(&0).map(|a| &a.data[..]).unwrap_or(&[]);
+        let head = self.store.files[f as usize].head().unwrap_or(&[]);
         filetype::detect(head, self.names[f as usize].as_deref())
     }
 

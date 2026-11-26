@@ -271,6 +271,7 @@ impl Worker {
         let some = |v: u64| (v != u64::MAX).then_some(v);
         let name = String::from_utf8_lossy(&text[id_len..]).into_owned();
         Ok(Some(Article {
+            skip: 0,
             size: len as u64,
             begin: Begin {
                 part: (stored_part != 0).then_some(stored_part),
