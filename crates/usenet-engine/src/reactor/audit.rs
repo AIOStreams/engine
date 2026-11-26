@@ -19,6 +19,8 @@ pub(super) struct Auditing {
     pub(super) dead: Option<Reply>,
     /// The files it is judged for: each one's selector and the posted files it reads.
     pub(super) targets: Vec<(String, Vec<u32>)>,
+    /// When it ends, finished or not.
+    pub(super) until: Option<Time>,
 }
 
 impl Reactor {
@@ -50,7 +52,7 @@ impl Reactor {
             {
                 reply.send(Err(FetchError::Missing { everywhere: true }));
             }
-            if a.census.finished() {
+            if a.census.finished() || a.until.is_some_and(|until| now >= until) {
                 done.push(id);
             }
         }

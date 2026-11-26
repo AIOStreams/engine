@@ -24,6 +24,7 @@ impl Engine {
             priority: Priority::Low,
             dead: None,
             targets,
+            lifetime: self.census.lifetime,
         });
         id
     }

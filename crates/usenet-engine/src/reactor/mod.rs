@@ -76,6 +76,7 @@ pub(crate) enum Command {
         priority: Priority,
         dead: Option<Reply>,
         targets: Vec<(String, Vec<u32>)>,
+        lifetime: Option<Duration>,
     },
     /// A census's findings so far, and whether it is done.
     CensusSnapshot { id: u64, reply: SyncSender<Option<(Snapshot, bool)>> },
@@ -314,7 +315,7 @@ impl Reactor {
                         self.session.fetch(request, now);
                     }
                 }
-                Ok(Command::Census { id, of, width, samples, priority, dead, targets }) => {
+                Ok(Command::Census { id, of, width, samples, priority, dead, targets, lifetime }) => {
                     let nzb = match &of {
                         Audited::Nzb(nzb) => Some(&**nzb),
                         Audited::Release(r) => self.releases.get(r).map(|r| &r.nzb),
@@ -327,7 +328,8 @@ impl Reactor {
                             .collect();
                         let providers = self.session.provider_ids().len();
                         let census = Census::new(nzb, &par2, providers, width, samples);
-                        let a = Auditing { census, of, priority, probes: HashMap::new(), dead, targets };
+                        let until = lifetime.map(|l| now + l);
+                        let a = Auditing { census, of, priority, probes: HashMap::new(), dead, targets, until };
                         self.censuses.insert(id, a);
                     }
                 }

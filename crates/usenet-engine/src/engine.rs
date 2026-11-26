@@ -70,6 +70,8 @@ pub struct CensusOptions {
     pub shadow_width: usize,
     /// A spot check of this many articles rather than all of them.
     pub samples: Option<u32>,
+    /// A census running longer than this ends with what it has, which judges nothing.
+    pub lifetime: Option<Duration>,
 }
 
 impl Default for Options {
@@ -86,6 +88,7 @@ impl Default for Options {
                 width: 40,
                 shadow_width: 12,
                 samples: None,
+                lifetime: None,
             },
         }
     }

@@ -25,6 +25,8 @@ pub(super) struct Config {
     pub(super) verify_budget_ms: Option<u64>,
     /// Articles a census checks at a time once its import has ended.
     pub(super) census_shadow_concurrency: Option<usize>,
+    /// Seconds a census may run; zero for no limit.
+    pub(super) census_max_lifetime: Option<u64>,
     #[serde(flatten)]
     pub(super) fetching: Fetching,
 }
@@ -94,6 +96,7 @@ impl Config {
             || self.verify_samples != next.verify_samples
             || self.verify_budget_ms != next.verify_budget_ms
             || self.census_shadow_concurrency != next.census_shadow_concurrency
+            || self.census_max_lifetime != next.census_max_lifetime
             || self.fetching != next.fetching
     }
 }
@@ -173,6 +176,7 @@ impl Usenet {
         if let Some(width) = config.census_shadow_concurrency {
             options.census.shadow_width = width.max(1);
         }
+        options.census.lifetime = config.census_max_lifetime.filter(|&s| s > 0).map(Duration::from_secs);
         let engine = Arc::new(Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?);
         if let Some(events) = engine.take_events() {
             let (releases, health, engine) = (self.releases.clone(), self.health.clone(), Arc::downgrade(&engine));

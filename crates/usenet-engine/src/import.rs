@@ -52,6 +52,7 @@ impl Engine {
                 priority: Priority::Idle,
                 dead: Some(Reply::Tagged(DEAD, tx.clone())),
                 targets: Vec::new(),
+                lifetime: self.census.lifetime,
             });
             id
         });
