@@ -497,6 +497,18 @@ impl Session {
         }
     }
 
+    /// Moves a queued fetch ahead of the rest of its class.
+    pub fn hurry(&mut self, fetch: FetchId) {
+        let Some(&flight_id) = self.waiting.get(&fetch) else { return };
+        let flight = &self.flights[&flight_id];
+        if let Place::Queued(p) = flight.place
+            && self.providers[p].unqueue(flight_id)
+        {
+            self.providers[p].queue_front(flight_id, flight.priority, self.now);
+            self.dirty[p] = true;
+        }
+    }
+
     /// Stops waiting for a fetch; no event follows. The article still arrives if
     /// another request shares it or it is already on the wire.
     pub fn cancel(&mut self, fetch: FetchId) {

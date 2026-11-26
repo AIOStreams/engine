@@ -407,6 +407,11 @@ impl Reader {
         }
     }
 
+    /// The article a read at the position waits for: the first there not in hand.
+    pub fn needed(&self) -> Option<Part> {
+        self.plan(1).into_iter().find(|p| !self.store.files[p.file as usize].articles.contains_key(&p.segment))
+    }
+
     fn horizon(&self) -> u64 {
         (2 * self.window + 1) * self.article
     }

@@ -77,6 +77,13 @@ impl Reactor {
                 self.reads.insert(fetch, (id, part));
                 self.parts.insert((id, part), fetch);
             }
+            // A waiting read's article goes ahead of read-ahead queued before it.
+            if open.waiting.is_some()
+                && let Some(part) = open.reader.needed()
+                && let Some(&fetch) = self.parts.get(&(id, part))
+            {
+                self.session.hurry(fetch);
+            }
             if !padded || open.waiting.is_none() {
                 return;
             }
