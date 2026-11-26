@@ -17,6 +17,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut providers = Vec::new();
     let (mut file, mut window, mut mib, mut out) = (None, 32usize, None, None);
     let mut hash = true;
+    let mut zeros = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -30,6 +31,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             "--mib" => mib = Some(value()?.parse::<u64>()? << 20),
             "--out" => out = Some(std::fs::File::create(value()?)?),
             "--no-sha1" => hash = false,
+            "--zeros" => zeros = true,
             other => path = Some(other.to_string()),
         }
     }
@@ -69,13 +71,40 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut pending = VecDeque::new();
     let mut next = 0;
     let (mut bytes, mut first, mut sha) = (0u64, None, Sha1::new());
+    // An article's decoded length, and the file's, from those that arrive.
+    let (mut part, mut total) = (None, None);
+    let mut lost = Vec::new();
+    let mut index = 0;
     while next < segments.len() || !pending.is_empty() {
         while next < segments.len() && pending.len() < window {
             pending.push_back(engine.fetch(request(next)));
             next += 1;
         }
         let mut fetching = pending.pop_front().expect("in flight");
-        let article = fetching.wait(WAIT)?;
+        index += 1;
+        let article = match fetching.wait(WAIT) {
+            Ok(article) => article,
+            Err(usenet_engine::Error::Fetch(e)) if zeros && e.is_definitive() => {
+                lost.push(index - 1);
+                let len = match (index == segments.len(), part, total) {
+                    (true, _, Some(total)) => total - bytes,
+                    (false, Some(part), _) => part,
+                    _ => return Err(format!("article {} is gone and its length unknown", index - 1).into()),
+                };
+                let gap = vec![0u8; len as usize];
+                bytes += len;
+                sha.update(&gap);
+                if let Some(out) = &mut out {
+                    out.write_all(&gap)?;
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if index < segments.len() {
+            part.get_or_insert(article.data.len() as u64);
+        }
+        total = total.or(article.begin.size);
         first.get_or_insert(start.elapsed());
         let room = mib.map_or(u64::MAX, |m| m - bytes) as usize;
         let data = &article.data[..article.data.len().min(room)];
@@ -91,6 +120,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     let took = start.elapsed();
+    if !lost.is_empty() {
+        println!("lost articles, written as zeros: {lost:?}");
+    }
     let after = crate::usage::now();
     let digest: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
     println!(
