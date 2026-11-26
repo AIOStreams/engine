@@ -30,7 +30,7 @@ pub(super) fn read_size(buf: &[u8], pos: usize) -> Vint<(u64, bool)> {
     let Some(&first) = buf.get(pos) else { return Vint::Short };
     let Some(len) = vint_len(first, 8) else { return Vint::Bad };
     let Some(bytes) = buf.get(pos..pos + len) else { return Vint::Short };
-    let mask = 0xffu8 >> len;
+    let mask = 0xffu8.checked_shr(len as u32).unwrap_or(0);
     let mut size = (first & mask) as u64;
     let mut ones = first & mask == mask;
     for &b in &bytes[1..] {
