@@ -14,7 +14,7 @@ pub(super) struct Auditing {
     pub(super) census: Census,
     pub(super) of: Audited,
     pub(super) priority: Priority,
-    pub(super) probes: HashMap<FetchId, u64>,
+    pub(super) probes: IdMap<FetchId, u64>,
     /// Told, with an error, if the post looks dead.
     pub(super) dead: Option<Reply>,
     /// The files it is judged for: each one's selector and the posted files it reads.

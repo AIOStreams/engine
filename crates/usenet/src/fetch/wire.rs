@@ -8,8 +8,11 @@ impl Session {
     pub(super) fn dispatch(&mut self, p: usize) {
         let now = self.now;
         let depth = self.providers[p].depth();
-        let conns = self.providers[p].conns.clone();
-        'links: for conn in conns {
+        let mut i = 0;
+        'links: while self.providers[p].queued() > 0
+            && let Some(&conn) = self.providers[p].conns.get(i)
+        {
+            i += 1;
             loop {
                 let link = &self.links[&conn];
                 if link.state != State::Ready || link.sent.len() >= depth {

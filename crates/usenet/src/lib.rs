@@ -7,6 +7,7 @@ pub mod ebml;
 pub mod fetch;
 pub mod filetype;
 pub mod holes;
+pub mod ids;
 pub mod import;
 pub mod layout;
 pub mod memory;

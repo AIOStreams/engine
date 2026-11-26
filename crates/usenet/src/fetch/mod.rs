@@ -16,6 +16,7 @@ pub use provider::{Counters, ProviderConfig};
 
 use crate::Time;
 use crate::article::{Article, DecodeError, Expected};
+use crate::ids::{IdMap, IdSet};
 use crate::memory::Memory;
 use crate::nntp::{self, Command, Connection, Event as Wire, Refusal, Reply};
 use crate::nzb::ContentHash;
@@ -27,7 +28,7 @@ use provider::Provider;
 use ram::Ram;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -284,14 +285,14 @@ impl Flight {
 pub struct Session {
     options: Options,
     providers: Vec<Provider>,
-    links: HashMap<u64, Link>,
-    flights: HashMap<FlightId, Flight>,
+    links: IdMap<u64, Link>,
+    flights: IdMap<FlightId, Flight>,
     /// Flights by message-id, for requests to share them.
     by_id: HashMap<String, Vec<FlightId>>,
-    waiting: HashMap<FetchId, FlightId>,
+    waiting: IdMap<FetchId, FlightId>,
     /// Flights whose requests all left while on the wire; their articles are dropped.
-    abandoned: HashSet<FlightId>,
-    resolving: HashMap<u64, usize>,
+    abandoned: IdSet<FlightId>,
+    resolving: IdMap<u64, usize>,
     ram: Ram,
     disk: Disk,
     caching: Caching,
@@ -328,12 +329,12 @@ impl Session {
             disk: Disk::new(options.disk_cache),
             options,
             providers,
-            links: HashMap::new(),
-            flights: HashMap::new(),
+            links: IdMap::default(),
+            flights: IdMap::default(),
             by_id: HashMap::new(),
-            waiting: HashMap::new(),
-            abandoned: HashSet::new(),
-            resolving: HashMap::new(),
+            waiting: IdMap::default(),
+            abandoned: IdSet::default(),
+            resolving: IdMap::default(),
             ram: Ram::default(),
             caching: Caching::default(),
             misses: Misses::default(),

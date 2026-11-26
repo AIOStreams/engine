@@ -9,7 +9,7 @@ use audit::Auditing;
 use reading::{Open, Sizing, Waiting, request};
 use mio::{Events, Poll, Token};
 use net::Sockets;
-use std::collections::HashMap;
+use usenet::ids::IdMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -120,19 +120,19 @@ pub(crate) struct Reactor {
     disk: Option<Disk>,
     done: Receiver<Loaded>,
     clock: Instant,
-    tickets: HashMap<u64, FetchId>,
-    replies: HashMap<FetchId, (u64, Reply)>,
-    releases: HashMap<u64, Release>,
-    readers: HashMap<u64, Open>,
+    tickets: IdMap<u64, FetchId>,
+    replies: IdMap<FetchId, (u64, Reply)>,
+    releases: IdMap<u64, Release>,
+    readers: IdMap<u64, Open>,
     /// Fetches for readers, both ways.
-    reads: HashMap<FetchId, (u64, Part)>,
-    parts: HashMap<(u64, Part), FetchId>,
-    sizings: HashMap<FetchId, Sizing>,
-    targets: HashMap<u64, Damage>,
+    reads: IdMap<FetchId, (u64, Part)>,
+    parts: IdMap<(u64, Part), FetchId>,
+    sizings: IdMap<FetchId, Sizing>,
+    targets: IdMap<u64, Damage>,
     events: Sender<Event>,
     trust: Trust,
-    censuses: HashMap<u64, Auditing>,
-    census_of: HashMap<FetchId, u64>,
+    censuses: IdMap<u64, Auditing>,
+    census_of: IdMap<FetchId, u64>,
 }
 
 /// The session as the sockets see it.
@@ -159,18 +159,18 @@ impl Reactor {
             disk,
             done,
             clock: Instant::now(),
-            tickets: HashMap::new(),
-            replies: HashMap::new(),
-            releases: HashMap::new(),
-            readers: HashMap::new(),
-            reads: HashMap::new(),
-            parts: HashMap::new(),
-            sizings: HashMap::new(),
-            targets: HashMap::new(),
+            tickets: IdMap::default(),
+            replies: IdMap::default(),
+            releases: IdMap::default(),
+            readers: IdMap::default(),
+            reads: IdMap::default(),
+            parts: IdMap::default(),
+            sizings: IdMap::default(),
+            targets: IdMap::default(),
             events,
             trust: Trust::default(),
-            censuses: HashMap::new(),
-            census_of: HashMap::new(),
+            censuses: IdMap::default(),
+            census_of: IdMap::default(),
         }
     }
 
@@ -187,10 +187,12 @@ impl Reactor {
                 std::thread::park_timeout(REST);
             }
             let now = self.now();
+            // Timers are only ever set ahead, so this stays the next one through the turn.
+            let deadline = self.session.deadline();
             let timeout = if self.sockets.busy() {
                 Duration::ZERO
             } else {
-                self.session.deadline().since(now)
+                deadline.since(now)
             };
             let polled = Instant::now();
             if let Err(e) = self.poll.poll(&mut events, Some(timeout))
@@ -217,7 +219,7 @@ impl Reactor {
             while let Ok(Loaded { load, article }) = self.done.try_recv() {
                 self.session.loaded(load, article, now);
             }
-            if now >= self.session.deadline() {
+            if now >= deadline {
                 self.session.tick(now);
             }
             // An article a reader takes can start its next fetches, and a cached one
@@ -329,7 +331,7 @@ impl Reactor {
                         let providers = self.session.provider_ids().len();
                         let census = Census::new(nzb, &par2, providers, width, samples);
                         let until = lifetime.map(|l| now + l);
-                        let a = Auditing { census, of, priority, probes: HashMap::new(), dead, targets, until };
+                        let a = Auditing { census, of, priority, probes: IdMap::default(), dead, targets, until };
                         self.censuses.insert(id, a);
                     }
                 }

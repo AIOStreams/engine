@@ -13,7 +13,8 @@ use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
 use crate::store::{Grid, Posted, Store, View, ZEROS};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::ids::{IdMap, IdSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -185,7 +186,7 @@ pub struct Reader {
     /// Lost articles waiting for the owner to pad or give up on.
     lost: Vec<Lost>,
     /// Articles that timed out everywhere once, with the count of articles received then.
-    timed_out: HashMap<Part, u64>,
+    timed_out: IdMap<Part, u64>,
     received: u64,
 }
 
@@ -224,7 +225,7 @@ impl Reader {
             in_flight: BTreeSet::new(),
             cancelled: Vec::new(),
             lost: Vec::new(),
-            timed_out: HashMap::new(),
+            timed_out: IdMap::default(),
             received: 0,
         }
     }
@@ -391,7 +392,7 @@ impl Reader {
     fn seek(&mut self, offset: u64) {
         self.pos = offset;
         self.consumed = 0;
-        let first: HashSet<Part> = self.plan(FLOOR * self.article).into_iter().collect();
+        let first: IdSet<Part> = self.plan(FLOOR * self.article).into_iter().collect();
         let stale: Vec<Part> = self.in_flight.iter().filter(|p| !first.contains(p)).copied().collect();
         for part in stale {
             self.in_flight.remove(&part);
@@ -405,7 +406,7 @@ impl Reader {
 
     /// Drops the articles in hand that `plan` doesn't cover.
     fn keep(&mut self, plan: &[Part]) {
-        let keep: HashSet<&Part> = plan.iter().collect();
+        let keep: IdSet<&Part> = plan.iter().collect();
         let mut dropped = 0;
         for (file, posted) in self.store.files.iter_mut().enumerate() {
             posted.articles.retain(|&segment, a| {
