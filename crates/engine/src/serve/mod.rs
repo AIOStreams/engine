@@ -81,7 +81,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         if swept.elapsed() >= SWEEP_EVERY {
             swept = Instant::now();
             api.streams.sweep();
-            api.usenet.streams.sweep();
+            api.usenet.sweep();
         }
     }
     drop(server);

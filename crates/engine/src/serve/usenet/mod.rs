@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stream::{Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
@@ -29,6 +29,10 @@ use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
 type Releases = Arc<Mutex<HashMap<ContentHash, Arc<Held>>>>;
 type Healths = Arc<Mutex<HashMap<ContentHash, Health>>>;
+
+/// How long a release nothing streams or checks stays in memory. A request after that
+/// reads it back from the engine's store, or, with none, answers that it isn't added.
+const IDLE_RELEASE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub struct Usenet {
@@ -44,13 +48,21 @@ struct Running {
     config: Config,
 }
 
-/// An imported release in memory, until it is deleted or the configuration changes.
+/// An imported release in memory, while it is used.
 struct Held {
     listing: Listing,
     took: Duration,
     kept: bool,
     password: Option<String>,
     release: Arc<Opened>,
+    used: Mutex<Instant>,
+}
+
+impl Held {
+    fn touch(self: &Arc<Self>) -> Arc<Self> {
+        *self.used.lock().unwrap() = Instant::now();
+        self.clone()
+    }
 }
 
 impl Usenet {
@@ -181,6 +193,19 @@ impl Usenet {
         let _ = self.notify.set(notify);
     }
 
+    /// Closes the streams nothing reads, then lets go of the releases nothing uses.
+    pub fn sweep(&self) {
+        self.streams.sweep();
+        let health = self.health.lock().unwrap();
+        self.releases.lock().unwrap().retain(|hash, held| {
+            // Held by a request, a stream, or a census reading through the release.
+            Arc::strong_count(held) > 1
+                || Arc::strong_count(&held.release) > 1
+                || health.get(hash).is_some_and(|h| h.census.is_some())
+                || held.used.lock().unwrap().elapsed() < IDLE_RELEASE
+        });
+    }
+
     pub fn stop(&self) {
         self.streams.clear();
         self.releases.lock().unwrap().clear();
@@ -218,7 +243,7 @@ impl Usenet {
         let nzb = Nzb::parse(body).map_err(|e| Failure::bad(&e.to_string()))?;
         let hash = nzb.hash;
         if let Some(held) = self.releases.lock().unwrap().get(&hash).filter(|h| h.password == password) {
-            return Ok((hash, held.clone()));
+            return Ok((hash, held.touch()));
         }
         let added = engine.add(nzb, body, password.as_deref()).map_err(failure)?;
         Ok((hash, self.hold(&engine, added)?))
@@ -227,7 +252,7 @@ impl Usenet {
     /// A release in memory, or kept by the engine from before.
     fn held(&self, hash: ContentHash) -> Result<Arc<Held>, Failure> {
         if let Some(held) = self.releases.lock().unwrap().get(&hash) {
-            return Ok(held.clone());
+            return Ok(held.touch());
         }
         let engine = self.engine()?;
         let added = engine.stored(hash).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
@@ -251,15 +276,24 @@ impl Usenet {
             took: added.took,
             kept: added.kept,
             release: engine.open(added.release),
+            used: Mutex::new(Instant::now()),
         });
         // A configuration change while importing stopped the engine this was opened on.
         let current = self.running.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(&r.engine, engine));
         if !current {
             return Err(Failure(409, "the usenet configuration changed during the import".into()));
         }
-        // Streams of the import with another password.
-        self.streams.close(|(h, _)| *h == hash);
-        self.releases.lock().unwrap().insert(hash, held.clone());
+        {
+            let mut releases = self.releases.lock().unwrap();
+            match releases.get(&hash) {
+                // Another request read it back first: one copy in the reactor.
+                Some(other) if other.password == held.password => return Ok(other.touch()),
+                // Streams of the import with another password.
+                Some(_) => self.streams.close(|(h, _)| *h == hash),
+                None => {}
+            }
+            releases.insert(hash, held.clone());
+        }
         // A season pack's episode is warmed when its stream is minted instead.
         if let Some(file) = usenet_engine::files::best(&held.listing).and_then(|s| held.file(&s).ok()) {
             held.release.warm(file.layout);
