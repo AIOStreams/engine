@@ -21,6 +21,8 @@ pub(super) struct Auditing {
     pub(super) targets: Vec<(String, Vec<u32>)>,
     /// When it ends, finished or not.
     pub(super) until: Option<Time>,
+    /// Misses it was last judged at.
+    pub(super) judged: u32,
 }
 
 impl Reactor {
@@ -52,7 +54,12 @@ impl Reactor {
             {
                 reply.send(Err(FetchError::Missing { everywhere: true }));
             }
-            if a.census.finished() || a.until.is_some_and(|until| now >= until) {
+            // Damage that already fails every target ends it.
+            let failed = a.census.missing() > a.judged && {
+                a.judged = a.census.missing();
+                census::judge(&a.census.snapshot(), a.census.sampling(), &a.targets, nzb).verdict == Some(Verdict::Failed)
+            };
+            if failed || a.census.finished() || a.until.is_some_and(|until| now >= until) {
                 done.push(id);
             }
         }

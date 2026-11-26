@@ -195,6 +195,10 @@ impl Census {
         self.dead
     }
 
+    pub fn missing(&self) -> u32 {
+        self.missing
+    }
+
     /// A spot check, of part of the release.
     pub fn sampling(&self) -> bool {
         self.max_samples.is_some()

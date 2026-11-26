@@ -14,13 +14,14 @@ pub struct Judgement {
 
 /// Judges each target, a file named by its selector and the posted files it reads,
 /// by the damage `snapshot` confirmed among them. Every target failing fails the
-/// release; any damage degrades it; a spot check never calls it clean.
+/// release, finished or not, as answers still to come only add damage; any damage
+/// degrades it; a spot check never calls it clean.
 pub fn judge(snapshot: &Snapshot, spot: bool, targets: &[(String, Vec<u32>)], nzb: &Nzb) -> Judgement {
     let silent = Judgement {
         verdict: None,
         failed: Vec::new(),
     };
-    if (!spot && !snapshot.complete) || snapshot.sampled == 0 || targets.is_empty() {
+    if snapshot.sampled == 0 || targets.is_empty() {
         return silent;
     }
     let mut any = false;
@@ -35,6 +36,7 @@ pub fn judge(snapshot: &Snapshot, spot: bool, targets: &[(String, Vec<u32>)], nz
     }
     let verdict = match (any, failed.len() == targets.len()) {
         (true, true) => Some(Verdict::Failed),
+        _ if !spot && !snapshot.complete => return silent,
         (true, false) => Some(Verdict::Degraded),
         (false, _) if spot => None,
         (false, _) => Some(Verdict::Clean),

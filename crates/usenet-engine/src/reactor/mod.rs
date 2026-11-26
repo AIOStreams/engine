@@ -21,7 +21,7 @@ use usenet::article::{Article, Keep};
 use usenet::census::{self, Census, Judgement, Snapshot, Trust};
 use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session};
 use usenet::filetype::{self, Category};
-use usenet::holes::{Damage, Kind, Lost, Runs};
+use usenet::holes::{Damage, Kind, Lost, Runs, Verdict};
 use usenet::layout::Layout;
 use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Check, Part, Read, Reader, Release};
@@ -332,7 +332,7 @@ impl Reactor {
                         let providers = self.session.provider_ids().len();
                         let census = Census::new(nzb, &par2, providers, width, samples);
                         let until = lifetime.map(|l| now + l);
-                        let a = Auditing { census, of, priority, probes: IdMap::default(), dead, targets, until };
+                        let a = Auditing { census, of, priority, probes: IdMap::default(), dead, targets, until, judged: 0 };
                         self.censuses.insert(id, a);
                     }
                 }
