@@ -1181,6 +1181,7 @@ name = "usenet-engine"
 version = "0.2.0"
 dependencies = [
  "flate2",
+ "libc",
  "log",
  "mio",
  "net",

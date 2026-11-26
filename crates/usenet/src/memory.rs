@@ -180,6 +180,12 @@ impl Buffer {
         &mut self.region.bytes()[len..]
     }
 
+    /// The bytes up to `end`, which may reach past the length into the spare capacity.
+    pub fn up_to(&self, end: usize) -> Option<&[u8]> {
+        // SAFETY: as for `deref`, over the initialised capacity.
+        (end <= self.region.cap).then(|| unsafe { std::slice::from_raw_parts(self.region.ptr.as_ptr(), end) })
+    }
+
     /// Adds `n` bytes written into `spare` to the length.
     pub fn commit(&mut self, n: usize) {
         assert!(self.len + n <= self.region.cap);

@@ -1,22 +1,26 @@
-//! The disk article cache: one file per article, written aside and renamed into place,
-//! and read back only when it is whole and is the article asked for.
+//! The disk article cache: one file per article, read back only when it is whole and is
+//! the article asked for. A file is a block holding the header, then the article's bytes
+//! from the next block, so they can go from its page-aligned buffer to the disk with no
+//! copy and no page cache where the filesystem allows it.
 
 use crate::engine::Wake;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use usenet::article::Article;
 use usenet::fetch::DiskKey;
-use usenet::memory::Memory;
+use usenet::memory::{Buffer, Memory};
 use usenet::yenc::{self, Begin};
 
 const MAGIC: &[u8; 4] = b"UART";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER: usize = 56;
+/// The header's block, and the alignment direct writes need.
+const BLOCK: usize = 4096;
 /// Writes waiting beyond this are dropped rather than holding their articles' memory.
 const QUEUED_WRITES: usize = 64;
 
@@ -50,12 +54,14 @@ impl Disk {
         let (jobs, rx) = channel();
         let writes = Arc::new(AtomicUsize::new(0));
         let worker = Worker {
+            head: memory.take(BLOCK),
             dir,
             memory,
             done,
             waker,
             writes: writes.clone(),
-            temp: 0,
+            made: [false; 256],
+            direct: cfg!(any(target_os = "linux", target_os = "android")),
         };
         let held = worker.scan();
         let thread = thread::Builder::new()
@@ -97,7 +103,12 @@ struct Worker {
     done: Sender<Loaded>,
     waker: Arc<Wake>,
     writes: Arc<AtomicUsize>,
-    temp: u64,
+    /// A page-aligned block the header is written from.
+    head: Buffer,
+    /// Folders known to exist, by their first byte.
+    made: [bool; 256],
+    /// Writes bypass the page cache, until the filesystem refuses.
+    direct: bool,
 }
 
 impl Worker {
@@ -137,7 +148,7 @@ impl Worker {
         self.dir.join(&name[..2]).join(&name[2..])
     }
 
-    /// Every article file, oldest first; leftovers of writes cut short are deleted.
+    /// Every article file, oldest first; files not named as articles are deleted.
     fn scan(&self) -> Vec<(DiskKey, u64)> {
         let mut found = Vec::new();
         for dir in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -162,35 +173,60 @@ impl Worker {
 
     fn store(&mut self, key: DiskKey, id: &str, article: &Article) -> io::Result<()> {
         let path = self.path(key);
-        fs::create_dir_all(path.parent().expect("cache paths have a parent"))?;
-        self.temp += 1;
-        let temp = path.with_extension(format!("{}.tmp", self.temp));
+        let folder = (key.0 >> 56) as usize;
+        if !self.made[folder] {
+            fs::create_dir_all(path.parent().expect("cache paths have a parent"))?;
+            self.made[folder] = true;
+        }
         let name = article.begin.name.as_deref().unwrap_or("");
+        if HEADER + id.len() + name.len() > BLOCK {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "names too long for the header block"));
+        }
         let (begin, end) = article.range.unwrap_or((u64::MAX, u64::MAX));
-        let mut head = Vec::with_capacity(HEADER + id.len() + name.len());
-        head.extend_from_slice(MAGIC);
-        head.push(VERSION);
-        head.push(0);
-        head.extend_from_slice(&(id.len() as u16).to_le_bytes());
-        head.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        head.extend_from_slice(&[0, 0]);
-        head.extend_from_slice(&article.begin.part.unwrap_or(0).to_le_bytes());
-        head.extend_from_slice(&article.begin.total.unwrap_or(0).to_le_bytes());
-        head.extend_from_slice(&article.crc.to_le_bytes());
-        head.extend_from_slice(&begin.to_le_bytes());
-        head.extend_from_slice(&end.to_le_bytes());
-        head.extend_from_slice(&article.begin.size.unwrap_or(u64::MAX).to_le_bytes());
-        head.extend_from_slice(&(article.data.len() as u64).to_le_bytes());
-        debug_assert_eq!(head.len(), HEADER);
-        head.extend_from_slice(id.as_bytes());
-        head.extend_from_slice(name.as_bytes());
-        let mut file = File::create(&temp)?;
-        file.write_all(&head)?;
-        file.write_all(&article.data)?;
-        drop(file);
-        fs::rename(&temp, &path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
+        let head = &mut self.head.spare()[..BLOCK];
+        head.fill(0);
+        let mut put = io::Cursor::new(head);
+        put.write_all(MAGIC)?;
+        put.write_all(&[VERSION, 0])?;
+        put.write_all(&(id.len() as u16).to_le_bytes())?;
+        put.write_all(&(name.len() as u16).to_le_bytes())?;
+        put.write_all(&[0, 0])?;
+        put.write_all(&article.begin.part.unwrap_or(0).to_le_bytes())?;
+        put.write_all(&article.begin.total.unwrap_or(0).to_le_bytes())?;
+        put.write_all(&article.crc.to_le_bytes())?;
+        put.write_all(&begin.to_le_bytes())?;
+        put.write_all(&end.to_le_bytes())?;
+        put.write_all(&article.begin.size.unwrap_or(u64::MAX).to_le_bytes())?;
+        put.write_all(&(article.data.len() as u64).to_le_bytes())?;
+        debug_assert_eq!(put.position(), HEADER as u64);
+        put.write_all(id.as_bytes())?;
+        put.write_all(name.as_bytes())?;
+        // In place: a write cut short fails `load`'s checks, and loads run on this thread.
+        self.write(&path, &article.data).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
         })
+    }
+
+    /// The header block then the article's bytes, straight from their buffers when the
+    /// filesystem takes direct writes; the last block may run past the article.
+    fn write(&mut self, path: &Path, data: &Buffer) -> io::Result<()> {
+        let head = self.head.up_to(BLOCK).expect("a block's room");
+        let padded = data.len().div_ceil(BLOCK) * BLOCK;
+        if self.direct
+            && let Some(whole) = data.up_to(padded)
+        {
+            match write_direct(path, head, whole) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {
+                    log::info!("the disk cache's filesystem takes no direct writes; writing through the page cache");
+                    self.direct = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut file = File::create(path)?;
+        file.write_all(head)?;
+        file.write_all(data)
     }
 
     /// The article, when the file is whole and holds `id` as segment `part`.
@@ -201,7 +237,7 @@ impl Worker {
             Err(e) => return Err(e),
         };
         let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
-        let mut head = [0u8; HEADER];
+        let mut head = [0u8; BLOCK];
         file.read_exact(&mut head)?;
         let u16_at = |at: usize| u16::from_le_bytes(head[at..at + 2].try_into().expect("2 bytes"));
         let u32_at = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
@@ -210,8 +246,10 @@ impl Worker {
             return Err(bad("not an article file"));
         }
         let (id_len, name_len) = (u16_at(6) as usize, u16_at(8) as usize);
-        let mut text = vec![0u8; id_len + name_len];
-        file.read_exact(&mut text)?;
+        if HEADER + id_len + name_len > BLOCK {
+            return Err(bad("header past its block"));
+        }
+        let text = &head[HEADER..HEADER + id_len + name_len];
         if &text[..id_len] != id.as_bytes() {
             return Ok(None);
         }
@@ -220,7 +258,8 @@ impl Worker {
             return Err(bad("another segment's article"));
         }
         let len = u64_at(48) as usize;
-        if file.metadata()?.len() != (HEADER + id_len + name_len + len) as u64 {
+        let on_disk = file.metadata()?.len() as usize;
+        if on_disk < BLOCK + len || on_disk > BLOCK + len.div_ceil(BLOCK) * BLOCK {
             return Err(bad("cut short"));
         }
         let mut data = self.memory.take(len);
@@ -244,4 +283,34 @@ impl Worker {
             data,
         }))
     }
+}
+
+/// Writes past the page cache, in one call: `head` and `data` page-aligned and whole
+/// blocks long.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn write_direct(path: &Path, head: &[u8], data: &[u8]) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)?;
+    let parts = [
+        libc::iovec { iov_base: head.as_ptr() as *mut _, iov_len: head.len() },
+        libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() },
+    ];
+    // SAFETY: both buffers outlive the call, which only reads them.
+    let n = unsafe { libc::pwritev(file.as_raw_fd(), parts.as_ptr(), 2, 0) };
+    match n {
+        n if n < 0 => Err(io::Error::last_os_error()),
+        n if n as usize != head.len() + data.len() => Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn write_direct(_: &Path, _: &[u8], _: &[u8]) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }

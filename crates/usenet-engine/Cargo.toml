@@ -17,5 +17,8 @@ serde_json.workspace = true
 stream.workspace = true
 usenet.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 nntp-server = { path = "../nntp-server" }
