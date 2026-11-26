@@ -1,16 +1,17 @@
 //! Articles no provider can give, and how many of them a file can lose to zeros before
 //! it is unwatchable. One table serves the census at import and playback: runs of at
 //! most `MAX_RUN` articles pad, and a file pads at most `MAX_TOTAL` articles,
-//! `MAX_BYTES` bytes and `MAX_SHARE` of its size. Nothing pads in a file's first
-//! `HEADER` bytes, where its container keeps what a player needs to start.
+//! `MAX_BYTES` bytes and `MAX_SHARE` of its size. Nothing pads where the file's
+//! container keeps what a player needs, or, until its first bytes show where that is,
+//! in its first article.
 
+use crate::container;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RUN: u32 = 4;
 pub const MAX_TOTAL: u32 = 64;
 pub const MAX_BYTES: u64 = 64 * 768 * 1024;
 pub const MAX_SHARE: f64 = 0.02;
-pub const HEADER: u64 = 4 << 20;
 /// A census may fail an import from a sample only with this many confirmed misses...
 pub const PROJECTION_MIN_HITS: u32 = 8;
 /// ...and a projection this many times over `MAX_TOTAL`.
@@ -158,6 +159,9 @@ pub struct Damage {
     /// Padded bytes of the file read, sorted and merged.
     padded: Vec<(u64, u64)>,
     failed: Option<&'static str>,
+    /// What its container can't lose, once its first bytes have been read; `None` inside
+    /// when its format isn't known.
+    critical: Option<Option<Vec<(u64, u64)>>>,
 }
 
 impl Damage {
@@ -169,6 +173,15 @@ impl Damage {
             bytes: 0,
             padded: Vec::new(),
             failed: None,
+            critical: None,
+        }
+    }
+
+    /// Learns where the file's container keeps what a player needs from `head`, its
+    /// first bytes.
+    pub fn learn_head(&mut self, head: &[u8]) {
+        if self.critical.is_none() {
+            self.critical = Some(container::critical(head, self.size));
         }
     }
 
@@ -198,10 +211,14 @@ impl Damage {
     }
 
     fn judge(&mut self, lost: &Lost) -> Result<(), &'static str> {
-        if lost.target.0 < HEADER {
-            return Err("damage in the file's first bytes, where its container starts");
-        }
         let (from, to) = lost.target;
+        let critical = match &self.critical {
+            Some(Some(ranges)) => ranges.iter().any(|&(a, b)| from < b && to > a),
+            _ => from == 0,
+        };
+        if critical {
+            return Err("damage where the file's container keeps what a player needs");
+        }
         let new = from < to && !self.padded.iter().any(|&(a, b)| from >= a && to <= b);
         if self.runs.run_at(lost.file, lost.segment).is_none() {
             self.runs.add(lost.file, lost.segment, 1);
@@ -255,13 +272,21 @@ mod tests {
     #[test]
     fn pads_short_runs_and_fails_long_ones() {
         let mut d = Damage::new(1 << 40, &[]);
-        assert!(d.decide(&lost(0, 10)).is_err(), "header");
+        assert!(d.decide(&lost(0, 0)).is_err(), "first article, head unread");
+        // EBML header, Segment of unknown size, Info, Tracks ending at 36, then a Cluster.
+        let mut head = vec![0x1a, 0x45, 0xdf, 0xa3, 0x84, 1, 2, 3, 4, 0x18, 0x53, 0x80, 0x67, 0x01];
+        head.extend([0xff; 7]);
+        head.extend([0x15, 0x49, 0xa9, 0x66, 0x82, 0, 0, 0x16, 0x54, 0xae, 0x6b, 0x83, 0, 0, 0, 0x1f, 0x43, 0xb6, 0x75]);
         let mut d = Damage::new(1 << 40, &[]);
-        for s in 100..104 {
-            assert_eq!(d.decide(&lost(s, HEADER + s as u64 * 100)), Ok(()));
+        d.learn_head(&head);
+        assert!(d.decide(&lost(0, 30)).is_err(), "inside Tracks");
+        let mut d = Damage::new(1 << 40, &[]);
+        d.learn_head(&head);
+        for s in 0..4 {
+            assert_eq!(d.decide(&lost(s, 100 + s as u64 * 100)), Ok(()));
         }
-        assert_eq!(d.padded(), &[(HEADER + 10_000, HEADER + 10_400)]);
-        assert!(d.decide(&lost(104, HEADER + 10_400)).is_err(), "fifth in a row");
-        assert!(d.decide(&lost(200, HEADER + 20_000)).is_err(), "stays failed");
+        assert_eq!(d.padded(), &[(100, 500)]);
+        assert!(d.decide(&lost(4, 500)).is_err(), "fifth in a row");
+        assert!(d.decide(&lost(200, 20_000)).is_err(), "stays failed");
     }
 }

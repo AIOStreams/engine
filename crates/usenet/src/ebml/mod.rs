@@ -15,11 +15,13 @@
 mod tracker;
 mod vint;
 
+pub(crate) use vint::{Vint, read_id, read_size};
+
 use crate::store::ZEROS;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use tracker::{Cluster, Frame, Position, Tracker, cluster_at};
-use vint::{Vint, read_id, read_size, vint_len, void_header};
+use vint::{vint_len, void_header};
 
 const SEGMENT: u32 = 0x1853_8067;
 const CLUSTER: u32 = 0x1f43_b675;

@@ -45,6 +45,13 @@ impl Reactor {
                 match open.reader.read(waiting.offset, waiting.max, release.keys()) {
                     Read::Pending => open.waiting = Some(waiting),
                     read => {
+                        if waiting.offset == 0
+                            && let Read::Data(chunks) = &read
+                            && let Some(first) = chunks.first()
+                            && let Some(damage) = self.targets.get_mut(&open.target)
+                        {
+                            damage.learn_head(first.bytes());
+                        }
                         let padded = self.targets.get(&open.target).map(|d| d.padded().to_vec()).unwrap_or_default();
                         let _ = waiting.reply.try_send(Answer { read, padded });
                     }
