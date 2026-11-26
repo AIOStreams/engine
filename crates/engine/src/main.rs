@@ -81,7 +81,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     logger::init();
     signals::install();
-    usenet::set_yenc();
     let result = match args.first().map(String::as_str) {
         Some("serve") => serve::run(&args[1..]),
         Some("torrent") => torrent::run(&args[1..]),

@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 use tables::Row;
 
 // What the last bytes read were, which decides how the next call reads its first bytes.
-// The values are rapidyenc's, so states compare across the two.
 const CRLF: u8 = 0;
 const EQ: u8 = 1;
 const CR: u8 = 2;
@@ -190,18 +189,6 @@ impl Decoder {
             let stop = fused(&mut from, &mut to, src.len(), &mut self.state, &mut crc);
             (from.offset_from(src.as_ptr()) as usize, to.offset_from(dst.as_ptr()) as usize, stop, crc)
         }
-    }
-
-    /// The carried state, as rapidyenc numbers it.
-    #[doc(hidden)]
-    pub fn state(&self) -> u8 {
-        self.state
-    }
-
-    #[doc(hidden)]
-    pub fn set_state(&mut self, state: u8) {
-        assert!(state <= CRLFEQ);
-        self.state = state;
     }
 }
 
