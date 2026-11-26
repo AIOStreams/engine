@@ -28,7 +28,7 @@ use provider::Provider;
 use ram::Ram;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -136,6 +136,8 @@ pub struct Request {
     /// The release it belongs to, for its provider order.
     pub release: Option<ContentHash>,
     pub keep: Keep,
+    /// Kept in memory after, for reads to come; work that reads through once has none.
+    pub cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -186,9 +188,9 @@ pub enum Action {
     Flush(u64),
     /// Close the connection; no call follows.
     Close(u64),
-    /// Read an article from the disk cache, checking it is the one asked for, then call
-    /// `loaded`.
-    Load { load: u64, key: DiskKey, id: String, part: u32 },
+    /// Read an article from the disk cache, or the host's own articles when `local`,
+    /// checking it is the one asked for, then call `loaded`.
+    Load { load: u64, key: DiskKey, id: String, part: u32, local: bool },
     /// Write an article to the disk cache; nothing reports back.
     Store { key: DiskKey, id: String, article: Arc<Article> },
     /// Delete these from the disk cache.
@@ -219,6 +221,8 @@ pub enum Probed {
     Missing,
     /// Not every provider answered, and none had it.
     Unanswered,
+    /// Rebuilt and kept here, so the providers weren't asked.
+    Kept,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +240,7 @@ struct Flight {
     keep: Keep,
     priority: Priority,
     release: Option<ContentHash>,
+    cache: bool,
     candidates: Vec<usize>,
     next: usize,
     /// The current candidate already had its second try after a dropped connection.
@@ -278,6 +283,8 @@ pub struct Session {
     resolving: IdMap<u64, usize>,
     ram: Ram,
     disk: Disk,
+    /// Articles the host keeps itself, rebuilt where no provider has them.
+    local: HashSet<DiskKey>,
     caching: Caching,
     misses: Misses,
     affinity: Affinity,
@@ -310,6 +317,7 @@ impl Session {
         Session {
             dirty: vec![false; providers.len()],
             disk: Disk::new(options.disk_cache),
+            local: HashSet::new(),
             options,
             providers,
             links: IdMap::default(),
@@ -351,7 +359,10 @@ impl Session {
             self.events.push_back(Event::Fetched { fetch, result: Ok(article) });
             return fetch;
         }
-        if let Some(error) = self.misses.get(&request.id, now) {
+        // An article kept here was rebuilt because the providers miss it.
+        if !self.local.contains(&DiskKey::of(&request.id))
+            && let Some(error) = self.misses.get(&request.id, now)
+        {
             self.events.push_back(Event::Fetched { fetch, result: Err(error) });
             return fetch;
         }
@@ -360,12 +371,14 @@ impl Session {
         });
         if let Some(flight) = shared {
             self.join(flight, fetch, request.priority);
+            self.flights.get_mut(&flight).expect("a flight").cache |= request.cache;
             return fetch;
         }
         let flight_id = self.id();
         let candidates = order::candidates(&self.providers, &self.affinity, request.release, now);
         let key = DiskKey::of(&request.id);
-        let on_disk = self.disk.has(key);
+        let local = self.local.contains(&key);
+        let on_disk = local || self.disk.has(key);
         match on_disk {
             true => self.caching.disk_hits += 1,
             false => self.caching.misses += 1,
@@ -381,6 +394,7 @@ impl Session {
                 keep: if on_disk { Keep::All } else { request.keep },
                 priority: request.priority,
                 release: request.release,
+                cache: request.cache,
                 candidates,
                 next: 0,
                 retried: false,
@@ -403,6 +417,7 @@ impl Session {
                 key,
                 id: request.id,
                 part: request.part,
+                local,
             });
         } else {
             self.attempt(flight_id);
@@ -414,6 +429,10 @@ impl Session {
     pub fn probe(&mut self, id: String, part: u32, ask: Ask, providers: Vec<usize>, priority: Priority, now: Time) -> FetchId {
         self.now = now;
         let fetch = FetchId(self.id());
+        if self.is_local(&id) {
+            self.events.push_back(Event::Probed { fetch, result: Probed::Kept });
+            return fetch;
+        }
         let flight_id = self.id();
         let candidates: Vec<usize> = providers.into_iter().filter(|&p| p < self.providers.len()).collect();
         self.flights.insert(
@@ -425,6 +444,7 @@ impl Session {
                 keep: Keep::head(1),
                 priority,
                 release: None,
+                cache: false,
                 candidates,
                 next: 0,
                 retried: false,
@@ -472,6 +492,14 @@ impl Session {
                 self.attempt(load);
             }
         }
+    }
+
+    pub fn add_local(&mut self, keys: impl IntoIterator<Item = DiskKey>) {
+        self.local.extend(keys);
+    }
+
+    pub fn is_local(&self, id: &str) -> bool {
+        self.local.contains(&DiskKey::of(id))
     }
 
     /// What the disk cache held at startup, least recently used first.
@@ -631,7 +659,7 @@ impl Session {
             return;
         };
         let article = Arc::new(article);
-        if article.is_whole() {
+        if article.is_whole() && flight.cache {
             self.ram.insert(&flight.id, article.clone());
             if self.disk.enabled() {
                 self.ram.fit(RAM_BESIDE_DISK);

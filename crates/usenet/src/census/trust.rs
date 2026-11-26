@@ -91,7 +91,7 @@ impl Census {
         match result {
             Probed::Missing => c.lied = true,
             Probed::Present(_) => c.answered = true,
-            Probed::Unanswered => {}
+            Probed::Unanswered | Probed::Kept => {}
         }
         if c.left > 0 {
             return;

@@ -57,6 +57,7 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>, 
         "dead": listing.dead,
         "unavailable": listing.unavailable,
         "damage": health.map(|h| damage(h, progress)),
+        "par2": listing.files.iter().any(|f| f.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".par2"))),
         "files": files,
     })
 }
@@ -72,6 +73,14 @@ pub(super) fn damage(h: &Health, progress: Option<(u32, u32)>) -> Value {
         "suspect": h.suspect(),
         "zeroed": h.zeroed.total(),
         "checking": h.census.is_some(),
+        "repair": h.repair.as_ref().map(|r| json!({
+            "stage": format!("{:?}", r.progress.stage).to_lowercase(),
+            "done": r.progress.done,
+            "total": r.progress.total,
+            "running": r.result.is_none(),
+            "rebuilt": r.result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.articles),
+            "error": r.result.as_ref().and_then(|r| r.as_ref().err()),
+        })),
         "checked": h.checked.as_ref().map(|c| json!({
             "sampled": c.sampled,
             "total": c.total,

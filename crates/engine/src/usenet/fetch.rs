@@ -64,6 +64,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         priority: Priority::High,
         release: Some(nzb.hash),
         keep: Keep::All,
+        cache: false,
     };
     let mut pending = VecDeque::new();
     let mut next = 0;

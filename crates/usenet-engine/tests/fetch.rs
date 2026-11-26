@@ -90,6 +90,7 @@ fn read_all(engine: &Engine, nzb: &Nzb) -> Result<Vec<u8>, Error> {
         priority: Priority::High,
         release: Some(nzb.hash),
         keep: Keep::All,
+        cache: true,
     };
     let mut out = Vec::new();
     let mut pending: std::collections::VecDeque<_> = (0..segments.len().min(8)).map(|i| engine.fetch(request(i))).collect();
@@ -215,6 +216,7 @@ fn missing_is_definitive_only_when_every_provider_said_so() {
         priority: Priority::High,
         release: None,
         keep: Keep::All,
+        cache: true,
     };
 
     let both = Engine::start(vec![wrong, provider("empty", empty, 2)], options(fetch::Options::default())).unwrap();

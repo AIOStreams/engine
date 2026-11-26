@@ -75,6 +75,14 @@ impl Disk {
         Ok((disk, held))
     }
 
+    /// Writes an article that must be kept: never dropped for queued writes.
+    pub fn keep(&self, key: DiskKey, id: String, article: Arc<Article>) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Store { key, id, article });
+        }
+    }
+
     pub fn run(&self, job: Job) {
         if let Job::Store { .. } = job
             && self.writes.fetch_add(1, Ordering::Relaxed) >= QUEUED_WRITES

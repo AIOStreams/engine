@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::disk::Disk;
-use crate::reactor::{Command, Event, Fetched, Reactor, Reply, WAKER};
+use crate::reactor::{Command, Disks, Event, Fetched, Reactor, Reply, WAKER};
 use crate::releases::Releases;
 use mio::{Poll, Waker};
 use net::{Route, Sockets};
@@ -100,6 +100,8 @@ pub struct Engine {
     memory: Memory,
     thread: Mutex<Option<JoinHandle<()>>>,
     pub(crate) releases: Option<Releases>,
+    /// Articles the engine keeps itself: rebuilt by repairs, as no provider has them.
+    pub(crate) local: Option<Arc<Disk>>,
     events: Mutex<Option<Receiver<Event>>>,
     pub(crate) census: CensusOptions,
 }
@@ -120,6 +122,13 @@ impl Engine {
             let _ = woken.wake();
         }));
         let (done_tx, done) = channel();
+        let (local, kept) = match &options.state {
+            Some(dir) => {
+                let (local, kept) = Disk::start(dir.join("repairs"), memory.clone(), done_tx.clone(), waker.clone())?;
+                (Some(Arc::new(local)), kept)
+            }
+            None => (None, Vec::new()),
+        };
         let (disk, held) = match options.cache.filter(|_| options.fetch.disk_cache > 0) {
             Some(dir) => {
                 let (disk, held) = Disk::start(dir, memory.clone(), done_tx, waker.clone())?;
@@ -132,9 +141,15 @@ impl Engine {
         };
         let mut session = Session::new(providers, options.fetch, memory.clone(), Time::ZERO);
         session.restore_disk(held);
+        session.add_local(kept.into_iter().map(|(key, _)| key));
         let (commands, command_rx) = channel();
         let (events_tx, events) = channel();
-        let reactor = Reactor::new(poll, session, sockets, command_rx, disk, done, events_tx);
+        let disks = Disks {
+            cache: disk,
+            local: local.clone(),
+            done,
+        };
+        let reactor = Reactor::new(poll, session, sockets, command_rx, disks, events_tx);
         let thread = thread::Builder::new()
             .name("usenet-reactor".into())
             .spawn(move || reactor.run())?;
@@ -148,6 +163,7 @@ impl Engine {
             memory,
             thread: Mutex::new(Some(thread)),
             releases: options.state.map(|dir| Releases::new(dir.join("releases"))),
+            local,
             events: Mutex::new(Some(events)),
             census: options.census,
         })

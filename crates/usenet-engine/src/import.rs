@@ -73,6 +73,7 @@ impl Engine {
                     priority: Priority::Low,
                     release: Some(release),
                     keep: f.keep,
+                    cache: true,
                 };
                 let ticket = self.fetch_tagged(request, next, tx.clone());
                 tags.insert(next, (ticket, f, segment.bytes as u64));

@@ -11,7 +11,6 @@ pub struct Repair {
     /// The slice size rounded up to whole blocks.
     padded: usize,
     constants: Vec<u16>,
-    lost: Vec<usize>,
     exponents: Vec<u32>,
     rows: Vec<Vec<u8>>,
     scratch: Vec<u8>,
@@ -19,18 +18,17 @@ pub struct Repair {
 }
 
 impl Repair {
-    /// One row for each of the `lost` slices of a set of `inputs`, from as many recovery
-    /// blocks; `None` when there are too few.
-    pub fn new(slice: u64, inputs: usize, lost: Vec<usize>, blocks: Vec<(u32, &[u8])>) -> Option<Repair> {
+    /// A row for each recovery block of a set of `inputs`, so as many slices can be lost.
+    pub fn new(slice: u64, inputs: usize, blocks: Vec<(u32, &[u8])>) -> Option<Repair> {
         let kernel = Kernel::best();
         let slice = slice as usize;
-        if blocks.len() < lost.len() || blocks.iter().any(|(_, b)| b.len() != slice) {
+        if blocks.iter().any(|(_, b)| b.len() != slice) {
             return None;
         }
         let padded = slice.div_ceil(BLOCK) * BLOCK;
         let mut words = vec![0u8; padded];
         let (mut rows, mut exponents) = (Vec::new(), Vec::new());
-        for &(exponent, block) in blocks.iter().take(lost.len()) {
+        for (exponent, block) in blocks {
             words[..slice].copy_from_slice(block);
             let mut row = vec![0u8; padded];
             split(kernel, &words, &mut row);
@@ -42,7 +40,6 @@ impl Repair {
             slice,
             padded,
             constants: field().constants(inputs),
-            lost,
             exponents,
             rows,
             scratch: Vec::new(),
@@ -50,8 +47,8 @@ impl Repair {
         })
     }
 
-    pub fn lost(&self) -> &[usize] {
-        &self.lost
+    pub fn rows(&self) -> usize {
+        self.rows.len()
     }
 
     pub fn memory(&self) -> usize {
@@ -61,7 +58,7 @@ impl Repair {
     /// Folds `bytes` at `offset` of a present slice out of every row. Each byte of each
     /// present slice must be folded once, and none of a lost one.
     pub fn fold(&mut self, slice: usize, offset: usize, bytes: &[u8]) {
-        debug_assert!(offset + bytes.len() <= self.slice && !self.lost.contains(&slice));
+        debug_assert!(offset + bytes.len() <= self.slice);
         let f = field();
         let (start, end) = (offset / BLOCK * BLOCK, (offset + bytes.len()).div_ceil(BLOCK) * BLOCK);
         self.scratch.clear();
@@ -73,13 +70,16 @@ impl Repair {
         mul_add(self.kernel, &mut rows, &coefs, src);
     }
 
-    /// The lost slices, in `lost` order, once every present one is folded; `None` when the
-    /// blocks can't tell them apart.
-    pub fn finish(self) -> Option<Vec<Vec<u8>>> {
+    /// The `lost` slices, in that order, once every other one is folded; `None` when there
+    /// are more than rows, or the rows can't tell them apart.
+    pub fn finish(self, lost: &[usize]) -> Option<Vec<Vec<u8>>> {
         let f = field();
-        let k = self.lost.len();
+        let k = lost.len();
+        if k > self.rows.len() {
+            return None;
+        }
         // Row e holds sum_j c_j^e * slice_j over the lost j: invert that matrix.
-        let mut m: Vec<Vec<u16>> = self.exponents.iter().map(|&e| self.lost.iter().map(|&j| f.pow(self.constants[j], e)).collect()).collect();
+        let mut m: Vec<Vec<u16>> = self.exponents[..k].iter().map(|&e| lost.iter().map(|&j| f.pow(self.constants[j], e)).collect()).collect();
         let mut inv: Vec<Vec<u16>> = (0..k).map(|i| (0..k).map(|j| u16::from(i == j)).collect()).collect();
         for col in 0..k {
             let pivot = (col..k).find(|&r| m[r][col] != 0)?;
@@ -103,7 +103,7 @@ impl Repair {
         }
         let mut words = vec![0u8; self.padded];
         let mut outs: Vec<Vec<u8>> = (0..k).map(|_| vec![0u8; self.padded]).collect();
-        for (e, row) in self.rows.iter().enumerate() {
+        for (e, row) in self.rows.iter().take(k).enumerate() {
             join(self.kernel, row, &mut words);
             let mut prepared = Vec::new();
             let src = prepare(self.kernel, &words, &mut prepared);
@@ -161,14 +161,14 @@ mod tests {
         };
         let blocks: Vec<(u32, Vec<u8>)> = [3, 0, 7].into_iter().map(|e| (e, block(e))).collect();
         let lost = vec![1, 4, 8];
-        let mut repair = Repair::new(slice as u64, inputs, lost.clone(), blocks.iter().map(|(e, b)| (*e, &b[..])).collect()).unwrap();
+        let mut repair = Repair::new(slice as u64, inputs, blocks.iter().map(|(e, b)| (*e, &b[..])).collect()).unwrap();
         for (i, s) in slices.iter().enumerate().filter(|(i, _)| !lost.contains(i)) {
             // Odd offsets too: a piece may start in the middle of a word.
             for (from, to) in [(0, 333), (333, 777), (777, slice)] {
                 repair.fold(i, from, &s[from..to]);
             }
         }
-        let rebuilt = repair.finish().unwrap();
+        let rebuilt = repair.finish(&lost).unwrap();
         for (n, &i) in lost.iter().enumerate() {
             assert!(rebuilt[n] == slices[i], "slice {i}");
         }

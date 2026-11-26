@@ -260,6 +260,7 @@ impl Census {
                     self.observe(p, flat, trust);
                     self.settle(slot, flat, Outcome::Present, trust);
                 }
+                Probed::Kept => self.settle(slot, flat, Outcome::Present, trust),
                 Probed::Missing => {
                     let tag = self.ask(flat, Ask::Body, trust.trusted(self.providers));
                     self.waiters.insert(tag, Waiter::Confirm { slot, flat });
@@ -268,7 +269,7 @@ impl Census {
             },
             Waiter::Confirm { slot, flat } => {
                 let outcome = match result {
-                    Probed::Present(_) => Outcome::Present,
+                    Probed::Present(_) | Probed::Kept => Outcome::Present,
                     Probed::Missing => Outcome::Missing,
                     Probed::Unanswered => Outcome::Unknown,
                 };
@@ -276,7 +277,7 @@ impl Census {
             }
             Waiter::Calibrate { provider } => self.calibrated(provider, result, trust),
             Waiter::Fallback { flat } => match result {
-                Probed::Present(_) => self.answered_one(flat),
+                Probed::Present(_) | Probed::Kept => self.answered_one(flat),
                 Probed::Missing => {
                     self.answered_one(flat);
                     self.record_miss(flat);

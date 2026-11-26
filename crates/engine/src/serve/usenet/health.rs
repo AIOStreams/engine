@@ -28,6 +28,14 @@ pub(super) struct Health {
     pub(super) unplayable: Vec<String>,
     /// Articles read as all zeros; runs of them make the release suspect.
     pub(super) zeroed: Runs,
+    /// The last repair, or the one running.
+    pub(super) repair: Option<Repairing>,
+}
+
+pub(super) struct Repairing {
+    pub(super) progress: Progress,
+    pub(super) result: Option<Result<Repaired, String>>,
+    pub(super) stop: Arc<AtomicBool>,
 }
 
 type Standing = (Option<Verdict>, Option<&'static str>, Vec<String>, bool, bool);

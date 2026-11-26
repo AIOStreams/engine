@@ -9,12 +9,13 @@ mod providers;
 use super::api::{Failure, json, param, parse};
 use config::Config;
 use files::describe;
-use health::{Health, Notify, watch};
+use health::{Health, Notify, Repairing, watch};
 use super::streams::Streams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use usenet_engine::usenet::census::Snapshot;
 use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
 use usenet_engine::usenet::import::{Discs, Listing};
 use usenet_engine::usenet::nzb::{ContentHash, Nzb};
+use usenet_engine::repair::{Progress, Repaired, Stage};
 use usenet_engine::{Added, Engine, Error, Event, Opened, WINDOW};
 
 type Releases = Arc<Mutex<HashMap<ContentHash, Arc<Held>>>>;
@@ -136,7 +138,9 @@ impl Usenet {
             }
             ("DELETE", ["releases", hash]) => {
                 let hash = release_hash(hash)?;
-                self.health.lock().unwrap().remove(&hash);
+                if let Some(r) = self.health.lock().unwrap().remove(&hash).and_then(|h| h.repair) {
+                    r.stop.store(true, Ordering::Relaxed);
+                }
                 self.streams.close(|(h, _)| *h == hash);
                 self.releases.lock().unwrap().remove(&hash);
                 if let Ok(engine) = self.engine() {
@@ -164,6 +168,12 @@ impl Usenet {
                     Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
                 })?;
                 Ok(Reply::Source(shared))
+            }
+            // Rebuilds the release's lost articles from its PAR2 set, in the background.
+            ("POST", ["releases", hash, "repair"]) => {
+                let hash = release_hash(hash)?;
+                self.repair(hash)?;
+                Ok(json(202, &()))
             }
             // Checks the release's articles again, all or `samples` of them.
             ("POST", ["releases", hash, "check"]) => {
@@ -251,6 +261,64 @@ impl Usenet {
         }
         let added = engine.add(nzb, body, password.as_deref(), self.discs()).map_err(failure)?;
         Ok((hash, self.hold(&engine, added)?))
+    }
+
+    /// Starts rebuilding a kept release's lost articles; one repair runs at a time.
+    fn repair(&self, hash: ContentHash) -> Result<(), Failure> {
+        let engine = self.engine()?;
+        let added = engine.stored(hash, self.discs()).map_err(failure)?.ok_or(Failure(404, "release not added".into()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let known = {
+            let mut health = self.health.lock().unwrap();
+            if health.values().any(|h| h.repair.as_ref().is_some_and(|r| r.result.is_none())) {
+                return Err(Failure(409, "a repair is running".into()));
+            }
+            let h = health.entry(hash).or_default();
+            let known = h.census.is_none() && h.checked.as_ref().is_some_and(|c| c.complete);
+            h.repair = Some(Repairing {
+                progress: Progress {
+                    stage: Stage::Recovery,
+                    done: 0,
+                    total: 0,
+                },
+                result: None,
+                stop: stop.clone(),
+            });
+            known
+        };
+        let (health, releases, notify) = (self.health.clone(), self.releases.clone(), self.notify.get().cloned());
+        let spawned = thread::Builder::new().name("usenet-repair".into()).spawn(move || {
+            let report = |progress: Progress| {
+                if let Some(r) = health.lock().unwrap().get_mut(&hash).and_then(|h| h.repair.as_mut()) {
+                    r.progress = progress;
+                }
+            };
+            let result = engine.repair(&added.release, &added.listing, known, &report, &stop);
+            match &result {
+                Ok(r) => log::info!("release {hash}: {} articles rebuilt from {} bytes in {:?}", r.articles, r.read, r.took),
+                Err(e) => log::warn!("release {hash} not repaired: {e}"),
+            }
+            let mut health = health.lock().unwrap();
+            let Some(h) = health.get_mut(&hash) else { return };
+            if let Ok(repaired) = &result {
+                h.missing = Runs::from(&repaired.holes);
+                if repaired.holes.is_empty() {
+                    (h.verdict, h.why, h.played) = (Some(Verdict::Clean), None, false);
+                    h.unplayable.clear();
+                }
+            }
+            if let Some(r) = h.repair.as_mut() {
+                r.result = Some(result.map_err(|e| e.to_string()));
+            }
+            let message = json!({ "type": "usenet", "release": hash.to_string(), "damage": files::damage(h, None) });
+            drop(health);
+            // Read back from the store with the holes it has left.
+            releases.lock().unwrap().remove(&hash);
+            if let Some(notify) = &notify {
+                notify(message);
+            }
+        });
+        spawned.map(|_| ()).map_err(|e| Failure(500, e.to_string()))
     }
 
     /// A release in memory, or kept by the engine from before.

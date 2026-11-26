@@ -5,6 +5,7 @@ pub mod files;
 mod import;
 mod reactor;
 mod releases;
+pub mod repair;
 mod streams;
 
 pub use ::usenet;

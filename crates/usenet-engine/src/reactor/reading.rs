@@ -64,16 +64,18 @@ impl Reactor {
                 }
             }
             for part in open.reader.poll_fetch() {
-                // Known missing: padded without asking the providers again.
+                let request = request(release, part);
+                // Known missing: padded without asking the providers again, unless rebuilt.
                 if let Some(damage) = self.targets.get_mut(&open.target)
                     && damage.known(part.file, part.segment)
+                    && !self.session.is_local(&request.id)
                     && let Some(lost) = open.reader.lost_at(part, Kind::Missing)
                     && judge(damage, &mut open.reader, release, &lost, &self.events)
                 {
                     padded = true;
                     continue;
                 }
-                let fetch = self.session.fetch(request(release, part), now);
+                let fetch = self.session.fetch(request, now);
                 self.reads.insert(fetch, (id, part));
                 self.parts.insert((id, part), fetch);
             }
@@ -173,5 +175,6 @@ pub(super) fn request(release: &Release, part: Part) -> Request {
         priority: Priority::High,
         release: Some(release.nzb.hash),
         keep: Keep::All,
+        cache: true,
     }
 }

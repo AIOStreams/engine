@@ -83,6 +83,11 @@ impl Release {
         self.files[file as usize].size()
     }
 
+    /// Where an article's bytes sit in its posted file, as far as the grid tells.
+    pub fn range_of(&self, part: Part) -> Option<(u64, u64)> {
+        self.files[part.file as usize].range_of(part.segment)
+    }
+
     pub fn segments(&self, file: u32) -> u32 {
         self.files[file as usize].segments
     }

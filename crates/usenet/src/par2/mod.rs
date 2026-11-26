@@ -27,8 +27,10 @@ fn packets(b: &[u8], checked: bool) -> impl Iterator<Item = (&[u8], usize, &[u8]
                 continue;
             }
             let len = u64::from_le_bytes(b[at + 8..at + 16].try_into().expect("8 bytes"));
+            // A length lost with an article, or a file cut short: on to the next packet.
             if len < 64 || len > (b.len() - at) as u64 {
-                return None;
+                at += MAGIC.len();
+                continue;
             }
             let (start, end) = (at, at + len as usize);
             at = end;
@@ -173,6 +175,15 @@ impl Set {
 
     pub fn inputs(&self) -> usize {
         self.files.iter().map(|f| f.slices.len()).sum()
+    }
+
+    /// Whether `bytes` are slice `n` of the set as PAR2 checksummed it: the file's bytes,
+    /// zeros past its end.
+    pub fn checks(&self, n: usize, bytes: &[u8]) -> bool {
+        let Some(file) = self.files.iter().rfind(|f| f.first <= n) else { return false };
+        let Some(&(md5, _)) = file.slices.get(n - file.first) else { return false };
+        let used = (file.description.length - (n - file.first) as u64 * self.slice).min(self.slice) as usize;
+        bytes.len() as u64 == self.slice && bytes[used..].iter().all(|&b| b == 0) && Md5::digest(bytes)[..] == md5
     }
 }
 

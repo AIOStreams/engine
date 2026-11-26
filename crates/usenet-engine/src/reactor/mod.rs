@@ -112,6 +112,13 @@ pub(crate) struct Answer {
     pub padded: Vec<(u64, u64)>,
 }
 
+/// Where articles that aren't fetched are read from, and their reads report.
+pub(crate) struct Disks {
+    pub cache: Option<Disk>,
+    pub local: Option<Arc<Disk>>,
+    pub done: Receiver<Loaded>,
+}
+
 /// The one thread that owns the session and its sockets.
 pub(crate) struct Reactor {
     poll: Poll,
@@ -119,6 +126,7 @@ pub(crate) struct Reactor {
     sockets: Sockets,
     commands: Receiver<Command>,
     disk: Option<Disk>,
+    local: Option<Arc<Disk>>,
     done: Receiver<Loaded>,
     clock: Instant,
     tickets: IdMap<u64, FetchId>,
@@ -148,8 +156,7 @@ impl Reactor {
         session: Session,
         sockets: Sockets,
         commands: Receiver<Command>,
-        disk: Option<Disk>,
-        done: Receiver<Loaded>,
+        disks: Disks,
         events: Sender<Event>,
     ) -> Reactor {
         Reactor {
@@ -157,8 +164,9 @@ impl Reactor {
             session,
             sockets,
             commands,
-            disk,
-            done,
+            disk: disks.cache,
+            local: disks.local,
+            done: disks.done,
             clock: Instant::now(),
             tickets: IdMap::default(),
             replies: IdMap::default(),
@@ -381,7 +389,7 @@ impl Reactor {
                 Action::Connect { conn, addr } => self.sockets.connect(conn, addr, &mut core),
                 Action::Flush(conn) => self.sockets.flush(conn, &mut core),
                 Action::Close(conn) => self.sockets.close(conn),
-                Action::Load { load, key, id, part } => match &self.disk {
+                Action::Load { load, key, id, part, local } => match if local { self.local.as_deref() } else { self.disk.as_ref() } {
                     Some(disk) => disk.run(Job::Load { load, key, id, part }),
                     None => self.session.loaded(load, None, now),
                 },

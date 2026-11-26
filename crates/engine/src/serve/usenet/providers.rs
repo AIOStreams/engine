@@ -55,6 +55,7 @@ pub(super) fn test(provider: &Provider) -> Value {
                 priority: Priority::High,
                 release: None,
                 keep: Keep::head(1),
+                cache: false,
             })
             .wait(ANSWER_WAIT)
     };
@@ -96,6 +97,7 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
             priority: Priority::High,
             release: Some(nzb.hash),
             keep: Keep::head(0),
+            cache: false,
         })
     };
     let (mut next, mut pending) = (0, VecDeque::new());
