@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/host", "crates/net", "crates/nntp-server", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim", "crates/usenet", "crates/usenet-engine", "crates/wireguard", "crates/yenc"]
+members = ["crates/engine", "crates/gf16", "crates/host", "crates/net", "crates/nntp-server", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim", "crates/usenet", "crates/usenet-engine", "crates/wireguard", "crates/yenc"]
 
 [workspace.package]
 version = "0.2.0"
@@ -10,6 +10,7 @@ repository = "https://github.com/AIOStreams/engine"
 publish = false
 
 [workspace.dependencies]
+gf16 = { path = "crates/gf16" }
 net = { path = "crates/net" }
 stream = { path = "crates/stream" }
 torrent = { path = "crates/torrent" }
