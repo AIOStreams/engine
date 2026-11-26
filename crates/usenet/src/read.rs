@@ -176,6 +176,7 @@ pub struct Reader {
     pos: u64,
     /// Bytes handed out since the last seek.
     consumed: u64,
+    share: u64,
     /// Decoded bytes of the articles in hand.
     held: u64,
     in_flight: BTreeSet<Part>,
@@ -221,6 +222,7 @@ impl Reader {
             window: window.max(1) as u64,
             pos: 0,
             consumed: 0,
+            share: u64::MAX,
             held: 0,
             in_flight: BTreeSet::new(),
             cancelled: Vec::new(),
@@ -233,6 +235,11 @@ impl Reader {
     /// Ends the request at `end`, so nothing past it is fetched.
     pub fn bound(&mut self, end: u64) {
         self.end = end.min(self.size);
+    }
+
+    /// Bounds the read-ahead to `bytes` of memory, its share among the open reads.
+    pub fn share(&mut self, bytes: u64) {
+        self.share = bytes;
     }
 
     /// Up to `max` bytes from `offset`, as far as they are in hand.
@@ -275,13 +282,13 @@ impl Reader {
 
     /// The articles to fetch now, in order from the position: at most a window of them
     /// in flight, and what is in flight and in hand together bounded by what the request
-    /// has taken since its last seek, between a few articles and two windows. The
-    /// article at the position is always fetched, so what is held ahead of it can't
-    /// stall the read. Drops what the read-ahead no longer covers.
+    /// has taken since its last seek, between a few articles and two windows, and by its
+    /// share of memory. The article at the position is always fetched, so what is held
+    /// ahead of it can't stall the read. Drops what the read-ahead no longer covers.
     pub fn poll_fetch(&mut self) -> Vec<Part> {
         let plan = self.plan(self.horizon());
         self.keep(&plan);
-        let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(RAMP * self.consumed));
+        let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(RAMP * self.consumed)).min(self.share);
         let mut used = self.held + self.in_flight.len() as u64 * self.article;
         let mut out = Vec::new();
         let mut head = true;
@@ -304,10 +311,10 @@ impl Reader {
         out
     }
 
-    /// Whether the read is well ahead of the player: a window of articles in hand, or
-    /// nothing on its way.
+    /// Whether the read is well ahead of the player: a window of articles or half its
+    /// share in hand, or nothing on its way.
     pub fn ahead(&self) -> bool {
-        self.in_flight.is_empty() || self.held >= self.window * self.article
+        self.in_flight.is_empty() || self.held >= (self.window * self.article).min(self.share / 2)
     }
 
     /// An article no longer wanted after a seek.

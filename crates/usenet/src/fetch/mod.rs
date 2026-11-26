@@ -686,6 +686,10 @@ impl Session {
         self.providers.iter().map(|p| p.config.id.clone()).collect()
     }
 
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
     pub fn caching(&self) -> Caching {
         let (disk_bytes, disk_articles) = self.disk.size();
         Caching {

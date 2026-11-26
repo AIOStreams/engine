@@ -275,6 +275,7 @@ impl Reactor {
                             waiting: None,
                         };
                         self.readers.insert(id, open);
+                        self.share();
                     }
                 }
                 Ok(Command::DropTarget(id)) => {

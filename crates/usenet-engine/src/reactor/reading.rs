@@ -106,8 +106,19 @@ impl Reactor {
         }
     }
 
+    /// Splits the memory budget among the open readers, keeping one share for the
+    /// articles at their positions and other work.
+    pub(super) fn share(&mut self) {
+        let share = self.session.memory().budget() as u64 / (self.readers.len() as u64 + 1);
+        for open in self.readers.values_mut() {
+            open.reader.share(share);
+        }
+    }
+
     pub(super) fn drop_reader(&mut self, id: u64) {
-        self.readers.remove(&id);
+        if self.readers.remove(&id).is_some() {
+            self.share();
+        }
         let fetches: Vec<(Part, FetchId)> = self.parts.iter().filter(|((r, _), _)| *r == id).map(|(&(_, p), &f)| (p, f)).collect();
         for (part, fetch) in fetches {
             self.parts.remove(&(id, part));
