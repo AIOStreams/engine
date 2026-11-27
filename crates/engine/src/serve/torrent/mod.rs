@@ -80,10 +80,15 @@ struct Swarm {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Kept {
     pieces: u32,
     written: u32,
     completed: bool,
+    /// Across runs, where the swarm's own counts are this run's.
+    downloaded: u64,
+    uploaded: u64,
+    seeded_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -95,6 +100,20 @@ struct Status {
     connected: usize,
     down_rate: u64,
     up_rate: u64,
+    /// Since the engine started, removed torrents included.
+    downloaded: u64,
+    uploaded: u64,
+    wasted: u64,
+    cache: Option<CacheStatus>,
+}
+
+#[derive(Serialize)]
+struct CacheStatus {
+    bytes: u64,
+    budget: u64,
+    torrents: u64,
+    /// Bytes read back from it since the engine started.
+    reads: u64,
 }
 
 #[derive(Serialize)]
@@ -262,7 +281,9 @@ impl Torrents {
     }
 
     fn status(&self) -> Result<Status, Failure> {
-        let torrents = self.engine()?.torrents()?;
+        let engine = self.engine()?;
+        let torrents = engine.torrents()?;
+        let traffic = engine.traffic()?;
         Ok(Status {
             torrents: torrents.len(),
             active: torrents.iter().filter(|(_, s)| !s.parked).count(),
@@ -270,6 +291,15 @@ impl Torrents {
             connected: torrents.iter().map(|(_, s)| s.connected).sum(),
             down_rate: torrents.iter().map(|(_, s)| s.down_rate).sum::<f64>() as u64,
             up_rate: torrents.iter().map(|(_, s)| s.up_rate).sum::<f64>() as u64,
+            downloaded: traffic.downloaded,
+            uploaded: traffic.uploaded,
+            wasted: traffic.wasted,
+            cache: engine.cache().map(|c| CacheStatus {
+                bytes: c.bytes,
+                budget: c.budget,
+                torrents: c.torrents,
+                reads: traffic.cache_reads,
+            }),
         })
     }
 
@@ -361,20 +391,26 @@ fn torrent(hash: InfoHash, meta: Option<&Metainfo>, stats: Option<TorrentStats>)
                 })
                 .collect()
         }),
-        swarm: stats.map(|s| Swarm {
-            connected: s.connected,
-            seeds: s.seeds,
-            down_rate: s.down_rate as u64,
-            up_rate: s.up_rate as u64,
-            downloaded: s.downloaded,
-            uploaded: s.uploaded,
-            seeding: s.seeding,
-            parked: s.parked,
-            kept: s.kept.map(|k| Kept {
-                pieces: k.pieces,
-                written: k.written,
-                completed: k.completed,
-            }),
+        swarm: stats.map(|s| {
+            let totals = s.totals.unwrap_or_default();
+            Swarm {
+                connected: s.connected,
+                seeds: s.seeds,
+                down_rate: s.down_rate as u64,
+                up_rate: s.up_rate as u64,
+                downloaded: s.downloaded,
+                uploaded: s.uploaded,
+                seeding: s.seeding,
+                parked: s.parked,
+                kept: s.kept.map(|k| Kept {
+                    pieces: k.pieces,
+                    written: k.written,
+                    completed: k.completed,
+                    downloaded: totals.downloaded,
+                    uploaded: totals.uploaded,
+                    seeded_ms: totals.seeding.as_millis() as u64,
+                }),
+            }
         }),
     }
 }

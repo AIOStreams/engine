@@ -12,7 +12,7 @@ pub use crate::stream::{Reader, Stream};
 pub use ::stream::Stats;
 pub use ::torrent;
 pub use blocklist::load_blocklist;
-pub use engine::{Engine, Options, Scrape};
+pub use engine::{CacheUsage, Engine, Options, Scrape};
 pub use state::{LastOutcome, Outcome};
 
 use std::fmt;

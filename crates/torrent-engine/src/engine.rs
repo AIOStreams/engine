@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::{Disk, Folders};
+use crate::disk::{CacheSize, Disk, Folders};
 use crate::reactor::{Command, Reactor, WAKER};
 use crate::state::{LastOutcome, State};
 use crate::stream::Stream;
@@ -10,13 +10,14 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use torrent::{
     Config, Counts, Event, FileChoice, InfoHash, LSD_GROUP, Metainfo, Profile, Session, Source,
-    StreamOptions, Time, TorrentStats,
+    StreamOptions, Time, TorrentStats, Traffic,
 };
 
 /// For HTTP trackers and web seeds.
@@ -54,8 +55,18 @@ pub struct Engine {
     can_keep: bool,
     _port_map: Option<PortMap>,
     state: Option<Arc<State>>,
+    /// The disk cache's size and budget, when there is one.
+    cache: Option<(Arc<CacheSize>, u64)>,
     events: Mutex<Receiver<Event>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// How much of its budget the disk cache holds, and of how many torrents.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheUsage {
+    pub bytes: u64,
+    pub budget: u64,
+    pub torrents: u64,
 }
 
 /// What a host sets up around the engine.
@@ -116,6 +127,7 @@ impl Engine {
             .or_else(|| options.downloads.as_ref().map(|d| d.join(".kept")))
             .or_else(|| cache.as_ref().map(|c| c.join("kept")));
         let can_keep = options.downloads.is_some();
+        let cache_size = Arc::new(CacheSize::default());
         let disk = match records {
             Some(records) if config.disk > 0 || can_keep => {
                 let folders = Folders {
@@ -125,10 +137,11 @@ impl Engine {
                     downloads: options.downloads,
                     records,
                 };
-                Some(Disk::start(folders, done_tx.clone(), waker.clone())?)
+                Some(Disk::start(folders, done_tx.clone(), waker.clone(), cache_size.clone())?)
             }
             _ => None,
         };
+        let cache_usage = (disk.is_some() && config.disk > 0).then_some((cache_size, config.disk));
         let http = route.http(config.client.clone(), HTTP_TIMEOUT);
         let workers = Workers::start(hashers, 2, http, done_tx, waker.clone());
         config.ipv6 &= route.has_v6();
@@ -166,6 +179,7 @@ impl Engine {
             can_keep,
             _port_map: port_map,
             state,
+            cache: cache_usage,
             events: Mutex::new(events),
             thread: Some(thread),
         })
@@ -248,6 +262,18 @@ impl Engine {
 
     pub fn stats(&self, hash: InfoHash) -> Result<Option<TorrentStats>, Error> {
         self.shared.call(move |session, _| session.stats(hash))
+    }
+
+    pub fn traffic(&self) -> Result<Traffic, Error> {
+        self.shared.call(|session, _| session.traffic())
+    }
+
+    pub fn cache(&self) -> Option<CacheUsage> {
+        self.cache.as_ref().map(|(size, budget)| CacheUsage {
+            bytes: size.bytes.load(Ordering::Relaxed),
+            budget: *budget,
+            torrents: size.torrents.load(Ordering::Relaxed),
+        })
     }
 
     pub fn metainfo(&self, hash: InfoHash) -> Result<Option<Arc<Metainfo>>, Error> {

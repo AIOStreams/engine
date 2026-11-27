@@ -415,6 +415,7 @@ impl Torrent {
             seeding: false,
             parked: self.parked,
             kept: self.keep.as_ref().map(|k| k.progress(&self.cached)),
+            totals: None,
         }
     }
 
@@ -514,4 +515,6 @@ pub struct TorrentStats {
     /// Holding no connections and nothing in memory until a stream is opened.
     pub parked: bool,
     pub kept: Option<KeptProgress>,
+    /// A kept torrent's totals across runs; `downloaded` and `uploaded` above are this run's.
+    pub totals: Option<Totals>,
 }

@@ -21,6 +21,16 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 const LSD_SOON: Duration = Duration::from_secs(60);
 const LSD_EVERY: Duration = Duration::from_secs(300);
 
+/// What the session's torrents moved since it started, removed ones included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub wasted: u64,
+    /// Bytes read back from the disk cache.
+    pub cache_reads: u64,
+}
+
 /// Every torrent, with no I/O of its own. The driver feeds it what happened
 /// (bytes, datagrams, resolved names, hashes, the time) and carries out the
 /// actions it returns.
@@ -55,6 +65,8 @@ pub struct Session {
     lsd_at: Option<Time>,
     /// A torrent started since the last local announce.
     lsd_due: bool,
+    /// What removed torrents moved, and every cache read.
+    traffic: Traffic,
 }
 
 macro_rules! ctx {
@@ -125,6 +137,7 @@ impl Session {
             lsd_cookie: format!("{:016x}", secret.rotate_left(17)),
             lsd_at: None,
             lsd_due: false,
+            traffic: Traffic::default(),
         }
     }
 
@@ -195,9 +208,13 @@ impl Session {
     }
 
     pub fn remove(&mut self, hash: InfoHash, now: Time) {
-        if !self.torrents.contains_key(&hash) {
+        let Some(t) = self.torrents.get(&hash) else {
             return;
-        }
+        };
+        let stats = t.stats();
+        self.traffic.downloaded += stats.downloaded;
+        self.traffic.uploaded += stats.uploaded;
+        self.traffic.wasted += stats.wasted;
         self.park(hash, now);
         self.torrents.remove(&hash);
         self.share_disk(now);
@@ -410,6 +427,9 @@ impl Session {
         let Some((hash, piece)) = self.loads.remove(&id) else {
             return;
         };
+        if let Ok(bytes) = &data {
+            self.traffic.cache_reads += bytes.len() as u64;
+        }
         let memory = self.memory_share();
         if let Some(t) = self.torrents.get_mut(&hash) {
             t.loaded(piece, data.ok(), &mut ctx!(self, now, memory));
@@ -451,10 +471,20 @@ impl Session {
         self.torrents.keys().copied()
     }
 
+    pub fn traffic(&self) -> Traffic {
+        self.torrents.values().map(Torrent::stats).fold(self.traffic, |mut sum, s| {
+            sum.downloaded += s.downloaded;
+            sum.uploaded += s.uploaded;
+            sum.wasted += s.wasted;
+            sum
+        })
+    }
+
     pub fn stats(&self, hash: InfoHash) -> Option<TorrentStats> {
         let t = self.torrents.get(&hash)?;
         let mut stats = t.stats();
         stats.seeding = t.is_seeding(&self.config, self.now);
+        stats.totals = t.totals(self.now);
         Some(stats)
     }
 

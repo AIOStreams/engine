@@ -3,6 +3,7 @@ use crate::state;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use torrent::InfoHash;
 
@@ -52,6 +53,11 @@ impl Cache {
         };
         cache.trim();
         cache
+    }
+
+    pub fn publish(&self, size: &super::CacheSize) {
+        size.bytes.store(self.used, Ordering::Relaxed);
+        size.torrents.store(self.folders.len() as u64, Ordering::Relaxed);
     }
 
     fn folder_path(&self, torrent: InfoHash) -> PathBuf {

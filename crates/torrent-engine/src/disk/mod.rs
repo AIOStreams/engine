@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use torrent::{Chunk, InfoHash, Metainfo};
@@ -47,6 +48,13 @@ pub(crate) enum DiskJob {
     },
 }
 
+/// The disk cache's size as its thread last left it, for reading without asking it.
+#[derive(Default)]
+pub(crate) struct CacheSize {
+    pub bytes: AtomicU64,
+    pub torrents: AtomicU64,
+}
+
 /// Torrents' disk caches and kept files. Jobs run in order on one thread, so a piece
 /// is never read back before its write.
 pub(crate) struct Disk {
@@ -64,7 +72,7 @@ pub(crate) struct Folders {
 }
 
 impl Disk {
-    pub fn start(folders: Folders, done: Sender<Done>, waker: Arc<Waker>) -> io::Result<Disk> {
+    pub fn start(folders: Folders, done: Sender<Done>, waker: Arc<Waker>, size: Arc<CacheSize>) -> io::Result<Disk> {
         if let Some((dir, _)) = &folders.cache {
             fs::create_dir_all(dir)?;
         }
@@ -78,7 +86,7 @@ impl Disk {
                     kept: HashMap::new(),
                     records,
                 };
-                stores.run(&rx, &done, &waker)
+                stores.run(&rx, &done, &waker, &size)
             })?;
         Ok(Disk {
             jobs: Some(jobs),
@@ -126,58 +134,18 @@ struct Stores {
 }
 
 impl Stores {
-    fn run(mut self, jobs: &Receiver<DiskJob>, done: &Sender<Done>, waker: &Waker) {
+    fn run(mut self, jobs: &Receiver<DiskJob>, done: &Sender<Done>, waker: &Waker, size: &CacheSize) {
+        if let Some(cache) = &self.cache {
+            cache.publish(size);
+        }
         while let Ok(job) = jobs.recv() {
-            let result = match job {
-                DiskJob::Open { torrent, kept } => {
-                    let (pieces, trusted) = self.open(torrent, kept);
-                    Done::Restored {
-                        torrent,
-                        pieces,
-                        trusted,
-                    }
-                }
-                DiskJob::Write {
-                    torrent,
-                    piece,
-                    data,
-                } => Done::Written {
-                    torrent,
-                    piece,
-                    ok: self.write(torrent, piece, &data),
-                },
-                DiskJob::Load { id, torrent, piece } => Done::Loaded {
-                    id,
-                    result: self.read(torrent, piece).map_err(|e| e.to_string()),
-                },
-                DiskJob::Discard { torrent, pieces } => {
-                    match self.kept.get_mut(&torrent) {
-                        Some(kept) => kept.forget(&pieces),
-                        None => {
-                            if let Some(cache) = &mut self.cache {
-                                cache.discard(torrent, &pieces);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                DiskJob::Close(torrent) => {
-                    match self.kept.remove(&torrent) {
-                        Some(kept) => kept.close(),
-                        None => {
-                            if let Some(cache) = &mut self.cache {
-                                cache.close(torrent);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                DiskJob::Delete { torrent, kept } => {
-                    self.delete(torrent, kept);
-                    continue;
-                }
-            };
-            if done.send(result).is_ok() {
+            let result = self.handle(job);
+            if let Some(cache) = &self.cache {
+                cache.publish(size);
+            }
+            if let Some(result) = result
+                && done.send(result).is_ok()
+            {
                 let _ = waker.wake();
             }
         }
@@ -187,6 +155,59 @@ impl Stores {
         if let Some(cache) = &mut self.cache {
             cache.close_all();
         }
+    }
+
+    /// What the reactor hears of the job, when anything.
+    fn handle(&mut self, job: DiskJob) -> Option<Done> {
+        Some(match job {
+            DiskJob::Open { torrent, kept } => {
+                let (pieces, trusted) = self.open(torrent, kept);
+                Done::Restored {
+                    torrent,
+                    pieces,
+                    trusted,
+                }
+            }
+            DiskJob::Write {
+                torrent,
+                piece,
+                data,
+            } => Done::Written {
+                torrent,
+                piece,
+                ok: self.write(torrent, piece, &data),
+            },
+            DiskJob::Load { id, torrent, piece } => Done::Loaded {
+                id,
+                result: self.read(torrent, piece).map_err(|e| e.to_string()),
+            },
+            DiskJob::Discard { torrent, pieces } => {
+                match self.kept.get_mut(&torrent) {
+                    Some(kept) => kept.forget(&pieces),
+                    None => {
+                        if let Some(cache) = &mut self.cache {
+                            cache.discard(torrent, &pieces);
+                        }
+                    }
+                }
+                return None;
+            }
+            DiskJob::Close(torrent) => {
+                match self.kept.remove(&torrent) {
+                    Some(kept) => kept.close(),
+                    None => {
+                        if let Some(cache) = &mut self.cache {
+                            cache.close(torrent);
+                        }
+                    }
+                }
+                return None;
+            }
+            DiskJob::Delete { torrent, kept } => {
+                self.delete(torrent, kept);
+                return None;
+            }
+        })
     }
 
     /// A torrent's kept files take over its cache's pieces.
