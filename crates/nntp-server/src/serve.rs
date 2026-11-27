@@ -182,14 +182,21 @@ impl Server {
                 "GROUP" => conn.reply(&format!("211 0 0 0 {}", arg.trim()))?,
                 "STAT" => {
                     let asked = Instant::now();
-                    let present = self.stat(id);
-                    conn.wait(self.answer_latency(present), self.jitter);
-                    conn.reply(&if present {
-                        format!("223 0 <{id}>")
-                    } else {
-                        "430 no such article".into()
-                    })?;
-                    self.log(conn.id, "STAT", id, if present { 223 } else { 430 }, 0, asked);
+                    match self.stat(id) {
+                        Ok(present) => {
+                            conn.wait(self.answer_latency(present), self.jitter);
+                            conn.reply(&if present {
+                                format!("223 0 <{id}>")
+                            } else {
+                                "430 no such article".into()
+                            })?;
+                            self.log(conn.id, "STAT", id, if present { 223 } else { 430 }, 0, asked);
+                        }
+                        Err(e) => {
+                            conn.reply(&format!("503 upstream: {e}"))?;
+                            self.log(conn.id, "STAT", id, 503, 0, asked);
+                        }
+                    }
                 }
                 "BODY" => {
                     let asked = Instant::now();
@@ -240,8 +247,9 @@ impl Server {
         }
         match self.store.get(id)? {
             Lookup::Body(body) => Ok(Some(body)),
-            Lookup::Missing => Ok(None),
-            Lookup::Unknown => {
+            Lookup::Missing if self.upstream.is_none() => Ok(None),
+            // Asked again while recording: an earlier run's marker may be stale.
+            Lookup::Missing | Lookup::Unknown => {
                 let Some(upstream) = &self.upstream else {
                     return Ok(None);
                 };
@@ -256,18 +264,16 @@ impl Server {
         }
     }
 
-    fn stat(&self, id: &str) -> bool {
+    /// An error is the upstream failing, which isn't an answer about the article.
+    fn stat(&self, id: &str) -> io::Result<bool> {
         if self.faults.is_missing(id) {
-            return self.faults.stat_lies;
+            return Ok(self.faults.stat_lies);
         }
-        match self.store.get(id) {
-            Ok(Lookup::Body(_)) => true,
-            Ok(Lookup::Missing) => self.faults.stat_lies,
-            Ok(Lookup::Unknown) => self
-                .upstream
-                .as_ref()
-                .is_some_and(|u| u.stat(id).unwrap_or(false)),
-            Err(_) => false,
+        match (self.store.get(id)?, &self.upstream) {
+            (Lookup::Body(_), _) => Ok(true),
+            (Lookup::Missing | Lookup::Unknown, Some(upstream)) => upstream.stat(id),
+            (Lookup::Missing, None) => Ok(self.faults.stat_lies),
+            (Lookup::Unknown, None) => Ok(false),
         }
     }
 

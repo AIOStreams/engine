@@ -73,9 +73,19 @@ impl Upstream {
     }
 
     /// Runs `f` on a pooled connection; one that errors is dropped instead of returned.
-    fn with_conn<T>(&self, f: impl FnOnce(&mut Conn) -> io::Result<T>) -> io::Result<T> {
-        let mut conn = self.checkout()?;
-        let result = f(&mut conn);
+    /// An idle connection the provider has since closed gets one retry on a new one.
+    fn with_conn<T>(&self, f: impl Fn(&mut Conn) -> io::Result<T>) -> io::Result<T> {
+        let (mut conn, idle) = self.checkout()?;
+        let mut result = f(&mut conn);
+        if result.is_err() && idle {
+            match self.dial() {
+                Ok(fresh) => {
+                    conn = fresh;
+                    result = f(&mut conn);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if result.is_ok() {
             pool.idle.push(conn);
@@ -86,16 +96,17 @@ impl Upstream {
         result
     }
 
-    fn checkout(&self) -> io::Result<Conn> {
+    /// A connection, and whether it sat idle in the pool.
+    fn checkout(&self) -> io::Result<(Conn, bool)> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(conn) = pool.idle.pop() {
-                return Ok(conn);
+                return Ok((conn, true));
             }
             if pool.open < self.max {
                 pool.open += 1;
                 drop(pool);
-                return self.dial().inspect_err(|_| {
+                return self.dial().map(|conn| (conn, false)).inspect_err(|_| {
                     self.pool.lock().unwrap_or_else(|e| e.into_inner()).open -= 1;
                     self.freed.notify_one();
                 });
