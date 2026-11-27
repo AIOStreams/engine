@@ -280,6 +280,12 @@ impl Engine {
     pub fn events(&self) -> MutexGuard<'_, Receiver<Event>> {
         self.events.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Hands what the engine reports to one reader for good, so that reader needn't
+    /// hold the engine; it ends once the engine stops. `events` gets nothing after.
+    pub fn take_events(&self) -> Receiver<Event> {
+        std::mem::replace(&mut *self.events(), channel().1)
+    }
 }
 
 impl Drop for Engine {

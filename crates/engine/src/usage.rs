@@ -3,6 +3,7 @@ use std::fmt;
 pub struct Usage {
     user_ms: u64,
     system_ms: u64,
+    rss_kib: u64,
     peak_rss_kib: u64,
     reads: u64,
     writes: u64,
@@ -43,6 +44,7 @@ pub fn now() -> Option<Usage> {
     Some(Usage {
         user_ms: stat_field(11)? * 10,
         system_ms: stat_field(12)? * 10,
+        rss_kib: field(&status, "VmRSS"),
         peak_rss_kib: field(&status, "VmHWM"),
         reads: field(&io, "syscr"),
         writes: field(&io, "syscw"),
@@ -75,6 +77,7 @@ pub fn now() -> Option<Usage> {
     Some(Usage {
         user_ms: ms(user),
         system_ms: ms(kernel),
+        rss_kib: memory.WorkingSetSize as u64 / 1024,
         peak_rss_kib: memory.PeakWorkingSetSize as u64 / 1024,
         reads: io.ReadOperationCount,
         writes: io.WriteOperationCount,
@@ -92,5 +95,10 @@ impl Usage {
     /// CPU time used, user and system together.
     pub fn cpu_ms(&self) -> u64 {
         self.user_ms + self.system_ms
+    }
+
+    /// Resident memory now, in bytes.
+    pub fn rss(&self) -> u64 {
+        self.rss_kib * 1024
     }
 }

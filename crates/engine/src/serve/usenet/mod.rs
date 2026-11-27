@@ -78,6 +78,10 @@ impl Usenet {
                 self.configure(parse(&request.body)?)?;
                 Ok(json(200, &()))
             }
+            ("DELETE", ["config"]) => {
+                self.stop();
+                Ok(json(200, &()))
+            }
             // A provider as given, saved or not; neither touches the running engine.
             ("POST", ["providers", "test"]) => Ok(json(200, &providers::test(&parse(&request.body)?))),
             ("POST", ["providers", "speedtest"]) => Ok(json(200, &providers::speed_test(parse(&request.body)?)?)),

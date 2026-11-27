@@ -5,6 +5,7 @@ mod stream;
 
 use crate::parse_size;
 use std::error::Error;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,18 +26,30 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// The torrent engine, set up from the environment: `ENGINE_STATE`, the route, and
-/// `ENGINE_TORRENT_` followed by `CACHE`, `DISK`, `MEMORY`, `UPLOAD` (a size a second,
-/// or `unlimited`), `SEED_RATIO`, `SEED_TIME` (seconds), `SEED_CACHED=1`, `ENCRYPT`,
-/// `LISTEN`, `UTP`, `MAP_PORT=1` and `BLOCKLIST` (a file or address).
-pub fn start(profile: Profile, downloads: Option<PathBuf>) -> std::io::Result<Engine> {
+/// The torrent engine's options from the environment: `ENGINE_STATE`, the route, and
+/// `ENGINE_TORRENT_CACHE` and `_DOWNLOADS` (where kept torrents' files go).
+pub fn options() -> io::Result<Options> {
+    let var = |name: &str| std::env::var(format!("ENGINE_TORRENT_{name}")).ok();
+    Ok(Options {
+        downloads: var("DOWNLOADS").map(PathBuf::from),
+        map_port: false,
+        state: crate::state("torrent"),
+        cache: var("CACHE").map(PathBuf::from),
+        route: Some(crate::route("TORRENT")?),
+    })
+}
+
+/// A command's torrent engine, set up from the environment: the options above, kept
+/// files going to `downloads`, and `ENGINE_TORRENT_` followed by `DISK`, `MEMORY`,
+/// `UPLOAD` (a size a second, or `unlimited`), `SEED_RATIO`, `SEED_TIME` (seconds),
+/// `SEED_CACHED=1`, `ENCRYPT`, `LISTEN`, `UTP`, `MAP_PORT=1` and `BLOCKLIST` (a file
+/// or address).
+pub fn start(profile: Profile, downloads: Option<PathBuf>) -> io::Result<Engine> {
     let var = |name: &str| std::env::var(format!("ENGINE_TORRENT_{name}")).ok();
     let options = Options {
         downloads,
         map_port: var("MAP_PORT").is_some_and(|v| v == "1"),
-        state: crate::state("torrent"),
-        cache: var("CACHE").map(PathBuf::from),
-        route: Some(crate::route("TORRENT")?),
+        ..options()?
     };
     let mut config = Config::new(profile);
     config.disk = var("DISK").and_then(|s| parse_size(&s)).unwrap_or(0);
