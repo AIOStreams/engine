@@ -3,6 +3,6 @@ name = "gf16"
 description = "PAR2's GF(2^16): multiplying regions of words into rows, with SIMD kernels picked at runtime"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT"
 repository.workspace = true
 publish.workspace = true

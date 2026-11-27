@@ -3,6 +3,6 @@ name = "yenc"
 description = "yEnc decoding with NNTP dot-unstuffing, and CRC32, with SIMD kernels picked at runtime"
 version.workspace = true
 edition.workspace = true
-license = "AGPL-3.0-only AND Zlib"
+license = "MIT AND Zlib"
 repository.workspace = true
 publish.workspace = true
