@@ -72,6 +72,9 @@ pub struct CensusOptions {
     pub samples: Option<u32>,
     /// A census running longer than this ends with what it has, which judges nothing.
     pub lifetime: Option<Duration>,
+    /// Repairs follow: damage a PAR2 set may rebuild is counted whole for them to plan
+    /// from, rather than ending the census once it fails the release.
+    pub repairs: bool,
 }
 
 impl Default for Options {
@@ -89,6 +92,7 @@ impl Default for Options {
                 shadow_width: 12,
                 samples: None,
                 lifetime: None,
+                repairs: false,
             },
         }
     }

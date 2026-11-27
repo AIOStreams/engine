@@ -5,6 +5,7 @@ pub(crate) use audit::Audited;
 pub(crate) use reading::Sized;
 
 use crate::disk::{Disk, Loaded, Job};
+use crate::repair::blocks_of;
 use audit::Auditing;
 use reading::{Open, Sizing, Waiting, request};
 use mio::{Events, Poll, Token};
@@ -77,6 +78,7 @@ pub(crate) enum Command {
         dead: Option<Reply>,
         targets: Vec<(String, Vec<u32>)>,
         lifetime: Option<Duration>,
+        repairs: bool,
     },
     /// A census's findings so far, and whether it is done.
     CensusSnapshot { id: u64, reply: SyncSender<Option<(Snapshot, bool)>> },
@@ -327,7 +329,7 @@ impl Reactor {
                         self.session.fetch(request, now);
                     }
                 }
-                Ok(Command::Census { id, of, width, samples, priority, dead, targets, lifetime }) => {
+                Ok(Command::Census { id, of, width, samples, priority, dead, targets, lifetime, repairs }) => {
                     let nzb = match &of {
                         Audited::Nzb(nzb) => Some(&**nzb),
                         Audited::Release(r) => self.releases.get(r).map(|r| &r.nzb),
@@ -341,7 +343,11 @@ impl Reactor {
                         let providers = self.session.provider_ids().len();
                         let census = Census::new(nzb, &par2, providers, width, samples);
                         let until = lifetime.map(|l| now + l);
-                        let a = Auditing { census, of, priority, probes: IdMap::default(), dead, targets, until, judged: 0 };
+                        let repairable = match repairs {
+                            true => nzb.files.iter().filter_map(|f| blocks_of(f.name.as_deref()?)).sum(),
+                            false => 0,
+                        };
+                        let a = Auditing { census, of, priority, probes: IdMap::default(), dead, targets, until, judged: 0, repairable };
                         self.censuses.insert(id, a);
                     }
                 }

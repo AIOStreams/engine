@@ -54,6 +54,7 @@ impl Engine {
                 dead: Some(Reply::Tagged(DEAD, tx.clone())),
                 targets: Vec::new(),
                 lifetime: self.census.lifetime,
+                repairs: self.census.repairs,
             });
             id
         });

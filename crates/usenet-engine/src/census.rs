@@ -25,6 +25,7 @@ impl Engine {
             dead: None,
             targets,
             lifetime: self.census.lifetime,
+            repairs: self.census.repairs,
         });
         id
     }

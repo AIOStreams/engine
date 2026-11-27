@@ -23,6 +23,8 @@ pub(super) struct Auditing {
     pub(super) until: Option<Time>,
     /// Misses it was last judged at.
     pub(super) judged: u32,
+    /// Recovery blocks the PAR2 volumes' names declare, when repairs follow.
+    pub(super) repairable: u32,
 }
 
 impl Reactor {
@@ -54,8 +56,8 @@ impl Reactor {
             {
                 reply.send(Err(FetchError::Missing { everywhere: true }));
             }
-            // Damage that already fails every target ends it.
-            let failed = a.census.missing() > a.judged && {
+            // Damage that already fails every target ends it, past what a repair could rebuild.
+            let failed = a.census.missing() > a.judged.max(a.repairable) && {
                 a.judged = a.census.missing();
                 census::judge(&a.census.snapshot(), a.census.sampling(), &a.targets, nzb).verdict == Some(Verdict::Failed)
             };

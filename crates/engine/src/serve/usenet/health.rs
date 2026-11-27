@@ -1,6 +1,6 @@
 //! What playing and checking each release have found, from the engine's events.
 
-use super::files::damage;
+use super::files::{self, damage};
 use super::*;
 
 /// All-zero articles in a row that make a release suspect.
@@ -34,6 +34,7 @@ pub(super) struct Health {
 
 pub(super) struct Repairing {
     pub(super) progress: Progress,
+    pub(super) queued: bool,
     pub(super) result: Option<Result<Repaired, String>>,
     pub(super) stop: Arc<AtomicBool>,
 }
@@ -44,6 +45,12 @@ impl Health {
     /// Runs of all-zero articles: what a post of a torrent's missing pieces holds.
     pub(super) fn suspect(&self) -> bool {
         self.zeroed.longest() >= SUSPECT_RUN
+    }
+
+    fn wants_repair(&self) -> bool {
+        self.census.is_none()
+            && matches!(self.verdict, Some(Verdict::Degraded | Verdict::Failed))
+            && self.repair.as_ref().is_none_or(|r| matches!(r.result, Some(Ok(_))))
     }
 
     /// What the parent decides on: whether to offer the release, and why not.
@@ -109,37 +116,49 @@ impl Health {
     }
 }
 
-/// Gathers what the engine reports about each release, keeping missing articles with it
-/// and telling the parent when a release's standing changes.
-pub(super) fn watch(
-    events: Receiver<Event>,
-    releases: &Releases,
-    health: &Healths,
-    engine: &Weak<Engine>,
-    notify: Option<Notify>,
-) {
-    for event in events {
-        let release = match &event {
-            Event::Hole { release, .. } | Event::Census { release, .. } | Event::Zeroed { release, .. } => *release,
-        };
-        let mut all = health.lock().unwrap();
-        let h = all.entry(release).or_default();
-        let before = h.standing();
-        let found = h.take(event, releases, engine);
-        let total = h.missing.total();
-        for r in &found {
-            h.missing.add(r.file, r.start, r.count);
-        }
-        let runs = (h.missing.total() != total).then(|| h.missing.runs().to_vec());
-        let message = (notify.is_some() && h.standing() != before).then(|| {
-            json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h, None) })
-        });
-        drop(all);
-        if let (Some(runs), Some(engine)) = (runs, engine.upgrade()) {
-            engine.keep_holes(release, &runs);
-        }
-        if let (Some(message), Some(notify)) = (message, &notify) {
-            notify(message);
+pub(super) fn standing(release: ContentHash, h: &Health) -> Value {
+    json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h, None) })
+}
+
+/// Gathers what the engine reports about each release, keeping missing articles with it,
+/// queueing repairs, and telling the parent when a release's standing changes.
+pub(super) struct Watcher {
+    pub(super) releases: Releases,
+    pub(super) health: Healths,
+    pub(super) engine: Weak<Engine>,
+    pub(super) notify: Option<Notify>,
+    pub(super) repairs: Repairs,
+    pub(super) auto_repair: Arc<AtomicBool>,
+}
+
+impl Watcher {
+    pub(super) fn watch(self, events: Receiver<Event>) {
+        for event in events {
+            let release = match &event {
+                Event::Hole { release, .. } | Event::Census { release, .. } | Event::Zeroed { release, .. } => *release,
+            };
+            let mut all = self.health.lock().unwrap();
+            let h = all.entry(release).or_default();
+            let before = h.standing();
+            let found = h.take(event, &self.releases, &self.engine);
+            let total = h.missing.total();
+            for r in &found {
+                h.missing.add(r.file, r.start, r.count);
+            }
+            let runs = (h.missing.total() != total).then(|| h.missing.runs().to_vec());
+            let repair = !found.is_empty()
+                && self.auto_repair.load(Ordering::Relaxed)
+                && h.wants_repair()
+                && self.releases.lock().unwrap().get(&release).is_some_and(|held| files::has_par2(&held.listing))
+                && self.repairs.queue(release, h);
+            let message = (self.notify.is_some() && (repair || h.standing() != before)).then(|| standing(release, h));
+            drop(all);
+            if let (Some(runs), Some(engine)) = (runs, self.engine.upgrade()) {
+                engine.keep_holes(release, &runs);
+            }
+            if let (Some(message), Some(notify)) = (message, &self.notify) {
+                notify(message);
+            }
         }
     }
 }

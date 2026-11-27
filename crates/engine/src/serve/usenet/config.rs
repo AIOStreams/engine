@@ -30,6 +30,9 @@ pub(super) struct Config {
     /// What imports list a Blu-ray or DVD as; its titles when not given.
     #[serde(default)]
     pub(super) discs: Discs,
+    /// Rebuild what checks and playback find lost from the release's PAR2 set.
+    #[serde(default)]
+    pub(super) repair: bool,
     #[serde(flatten)]
     pub(super) fetching: Fetching,
 }
@@ -100,6 +103,7 @@ impl Config {
             || self.verify_budget_ms != next.verify_budget_ms
             || self.census_shadow_concurrency != next.census_shadow_concurrency
             || self.census_max_lifetime != next.census_max_lifetime
+            || self.repair != next.repair
             || self.fetching != next.fetching
     }
 }
@@ -149,6 +153,7 @@ impl Usenet {
         if let Some(seconds) = config.stream_idle_timeout {
             stream::set_stall(Duration::from_secs(seconds));
         }
+        self.auto_repair.store(config.repair, Ordering::Relaxed);
         let mut running = self.running.lock().unwrap();
         if let Some(running) = running.as_mut()
             && !running.config.restarts_for(&config)
@@ -184,18 +189,26 @@ impl Usenet {
             options.census.shadow_width = width.max(1);
         }
         options.census.lifetime = config.census_max_lifetime.filter(|&s| s > 0).map(Duration::from_secs);
+        options.census.repairs = config.repair;
         let engine = Arc::new(Engine::start(providers, options).map_err(|e| Failure(500, e.to_string()))?);
+        let notify = self.notify.get().cloned();
+        let repairs = Repairs::start(&engine, self.health.clone(), self.releases.clone(), self.streams.clone(), notify.clone())
+            .map_err(|e| Failure(500, e.to_string()))?;
         if let Some(events) = engine.take_events() {
-            let (releases, health, engine) = (self.releases.clone(), self.health.clone(), Arc::downgrade(&engine));
-            let notify = self.notify.get().cloned();
-            let watching = thread::Builder::new()
-                .name("usenet-events".into())
-                .spawn(move || watch(events, &releases, &health, &engine, notify));
+            let watcher = Watcher {
+                releases: self.releases.clone(),
+                health: self.health.clone(),
+                engine: Arc::downgrade(&engine),
+                notify,
+                repairs: repairs.clone(),
+                auto_repair: self.auto_repair.clone(),
+            };
+            let watching = thread::Builder::new().name("usenet-events".into()).spawn(move || watcher.watch(events));
             if let Err(e) = watching {
                 log::warn!("no thread for the usenet engine's events: {e}");
             }
         }
-        *running = Some(Running { engine, config });
+        *running = Some(Running { engine, config, repairs });
         Ok(())
     }
 }

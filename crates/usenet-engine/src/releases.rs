@@ -174,6 +174,14 @@ impl Engine {
         }
     }
 
+    /// A kept release as it was imported, for work that reads only its posted files.
+    pub fn kept_release(&self, hash: ContentHash) -> Option<Added> {
+        match self.kept(hash)? {
+            Kept::Ready(added) => Some(*added),
+            Kept::Nzb(..) => None,
+        }
+    }
+
     /// Keeps a release's missing articles with it, so a replay pads them at once.
     pub fn keep_holes(&self, hash: ContentHash, holes: &[Run]) {
         if let Some(Err(e)) = self.releases.as_ref().map(|r| r.set_holes(hash, holes)) {

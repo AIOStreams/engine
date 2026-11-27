@@ -57,9 +57,13 @@ pub(super) fn describe(hash: ContentHash, held: &Held, health: Option<&Health>, 
         "dead": listing.dead,
         "unavailable": listing.unavailable,
         "damage": health.map(|h| damage(h, progress)),
-        "par2": listing.files.iter().any(|f| f.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".par2"))),
+        "par2": has_par2(listing),
         "files": files,
     })
+}
+
+pub(super) fn has_par2(listing: &Listing) -> bool {
+    listing.files.iter().any(|f| f.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".par2")))
 }
 
 pub(super) fn damage(h: &Health, progress: Option<(u32, u32)>) -> Value {
@@ -78,6 +82,7 @@ pub(super) fn damage(h: &Health, progress: Option<(u32, u32)>) -> Value {
             "done": r.progress.done,
             "total": r.progress.total,
             "running": r.result.is_none(),
+            "queued": r.queued,
             "rebuilt": r.result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.articles),
             "error": r.result.as_ref().and_then(|r| r.as_ref().err()),
         })),
