@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/engine", "crates/gf16", "crates/host", "crates/net", "crates/nntp-server", "crates/stream", "crates/torrent", "crates/torrent-engine", "crates/torrent-sim", "crates/usenet", "crates/usenet-engine", "crates/wireguard", "crates/yenc"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/AIOStreams/engine"
