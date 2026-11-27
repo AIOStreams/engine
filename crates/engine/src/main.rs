@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("engine: {e}");
+            eprintln!("aiostreams-engine: {e}");
             ExitCode::FAILURE
         }
     }
