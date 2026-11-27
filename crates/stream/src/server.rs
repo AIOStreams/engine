@@ -508,6 +508,7 @@ fn content_type(name: &str) -> &'static str {
         "flac" => "audio/flac",
         "srt" => "application/x-subrip",
         "ass" | "ssa" => "text/x-ssa",
+        "tar" => "application/x-tar",
         _ => "application/octet-stream",
     }
 }

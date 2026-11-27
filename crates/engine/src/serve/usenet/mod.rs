@@ -7,12 +7,12 @@ mod health;
 mod providers;
 mod repairs;
 
-use super::api::{Failure, json, param, parse};
+use super::api::{Failure, archive_params, decode, json, param, parse};
 use config::Config;
-use files::describe;
+use files::{describe, file_stream};
 use health::{Health, Notify, Repairing, Watcher};
 use repairs::Repairs;
-use super::streams::Streams;
+use super::streams::{Shared, Streams};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use stream::{Reply, Request};
-use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::usenet::fetch::ProviderConfig;
 use usenet_engine::usenet::census::Snapshot;
 use usenet_engine::usenet::holes::{Kind, Run, Runs, Verdict};
@@ -160,22 +159,11 @@ impl Usenet {
                 let hash = release_hash(hash)?;
                 let held = self.held(hash)?;
                 let key = (hash, decode(selector, false));
-                // Found before the streams are locked: finding a file may fetch its size.
-                let file = match self.streams.find(&key) {
-                    Some(_) => None,
-                    None => Some(held.file(&key.1)?),
-                };
-                let (window, fill) = self.stream_settings();
-                let shared = self.streams.get(key, || {
-                    let file = file.ok_or(Failure(409, "the stream just closed".into()))?;
-                    let mut stream = held.release.stream(file.name, file.layout, file.checks);
-                    stream.set_window(window);
-                    if fill && file.matroska {
-                        stream.fill_matroska();
-                    }
-                    Ok::<Box<dyn stream::Source>, Failure>(Box::new(stream))
-                })?;
-                Ok(Reply::Source(shared))
+                Ok(Reply::Source(file_stream(&self.streams, &held, key, self.stream_settings())?))
+            }
+            ("GET" | "HEAD", ["releases", hash, "archive"]) => {
+                let hash = release_hash(hash)?;
+                Ok(Reply::Source(Arc::new(self.archive(hash, query)?)))
             }
             // Rebuilds the release's lost articles from its PAR2 set, after any queued before.
             ("POST", ["releases", hash, "repair"]) => {
@@ -350,9 +338,4 @@ fn failure(e: Error) -> Failure {
 
 fn release_hash(text: &str) -> Result<ContentHash, Failure> {
     text.parse().map_err(|_| Failure::bad("bad release hash"))
-}
-
-/// `plus` reads `+` as a space, as a query does and a path doesn't.
-fn decode(text: &str, plus: bool) -> String {
-    String::from_utf8_lossy(&percent_decode(text, plus)).into_owned()
 }

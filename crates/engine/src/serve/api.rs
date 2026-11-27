@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Instant;
 use stream::{Handler, Reply, Request};
+use torrent_engine::torrent::url::percent_decode;
 
 /// The control API, for the process that started this one. Each engine starts with
 /// the first configuration pushed to it, under `/usenet` and `/torrent`.
@@ -110,6 +111,18 @@ pub(super) fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query
         .split('&')
         .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// `plus` reads `+` as a space, as a query does and a path doesn't.
+pub(super) fn decode(text: &str, plus: bool) -> String {
+    String::from_utf8_lossy(&percent_decode(text, plus)).into_owned()
+}
+
+/// What an archive is named and dated: `name` and `time` (epoch seconds) when given.
+pub(super) fn archive_params(query: &str, fallback: &str) -> (String, u64) {
+    let name = param(query, "name").map(|n| decode(n, true)).filter(|n| !n.is_empty());
+    let time = param(query, "time").and_then(|t| t.parse().ok()).unwrap_or(0);
+    (name.unwrap_or_else(|| fallback.to_string()), time)
 }
 
 pub(super) fn json(status: u16, value: &impl Serialize) -> Reply {

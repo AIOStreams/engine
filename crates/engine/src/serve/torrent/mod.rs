@@ -3,14 +3,15 @@
 
 mod config;
 
-use super::api::{Failure, json, param, parse};
-use super::streams::Streams;
+use super::api::{Failure, archive_params, json, param, parse};
+use super::streams::{Shared, Streams};
 use config::Config;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use stream::{Reply, Request};
+use stream::{Entry, Reply, Request, Tar};
 use torrent_engine::torrent::{self, FileChoice, InfoHash, Metainfo, Source, StreamOptions, TorrentStats};
 use torrent_engine::{Engine, Error};
 
@@ -21,7 +22,7 @@ const SCRAPE_WITHIN: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Torrents {
     running: Mutex<Option<Running>>,
-    pub streams: Streams<(InfoHash, usize)>,
+    pub streams: Arc<Streams<(InfoHash, usize)>>,
     metadata: Arc<Metadata>,
 }
 
@@ -199,16 +200,11 @@ impl Torrents {
             }
             ("GET" | "HEAD", ["torrents", hash, "files", index]) => {
                 let index = index.parse().map_err(|_| Failure::bad("bad file index"))?;
-                let hash = info_hash(hash)?;
                 let engine = self.engine()?;
-                Reply::Source(self.streams.get((hash, index), || {
-                    let options = StreamOptions {
-                        verified_only: false,
-                        ..StreamOptions::default()
-                    };
-                    let stream = engine.open(hash, FileChoice::Index(index), options)?;
-                    Ok::<Box<dyn stream::Source>, Error>(Box::new(stream))
-                })?)
+                Reply::Source(file_stream(&self.streams, &engine, info_hash(hash)?, index)?)
+            }
+            ("GET" | "HEAD", ["torrents", hash, "archive"]) => {
+                Reply::Source(Arc::new(self.archive(info_hash(hash)?, query)?))
             }
             ("GET", ["torrents", hash, "files", index, "stats"]) => {
                 let index = index.parse().map_err(|_| Failure::bad("bad file index"))?;
@@ -275,6 +271,38 @@ impl Torrents {
             down_rate: torrents.iter().map(|(_, s)| s.down_rate).sum::<f64>() as u64,
             up_rate: torrents.iter().map(|(_, s)| s.up_rate).sum::<f64>() as u64,
         })
+    }
+
+    /// Every file in a tar, under the torrent's folder when it has one.
+    fn archive(&self, hash: InfoHash, query: &str) -> Result<Tar, Failure> {
+        let engine = self.engine()?;
+        engine.stats(hash)?.ok_or(Failure(404, "torrent not added".into()))?;
+        let meta = self
+            .wait_for_metadata(hash, MAX_WAIT)?
+            .ok_or(Failure(504, "no peers sent the torrent's details in time".into()))?;
+        let (root, time) = archive_params(query, meta.name());
+        let entries = meta
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.is_padding())
+            .map(|(index, f)| {
+                let path = f.path().join("/");
+                let (streams, engine) = (self.streams.clone(), engine.clone());
+                Entry {
+                    path: match meta.is_single_file() {
+                        true => path,
+                        false => format!("{root}/{path}"),
+                    },
+                    length: f.length(),
+                    open: Box::new(move || {
+                        let shared = file_stream(&streams, &engine, hash, index).map_err(|e| io::Error::other(e.to_string()))?;
+                        Ok(shared as Arc<dyn stream::Source>)
+                    }),
+                }
+            })
+            .collect();
+        Ok(Tar::new(format!("{root}.tar"), time, entries))
     }
 
     /// The torrent's metadata once it arrives, or none after `wait`; the engine is
@@ -349,6 +377,22 @@ fn torrent(hash: InfoHash, meta: Option<&Metainfo>, stats: Option<TorrentStats>)
             }),
         }),
     }
+}
+
+fn file_stream(
+    streams: &Streams<(InfoHash, usize)>,
+    engine: &Engine,
+    hash: InfoHash,
+    index: usize,
+) -> Result<Arc<Shared>, Error> {
+    streams.get((hash, index), || {
+        let options = StreamOptions {
+            verified_only: false,
+            ..StreamOptions::default()
+        };
+        let stream = engine.open(hash, FileChoice::Index(index), options)?;
+        Ok::<Box<dyn stream::Source>, Error>(Box::new(stream))
+    })
 }
 
 fn info_hash(text: &str) -> Result<InfoHash, Failure> {
