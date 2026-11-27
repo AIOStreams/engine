@@ -12,9 +12,9 @@ use std::time::Duration;
 use torrent_engine::torrent::{Config, Profile, Source};
 use torrent_engine::{Engine, Options, load_blocklist};
 
-pub const USAGE: &str = "       engine torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
-       engine torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
-       engine torrent scrape <info hash | magnet>... [--source S]...";
+pub const USAGE: &str = "       aiostreams-engine torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
+       aiostreams-engine torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
+       aiostreams-engine torrent scrape <info hash | magnet>... [--source S]...";
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args.first().map(String::as_str) {

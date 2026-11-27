@@ -10,18 +10,18 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # Linux builds link the oldest glibc the runners offer, so they run on older distros too.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15 }
+          - { target: x86_64-unknown-linux-gnu, asset: linux-amd64, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, asset: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, asset: windows-amd64, os: windows-2022 }
+          - { target: aarch64-apple-darwin, asset: macos-arm64, os: macos-15 }
+          - { target: x86_64-apple-darwin, asset: macos-amd64, os: macos-15 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -39,13 +39,13 @@ jobs:
           mkdir dist
           dir=target/${{ matrix.target }}/release
           if [[ "${{ matrix.target }}" == *windows* ]]; then
-            7z a "dist/engine-${{ matrix.target }}.zip" "./$dir/engine.exe"
+            7z a "dist/aiostreams-engine-${{ matrix.asset }}.zip" "./$dir/aiostreams-engine.exe"
           else
-            tar -czf "dist/engine-${{ matrix.target }}.tar.gz" -C "$dir" engine
+            tar -czf "dist/aiostreams-engine-${{ matrix.asset }}.tar.gz" -C "$dir" aiostreams-engine
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: engine-${{ matrix.target }}
+          name: aiostreams-engine-${{ matrix.asset }}
           path: dist/*
 
   release:
@@ -59,7 +59,7 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum engine-* > SHA256SUMS
+        run: sha256sum aiostreams-engine-* > SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

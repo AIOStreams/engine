@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use usenet_engine::Options;
 use usenet_engine::usenet::fetch::ProviderConfig;
 
-pub const USAGE: &str = "       engine usenet fetch <file.nzb> --provider PREFIX... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1] [--zeros]
-       engine usenet import <file.nzb> --provider PREFIX... [--password P] [--layout]
-       engine usenet stream <file.nzb> --provider PREFIX... [--password P] [--name PART] [--window N] [--listen ADDR]
+pub const USAGE: &str = "       aiostreams-engine usenet fetch <file.nzb> --provider PREFIX... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1] [--zeros]
+       aiostreams-engine usenet import <file.nzb> --provider PREFIX... [--password P] [--layout]
+       aiostreams-engine usenet stream <file.nzb> --provider PREFIX... [--password P] [--name PART] [--window N] [--listen ADDR]
          PREFIX names environment variables: PREFIX_HOST, _PORT, _TLS, _USER, _PASS, _CONNS,
          _BACKUP, _SKIP_VERIFY and _PIPELINE";
 
