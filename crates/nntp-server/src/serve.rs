@@ -19,6 +19,8 @@ const CHUNK: usize = 64 << 10;
 struct Server {
     store: Store,
     upstream: Option<Upstream>,
+    /// A recording holds the bodies its clients read but not the STATs they will ask.
+    presume_present: bool,
     faults: Faults,
     tls: Option<Arc<ServerConfig>>,
     login: Option<(String, String)>,
@@ -55,6 +57,7 @@ pub fn start(args: &Args) -> Result<SocketAddr, String> {
             .get("upstream-env")
             .map(Upstream::from_env)
             .transpose()?,
+        presume_present: args.has("presume-present"),
         faults: Faults::from_args(args)?,
         tls: args.has("tls").then(tls::server_config).transpose()?,
         login,
@@ -271,6 +274,7 @@ impl Server {
         }
         match (self.store.get(id)?, &self.upstream) {
             (Lookup::Body(_), _) => Ok(true),
+            (Lookup::Unknown, _) if self.presume_present => Ok(true),
             (Lookup::Missing | Lookup::Unknown, Some(upstream)) => upstream.stat(id),
             (Lookup::Missing, None) => Ok(self.faults.stat_lies),
             (Lookup::Unknown, None) => Ok(false),

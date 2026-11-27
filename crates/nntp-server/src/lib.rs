@@ -24,6 +24,7 @@ pub const USAGE: &str = "usage:
       [--stall <fraction> --stall-ms <ms>] [--drop <fraction>]
       [--upstream-env <PREFIX>]   record misses from the provider in PREFIX_HOST, _PORT,
                                   _TLS, _USER, _PASS and _CONNS
+      [--presume-present]         answer STAT for articles the store doesn't hold with 223
   nntp-server post <file>... --store <dir> --nzb <out.nzb> [--part <size>] [--group <name>]
   nntp-server probe --upstream-env <PREFIX> --nzb <file.nzb> [--conns 20] [--seconds 20]";
 
@@ -35,7 +36,7 @@ pub struct Args {
 
 impl Args {
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Args, String> {
-        const BARE: [&str; 4] = ["--tls", "--stat-lies", "--help", "--quiet"];
+        const BARE: [&str; 5] = ["--tls", "--stat-lies", "--presume-present", "--help", "--quiet"];
         let mut flags = Vec::new();
         let mut files = Vec::new();
         let mut it = args.iter().map(AsRef::as_ref);
