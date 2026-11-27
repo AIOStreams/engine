@@ -16,6 +16,11 @@ pub trait Source: Send + Sync {
     /// A cursor for one consumer, such as one request.
     fn open(&self) -> io::Result<Box<dyn Reader>>;
 
+    /// A cursor for background work: it fetches only what it reads, behind other readers.
+    fn open_background(&self) -> io::Result<Box<dyn Reader>> {
+        self.open()
+    }
+
     fn stats(&self) -> Option<Stats> {
         None
     }

@@ -31,6 +31,17 @@ pub(crate) struct Reader {
     pub id: ReaderId,
     pub pos: u64,
     pub last: Time,
+    /// Gets the piece it reads after every player's, and steers nothing else.
+    pub background: bool,
+}
+
+/// Who has opened a stream so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opened {
+    Nobody,
+    /// Only background readers, so it fetches nothing they don't read.
+    Background,
+    Players,
 }
 
 pub(crate) struct Stream {
@@ -42,6 +53,7 @@ pub(crate) struct Stream {
     pub asked: bool,
     pub opts: StreamOptions,
     pub readers: Vec<Reader>,
+    pub opened: Opened,
     /// Where the latest read was, for when no reader is open.
     pub cursor: u64,
     pub last_read: Time,
@@ -80,6 +92,7 @@ impl Stream {
             asked: false,
             opts,
             readers: Vec::new(),
+            opened: Opened::Nobody,
             cursor: 0,
             last_read: now,
             delivered: 0,
@@ -110,9 +123,9 @@ impl Stream {
             .max(self.urgent_bytes())
     }
 
-    /// Reader positions, the most recent first; the cursor when none is open.
+    /// Player positions, the most recent first; the cursor when none is open.
     pub fn positions(&self) -> Vec<u64> {
-        let mut readers: Vec<&Reader> = self.readers.iter().collect();
+        let mut readers: Vec<&Reader> = self.readers.iter().filter(|r| !r.background).collect();
         readers.sort_by_key(|r| std::cmp::Reverse(r.last));
         let mut out: Vec<u64> = readers.iter().map(|r| r.pos).collect();
         if out.is_empty() {
@@ -134,11 +147,11 @@ impl Stream {
     }
 }
 
-/// The pieces streams want, most pressing first: the newest reader's next seconds,
-/// the file's end until fetched once, other readers' next seconds, then read-ahead.
-/// `needs` is asked with the torrent bytes of the piece a zone covers. Read-ahead takes
-/// up to 60% of `memory`, and no more whole pieces from the playhead's than fit in it
-/// beside the head and tail kept.
+/// The pieces streams want, most pressing first: the newest player's next seconds,
+/// the file's end until fetched once, other players' next seconds, read-ahead, then the
+/// pieces background readers are at. `needs` is asked with the torrent bytes of the piece
+/// a zone covers. Read-ahead takes up to 60% of `memory`, and no more whole pieces from
+/// the playhead's than fit in it beside the head and tail kept.
 pub(crate) fn wanted(
     streams: &[&Stream],
     meta: &Metainfo,
@@ -173,6 +186,9 @@ pub(crate) fn wanted(
     let mut ahead = Vec::new();
     for s in streams {
         let Some(f) = s.file else { continue };
+        if s.opened == Opened::Background {
+            continue;
+        }
         let urgent = s.urgent_bytes();
         let rate = s.bitrate();
         for (i, pos) in s.positions().into_iter().enumerate() {
@@ -195,6 +211,13 @@ pub(crate) fn wanted(
     }
     for (range, from, rate) in ahead {
         push(range, from, rate, false, false);
+    }
+    for s in streams {
+        let Some(f) = s.file else { continue };
+        for r in s.readers.iter().filter(|r| r.background && r.pos < f.length) {
+            let at = f.offset + r.pos;
+            push((at, at + 1), at, s.bitrate(), false, false);
+        }
     }
     out
 }
@@ -256,11 +279,13 @@ mod tests {
             id: ReaderId(1),
             pos: 0,
             last: Time::from_millis(1),
+            background: false,
         });
         s.readers.push(Reader {
             id: ReaderId(2),
             pos: 100 << 20,
             last: Time::from_millis(2),
+            background: false,
         });
         let w = wanted(&[&s], &meta, |p, _, _| p != 102, 14 << 20);
         let urgent: Vec<u32> = w.iter().filter(|w| w.urgent).map(|w| w.piece).collect();

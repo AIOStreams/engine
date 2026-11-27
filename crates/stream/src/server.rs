@@ -417,7 +417,10 @@ fn send(
     if let Some(progress) = progress {
         progress.start.store(start, Ordering::Relaxed);
     }
-    let mut reader = source.open()?;
+    let mut reader = match request.header("priority").is_some_and(background) {
+        true => source.open_background()?,
+        false => source.open()?,
+    };
     reader.bound(end + 1);
     let mut offset = start;
     while offset <= end {
@@ -438,6 +441,13 @@ fn send(
         offset += sent as u64;
     }
     Ok(keep)
+}
+
+/// RFC 9218's lowest urgency, `u=7`, which it reserves for background work.
+fn background(priority: &str) -> bool {
+    priority
+        .split(',')
+        .any(|item| item.trim().strip_prefix("u=").is_some_and(|u| u.trim() == "7"))
 }
 
 fn status(

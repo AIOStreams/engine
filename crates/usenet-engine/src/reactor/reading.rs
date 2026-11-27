@@ -19,6 +19,7 @@ pub(super) struct Open {
     pub(super) target: u64,
     pub(super) reader: Reader,
     pub(super) waiting: Option<Waiting>,
+    pub(super) background: bool,
 }
 
 pub(super) struct Waiting {
@@ -64,7 +65,11 @@ impl Reactor {
                 }
             }
             for part in open.reader.poll_fetch() {
-                let request = request(release, part);
+                let mut request = request(release, part);
+                // Not Idle, which never dials: the connections may have closed by then.
+                if open.background {
+                    request.priority = Priority::Low;
+                }
                 // Known missing: padded without asking the providers again, unless rebuilt.
                 if let Some(damage) = self.targets.get_mut(&open.target)
                     && damage.known(part.file, part.segment)

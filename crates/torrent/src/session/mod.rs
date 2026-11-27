@@ -578,11 +578,19 @@ impl Session {
     }
 
     pub fn reader(&mut self, stream: StreamId, now: Time) -> Result<ReaderId, Error> {
+        self.open_reader(stream, false, now)
+    }
+
+    pub fn background_reader(&mut self, stream: StreamId, now: Time) -> Result<ReaderId, Error> {
+        self.open_reader(stream, true, now)
+    }
+
+    fn open_reader(&mut self, stream: StreamId, background: bool, now: Time) -> Result<ReaderId, Error> {
         let hash = self.streams.get(&stream).ok_or(Error::UnknownStream)?;
         let id = ReaderId(self.out.id());
         self.readers.insert(id, stream);
         if let Some(t) = self.torrents.get_mut(hash) {
-            t.add_reader(stream, id, now);
+            t.add_reader(stream, id, background, now);
         }
         Ok(id)
     }

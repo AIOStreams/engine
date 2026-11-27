@@ -53,9 +53,15 @@ impl Stream {
     /// A consumer of the stream, such as one HTTP request.
     pub fn reader(&self) -> Result<Reader, Error> {
         let stream = self.id;
-        let id = self
-            .shared
-            .call(move |session, now| session.reader(stream, now))??;
+        self.open_reader(self.shared.call(move |session, now| session.reader(stream, now))??)
+    }
+
+    pub fn background_reader(&self) -> Result<Reader, Error> {
+        let stream = self.id;
+        self.open_reader(self.shared.call(move |session, now| session.background_reader(stream, now))??)
+    }
+
+    fn open_reader(&self, id: ReaderId) -> Result<Reader, Error> {
         Ok(Reader {
             shared: self.shared.clone(),
             id,

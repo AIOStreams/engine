@@ -109,17 +109,8 @@ impl Stream {
     pub fn size(&self) -> u64 {
         self.layout.size()
     }
-}
 
-impl stream::Source for Stream {
-    fn info(&self, _: Duration) -> io::Result<FileInfo> {
-        Ok(FileInfo {
-            name: self.name.clone(),
-            length: self.layout.size(),
-        })
-    }
-
-    fn open(&self) -> io::Result<Box<dyn stream::Reader>> {
+    fn reader(&self, background: bool) -> io::Result<Box<dyn stream::Reader>> {
         let shared = &self.release.shared;
         let id = shared.tickets.fetch_add(1, Ordering::Relaxed);
         let opened = shared.send(Command::OpenReader {
@@ -129,6 +120,7 @@ impl stream::Source for Stream {
             layout: self.layout.clone(),
             checks: self.checks.clone(),
             window: self.window,
+            background,
         });
         if !opened {
             return Err(io::Error::other(crate::Error::Stopped));
@@ -144,6 +136,23 @@ impl stream::Source for Stream {
                 output: 0,
             }),
         }))
+    }
+}
+
+impl stream::Source for Stream {
+    fn info(&self, _: Duration) -> io::Result<FileInfo> {
+        Ok(FileInfo {
+            name: self.name.clone(),
+            length: self.layout.size(),
+        })
+    }
+
+    fn open(&self) -> io::Result<Box<dyn stream::Reader>> {
+        self.reader(false)
+    }
+
+    fn open_background(&self) -> io::Result<Box<dyn stream::Reader>> {
+        self.reader(true)
     }
 }
 

@@ -89,16 +89,25 @@ impl Source for Shared {
     }
 
     fn open(&self) -> io::Result<Box<dyn Reader>> {
-        let reader = self.stream.open()?;
-        self.activity.readers.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(Counted {
-            reader,
-            activity: self.activity.clone(),
-        }))
+        Ok(self.counted(self.stream.open()?))
+    }
+
+    fn open_background(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(self.counted(self.stream.open_background()?))
     }
 
     fn stats(&self) -> Option<Stats> {
         self.stream.stats()
+    }
+}
+
+impl Shared {
+    fn counted(&self, reader: Box<dyn Reader>) -> Box<dyn Reader> {
+        self.activity.readers.fetch_add(1, Ordering::SeqCst);
+        Box::new(Counted {
+            reader,
+            activity: self.activity.clone(),
+        })
     }
 }
 

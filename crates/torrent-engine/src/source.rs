@@ -20,6 +20,10 @@ impl Source for Stream {
         Ok(Box::new(self.reader().map_err(io::Error::other)?))
     }
 
+    fn open_background(&self) -> io::Result<Box<dyn stream::Reader>> {
+        Ok(Box::new(self.background_reader().map_err(io::Error::other)?))
+    }
+
     fn stats(&self) -> Option<Stats> {
         Stream::stats(self).ok().flatten()
     }

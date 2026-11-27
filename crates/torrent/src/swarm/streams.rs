@@ -1,6 +1,6 @@
 //! Streams and their readers: choosing files, reads, waits and readiness.
 
-use super::demand::{FileSpan, Reader, Stream, StreamOptions};
+use super::demand::{FileSpan, Opened, Reader, Stream, StreamOptions};
 use super::{Torrent, schedule, wait};
 use crate::action::{Candidate, Event, Failure, Read};
 use crate::ctx::Ctx;
@@ -144,14 +144,23 @@ impl Torrent {
         }
     }
 
-    pub fn add_reader(&mut self, stream: StreamId, reader: ReaderId, now: Time) {
+    pub fn add_reader(&mut self, stream: StreamId, reader: ReaderId, background: bool, now: Time) {
         if let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) {
             let pos = s.cursor;
             s.readers.push(Reader {
                 id: reader,
                 pos,
                 last: now,
+                background,
             });
+            let opened = match (s.opened, background) {
+                (Opened::Nobody | Opened::Background, true) => Opened::Background,
+                _ => Opened::Players,
+            };
+            if opened != s.opened {
+                s.opened = opened;
+                self.wants_dirty = true;
+            }
         }
     }
 
@@ -190,18 +199,22 @@ impl Torrent {
             return Read::End;
         }
         let at = f.offset + offset;
+        let mut background = false;
         if let Some(r) = s.readers.iter_mut().find(|r| r.id == reader) {
             if meta.piece_at(f.offset + r.pos) != meta.piece_at(at) {
                 self.wants_dirty = true;
             }
             r.pos = offset;
             r.last = ctx.now;
+            background = r.background;
         }
-        if meta.piece_at(f.offset + s.cursor) != meta.piece_at(at) {
-            self.wants_dirty = true;
+        if !background {
+            if meta.piece_at(f.offset + s.cursor) != meta.piece_at(at) {
+                self.wants_dirty = true;
+            }
+            s.cursor = offset;
+            s.last_read = ctx.now;
         }
-        s.cursor = offset;
-        s.last_read = ctx.now;
         let end = at + (f.length - offset).min(max as u64);
         let early = !s.opts.verified_only;
         let mut chunks = Vec::new();

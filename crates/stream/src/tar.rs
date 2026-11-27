@@ -63,6 +63,16 @@ impl Tar {
             length: start + 2 * BLOCK,
         }
     }
+
+    fn reader(&self, background: bool) -> TarReader {
+        TarReader {
+            parts: self.parts.clone(),
+            length: self.length,
+            end: self.length,
+            background,
+            current: None,
+        }
+    }
 }
 
 impl Source for Tar {
@@ -74,12 +84,11 @@ impl Source for Tar {
     }
 
     fn open(&self) -> io::Result<Box<dyn Reader>> {
-        Ok(Box::new(TarReader {
-            parts: self.parts.clone(),
-            length: self.length,
-            end: self.length,
-            current: None,
-        }))
+        Ok(Box::new(self.reader(false)))
+    }
+
+    fn open_background(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(self.reader(true)))
     }
 }
 
@@ -87,6 +96,7 @@ struct TarReader {
     parts: Arc<[Part]>,
     length: u64,
     end: u64,
+    background: bool,
     current: Option<(usize, Box<dyn Reader>)>,
 }
 
@@ -95,7 +105,11 @@ impl TarReader {
         if self.current.as_ref().is_none_or(|(i, _)| *i != index) {
             self.current = None;
             let part = &self.parts[index];
-            let mut reader = (part.open)()?.open()?;
+            let source = (part.open)()?;
+            let mut reader = match self.background {
+                true => source.open_background()?,
+                false => source.open()?,
+            };
             reader.bound(self.end.saturating_sub(part.data()).min(part.length));
             self.current = Some((index, reader));
         }

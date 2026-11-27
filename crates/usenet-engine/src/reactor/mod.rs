@@ -61,7 +61,7 @@ pub(crate) enum Command {
     Release { id: u64, release: Box<Release> },
     DropRelease(u64),
     /// A reader of `target`, one file of a release, which its readers share damage for.
-    OpenReader { id: u64, release: u64, target: u64, layout: Layout, checks: Vec<Check>, window: u32 },
+    OpenReader { id: u64, release: u64, target: u64, layout: Layout, checks: Vec<Check>, window: u32, background: bool },
     DropTarget(u64),
     Bound { reader: u64, end: u64 },
     Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Answer> },
@@ -276,14 +276,16 @@ impl Reactor {
                 Ok(Command::DropRelease(id)) => {
                     self.releases.remove(&id);
                 }
-                Ok(Command::OpenReader { id, release, target, layout, checks, window }) => {
+                Ok(Command::OpenReader { id, release, target, layout, checks, window, background }) => {
                     if let Some(r) = self.releases.get(&release) {
                         self.targets.entry(target).or_insert_with(|| Damage::new(layout.size(), &r.holes));
+                        let window = if background { 1 } else { window };
                         let open = Open {
                             release,
                             target,
                             reader: Reader::new(r, layout, checks, window),
                             waiting: None,
+                            background,
                         };
                         self.readers.insert(id, open);
                         self.share();
