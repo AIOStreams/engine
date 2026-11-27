@@ -259,6 +259,10 @@ impl Usenet {
             return Ok((hash, held.touch()));
         }
         let added = engine.add(nzb, body, password.as_deref(), self.discs()).map_err(failure)?;
+        match added.kept {
+            true => log::debug!("release {hash} read back from disk"),
+            false => log::info!("release {hash} imported in {} ms", added.took.as_millis()),
+        }
         Ok((hash, self.hold(&engine, added)?))
     }
 

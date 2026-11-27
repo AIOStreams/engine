@@ -76,6 +76,7 @@ impl Worker {
                 self.finish(hash, Err("the release isn't kept".into()), &[]);
                 continue;
             };
+            log::info!("release {hash}: repairing {} missing articles", holes.iter().map(|r| r.count as u64).sum::<u64>());
             // What was just found may not be kept with the release yet.
             added.release.holes = holes;
             let report = |progress: Progress| {

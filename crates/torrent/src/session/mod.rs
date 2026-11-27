@@ -788,6 +788,9 @@ impl Session {
             .map(|(h, _)| *h)
             .collect();
         for &hash in &idle {
+            if let Some(totals) = self.torrents.get(&hash).and_then(|t| t.totals(now).filter(|_| !t.is_filling())) {
+                log::info!("{hash}: done seeding, {} sent for {} received", totals.uploaded, totals.downloaded);
+            }
             self.park(hash, now);
         }
         if !idle.is_empty() {

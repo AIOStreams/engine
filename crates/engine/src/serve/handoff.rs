@@ -160,6 +160,8 @@ impl Handoff {
                         Ok(Err(e)) => log::debug!("handed stream ended: {e}"),
                         Err(_) => log::warn!("a handed stream failed: {}", handed.path),
                     }
+                    let (start, bytes) = (progress.start.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed));
+                    log::debug!("{} {}: {bytes} bytes from {start}", handed.method, handed.path);
                     handoff.closed(&name, handed.id, &progress, key);
                 });
                 if let Err(e) = spawned {

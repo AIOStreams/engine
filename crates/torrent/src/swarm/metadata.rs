@@ -154,6 +154,7 @@ impl Torrent {
     pub(super) fn on_info(&mut self, info: Vec<u8>, ctx: &mut Ctx) {
         match Metainfo::from_info(&info) {
             Ok(meta) if meta.matches(self.hash) => {
+                log::info!("{}: metadata from peers, {} files", self.hash, meta.files().len());
                 self.set_meta(Arc::new(meta.known_as(self.hash)), ctx)
             }
             _ => {

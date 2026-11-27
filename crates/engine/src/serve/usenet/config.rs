@@ -208,6 +208,7 @@ impl Usenet {
                 log::warn!("no thread for the usenet engine's events: {e}");
             }
         }
+        log::info!("usenet engine started with {} providers", config.providers.len());
         *running = Some(Running { engine, config, repairs });
         Ok(())
     }

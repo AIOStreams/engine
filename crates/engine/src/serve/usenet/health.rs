@@ -145,6 +145,14 @@ impl Watcher {
             for r in &found {
                 h.missing.add(r.file, r.start, r.count);
             }
+            if (h.verdict, h.suspect()) != (before.0, before.3) {
+                match h.verdict {
+                    Some(Verdict::Failed) => log::warn!("release {release} unplayable: {}", h.why.unwrap_or("damaged")),
+                    Some(Verdict::Degraded) => log::info!("release {release} damaged: {} articles missing", h.missing.total()),
+                    _ if h.suspect() => log::warn!("release {release} suspect: runs of all-zero articles"),
+                    _ => log::debug!("release {release} clean"),
+                }
+            }
             let runs = (h.missing.total() != total).then(|| h.missing.runs().to_vec());
             let repair = !found.is_empty()
                 && self.auto_repair.load(Ordering::Relaxed)

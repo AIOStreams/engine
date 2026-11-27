@@ -62,6 +62,7 @@ impl Disk {
             writes: writes.clone(),
             made: [false; 256],
             direct: cfg!(any(target_os = "linux", target_os = "android")),
+            failing: false,
         };
         let held = worker.scan();
         let thread = thread::Builder::new()
@@ -117,6 +118,8 @@ struct Worker {
     made: [bool; 256],
     /// Writes bypass the page cache, until the filesystem refuses.
     direct: bool,
+    /// The last write failed, so the next failures aren't warned of each time.
+    failing: bool,
 }
 
 impl Worker {
@@ -137,8 +140,17 @@ impl Worker {
                     }
                 }
                 Job::Store { key, id, article } => {
-                    if let Err(e) = self.store(key, &id, &article) {
-                        log::warn!("article not cached: {e}");
+                    match self.store(key, &id, &article) {
+                        Err(e) if !self.failing => {
+                            log::warn!("articles not cached: {e}");
+                            self.failing = true;
+                        }
+                        Err(e) => log::debug!("article not cached: {e}"),
+                        Ok(()) if self.failing => {
+                            log::info!("articles cached again");
+                            self.failing = false;
+                        }
+                        Ok(()) => {}
                     }
                     self.writes.fetch_sub(1, Ordering::Relaxed);
                 }

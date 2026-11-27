@@ -82,6 +82,8 @@ pub struct Provider {
     failures: u32,
     auth: Auth,
     signed_in_before: bool,
+    /// Rested after failures in a row; the next transfer says it works again.
+    rested: bool,
     dial_after: Time,
     service_ms: f64,
     miss_rate: f64,
@@ -114,6 +116,7 @@ impl Provider {
             failures: 0,
             auth: Auth::Fine,
             signed_in_before: false,
+            rested: false,
             dial_after: Time::ZERO,
             service_ms: 0.0,
             miss_rate: 0.0,
@@ -300,6 +303,9 @@ impl Provider {
     }
 
     pub fn signed_in(&mut self) {
+        if self.auth != Auth::Fine {
+            log::info!("{}: signed in again", self.config.id);
+        }
         self.signed_in_before = true;
         self.auth = Auth::Fine;
         self.failures = 0;
@@ -354,6 +360,7 @@ impl Provider {
         }
         if now >= self.tripped_until {
             log::warn!("{}: {} failures in a row, resting {cooldown:?}: {why}", self.config.id, self.failures);
+            self.rested = true;
         }
         self.tripped_until = now + cooldown;
         true
@@ -364,6 +371,10 @@ impl Provider {
     }
 
     pub fn transfer_ok(&mut self, bytes: u64, took: Duration) {
+        if self.rested {
+            self.rested = false;
+            log::info!("{}: working again", self.config.id);
+        }
         self.failures = 0;
         let ms = took.as_secs_f64() * 1000.0;
         self.service_ms = if self.service_ms == 0.0 { ms } else { self.service_ms * 0.8 + ms * 0.2 };

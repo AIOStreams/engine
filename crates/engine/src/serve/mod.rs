@@ -46,6 +46,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         api.usenet.notify_with(Arc::new(move |message| parent.send(&message)));
     }
     println!("listening {}", server.addr());
+    log::info!("version {} listening on {}", env!("CARGO_PKG_VERSION"), server.addr());
 
     let parent_gone = Arc::new(AtomicBool::new(false));
     thread::Builder::new().name("engine-stdin".into()).spawn({

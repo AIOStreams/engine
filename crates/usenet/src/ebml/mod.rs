@@ -284,7 +284,7 @@ impl Fill {
                 self.fall_back("a gap too short for a Void", out);
                 return;
             };
-            log::info!("hole at {} rewritten as a {span}-byte Void in master {id:x}", self.cursor);
+            log::debug!("hole at {} rewritten as a {span}-byte Void in master {id:x}", self.cursor);
             self.payload_left = span - header.len() as u64;
             self.header = header;
             self.header_at = 0;
@@ -377,7 +377,7 @@ impl Fill {
             return;
         };
         plan.voids.entry(pending.start).or_insert(found);
-        log::info!("hole at {} rewritten as a {span}-byte Void to the Cluster at {found}", pending.start);
+        log::debug!("hole at {} rewritten as a {span}-byte Void to the Cluster at {found}", pending.start);
         self.emit(&header, out);
         let mut skip = header.len() as u64;
         for part in &pending.parts {

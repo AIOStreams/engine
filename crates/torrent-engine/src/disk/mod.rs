@@ -7,7 +7,7 @@ use cache::Cache;
 use kept::Kept;
 use layout::Layout;
 use mio::Waker;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -85,6 +85,7 @@ impl Disk {
                     cache: cache.map(|(dir, budget)| Cache::scan(dir, budget)),
                     kept: HashMap::new(),
                     records,
+                    failing: HashSet::new(),
                 };
                 stores.run(&rx, &done, &waker, &size)
             })?;
@@ -131,6 +132,8 @@ struct Stores {
     cache: Option<Cache>,
     kept: HashMap<InfoHash, Kept>,
     records: PathBuf,
+    /// Kept torrents whose last write failed, so the next failures aren't warned of each time.
+    failing: HashSet<InfoHash>,
 }
 
 impl Stores {
@@ -231,6 +234,7 @@ impl Stores {
 
     /// Runs before the session's close of the same torrent, which then finds nothing open.
     fn delete(&mut self, torrent: InfoHash, kept: Option<Layout>) {
+        self.failing.remove(&torrent);
         if let Some(store) = self.kept.remove(&torrent) {
             store.delete();
         } else if let Some(layout) = kept {
@@ -244,10 +248,21 @@ impl Stores {
 
     fn write(&mut self, torrent: InfoHash, piece: u32, data: &[u8]) -> bool {
         match self.kept.get_mut(&torrent) {
-            Some(kept) => kept
-                .write(piece, data)
-                .inspect_err(|e| log::warn!("could not write piece {piece} of {torrent}: {e}"))
-                .is_ok(),
+            Some(kept) => match kept.write(piece, data) {
+                Ok(()) => {
+                    if self.failing.remove(&torrent) {
+                        log::info!("{torrent}: writing its files again");
+                    }
+                    true
+                }
+                Err(e) => {
+                    match self.failing.insert(torrent) {
+                        true => log::warn!("{torrent}: could not write piece {piece}: {e}"),
+                        false => log::debug!("{torrent}: could not write piece {piece}: {e}"),
+                    }
+                    false
+                }
+            },
             None => self
                 .cache
                 .as_mut()

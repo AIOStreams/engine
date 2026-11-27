@@ -67,6 +67,12 @@ impl Api {
                     },
                 ))
             }
+            ("PUT", ["log"]) => {
+                let name = param(query, "level").unwrap_or_default();
+                let level = crate::logger::level(name).ok_or_else(|| Failure::bad("level is error, warn, info, debug or trace"))?;
+                log::set_max_level(level);
+                Ok(json(200, &BTreeMap::from([("level", name)])))
+            }
             (_, ["usenet", rest @ ..]) => self.usenet.route(request, rest, query),
             (_, ["torrent", rest @ ..]) => self.torrents.route(request, rest, query),
             _ => Err(Failure(404, "no such endpoint".into())),
@@ -77,7 +83,13 @@ impl Api {
 impl Api {
     /// Answers a request that needs no token, such as one handed over with its socket.
     pub fn answer(&self, request: &Request) -> Reply {
-        self.route(request).unwrap_or_else(|failure| failure.reply())
+        self.route(request).unwrap_or_else(|failure| {
+            if failure.0 >= 500 {
+                let path = request.path.split_once('?').map_or(request.path.as_str(), |(p, _)| p);
+                log::warn!("{} {path} failed: {}", request.method, failure.1);
+            }
+            failure.reply()
+        })
     }
 }
 

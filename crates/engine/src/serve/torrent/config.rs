@@ -86,6 +86,10 @@ impl Torrents {
             stop(before.engine);
         }
         let engine = Arc::new(config.start(blocklist)?);
+        match config.listen {
+            Some(port) => log::info!("torrent engine started, peers connect on port {port}"),
+            None => log::info!("torrent engine started"),
+        }
         self.watch(&engine);
         *running = Some(Running { engine, config });
         Ok(true)
