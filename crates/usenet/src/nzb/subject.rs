@@ -75,6 +75,16 @@ pub fn filename(subject: &str) -> Option<String> {
         .map(|m| m[1].trim_matches(is_js_space).to_string())
 }
 
+static YENC_SIZE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\byenc\s+(?:[(\[]\s*[0-9]+\s*/\s*[0-9]+\s*[)\]]\s*)?([0-9]{4,})\b").unwrap()
+});
+
+/// The file's size, as uploaders put it after the yEnc marker: `yEnc 74688367 (1/105)` or
+/// `yEnc (1/120) 74688367`.
+pub fn size(subject: &str) -> Option<u64> {
+    YENC_SIZE.captures(subject)?.get(1)?.as_str().parse().ok()
+}
+
 /// The `n` of the first `(n/m)` or `[n/m]` counter.
 pub fn part_number(subject: &str) -> Option<i64> {
     let digits = COUNTER.captures(subject)?.get(1)?.as_str();

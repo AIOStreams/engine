@@ -33,6 +33,8 @@ pub struct Listing {
 pub struct Listed {
     pub index: u32,
     pub name: Option<String>,
+    /// The file's own when `exact`; else its subject's or the NZB's estimate, which a
+    /// stream replaces on opening.
     pub size: u64,
     pub exact: bool,
     pub kind: FileType,
@@ -212,7 +214,10 @@ impl Import {
                 Listed {
                     index: i,
                     name: self.names[i as usize].clone(),
-                    size: posted.size().unwrap_or(self.nzb.files[i as usize].encoded_size),
+                    size: posted
+                        .size()
+                        .or_else(|| self.nzb.files[i as usize].declared_size())
+                        .unwrap_or(self.nzb.files[i as usize].encoded_size),
                     exact: posted.size().is_some(),
                     error: missing.then_some(Cow::Borrowed("article_not_found")),
                     kind,

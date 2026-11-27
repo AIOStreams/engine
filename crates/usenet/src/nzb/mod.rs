@@ -173,6 +173,14 @@ pub struct File {
     pub encoded_size: u64,
 }
 
+impl File {
+    /// The size its subject gives, when that fits the articles: yEnc and its headers make
+    /// them a few percent larger than the file, never smaller.
+    pub fn declared_size(&self) -> Option<u64> {
+        subject::size(&self.subject).filter(|&size| size <= self.encoded_size && size >= self.encoded_size / 10 * 9)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment<'a> {
     /// Without the angle brackets.
