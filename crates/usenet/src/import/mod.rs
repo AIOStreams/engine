@@ -297,9 +297,10 @@ impl Import {
             Want::All(file) => (file, (0..self.store.files[file as usize].segments).map(|s| (s, Keep::All)).collect()),
             Want::Bytes(need) => {
                 let posted = &self.store.files[need.file as usize];
+                let declared_first = self.nzb.segments_of(&self.nzb.files[need.file as usize]).next().map_or(0, |s| s.bytes as u64);
                 let first = posted.segment_at(need.start);
                 let last = posted.segment_at(need.start + need.len.max(1) - 1).max(first);
-                (need.file, (first..=last).map(|s| (s, window(posted, s, need))).collect())
+                (need.file, (first..=last).map(|s| (s, window(posted, s, need, declared_first))).collect())
             }
         };
         for (segment, keep) in wants {
@@ -325,9 +326,15 @@ impl Import {
 
 /// What of article `segment` holds the bytes `need` asks for, widened to whole windows
 /// with one more past them, as parsers read on from where they start: all of it when
-/// that is most of it, or when its place in the file isn't known.
-fn window(posted: &Posted, segment: u32, need: Need) -> Keep {
-    let Some((from, to)) = posted.range_of(segment) else { return Keep::All };
+/// that is most of it, or when its place in the file isn't known. A first article starts
+/// at the file's first byte, so before its length is known it is placed within the size
+/// its NZB entry declares, which yEnc only adds to.
+fn window(posted: &Posted, segment: u32, need: Need, declared_first: u64) -> Keep {
+    let (from, to) = match posted.range_of(segment) {
+        Some(range) => range,
+        None if segment == 0 && declared_first > 0 => (0, declared_first),
+        None => return Keep::All,
+    };
     let (start, end) = (need.start.max(from), (need.start + need.len.max(1)).min(to));
     if start >= end {
         return Keep::All;
