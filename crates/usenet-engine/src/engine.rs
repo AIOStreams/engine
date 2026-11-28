@@ -107,6 +107,7 @@ pub struct Engine {
     pub(crate) releases: Option<Releases>,
     /// Articles the engine keeps itself: rebuilt by repairs, as no provider has them.
     pub(crate) local: Option<Arc<Disk>>,
+    pub(crate) state: Option<PathBuf>,
     events: Mutex<Option<Receiver<Event>>>,
     pub(crate) census: CensusOptions,
 }
@@ -167,8 +168,9 @@ impl Engine {
             }),
             memory,
             thread: Mutex::new(Some(thread)),
-            releases: options.state.map(|dir| Releases::new(dir.join("releases"))),
+            releases: options.state.as_ref().map(|dir| Releases::new(dir.join("releases"))),
             local,
+            state: options.state,
             events: Mutex::new(Some(events)),
             census: options.census,
         })

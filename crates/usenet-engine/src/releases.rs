@@ -200,6 +200,14 @@ impl Engine {
         }
     }
 
+    /// Bytes of the kept releases' NZBs and records, and of rebuilt articles.
+    pub fn kept_bytes(&self) -> (u64, u64) {
+        match &self.state {
+            Some(state) => (folder_bytes(&state.join("releases")), folder_bytes(&state.join("repairs"))),
+            None => (0, 0),
+        }
+    }
+
     pub fn kept_nzb(&self, hash: ContentHash) -> io::Result<Option<Vec<u8>>> {
         match self.releases.as_ref() {
             Some(releases) => releases.nzb(hash),
@@ -250,6 +258,20 @@ impl Engine {
         }
         Ok(added)
     }
+}
+
+fn folder_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Writes beside `path` and renames over it, so a crash never leaves half a file.

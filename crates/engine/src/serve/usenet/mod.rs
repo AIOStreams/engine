@@ -45,7 +45,12 @@ pub struct Usenet {
     health: Healths,
     notify: OnceLock<Notify>,
     auto_repair: Arc<AtomicBool>,
+    /// The last count of the kept releases' bytes, which takes a walk of their folders.
+    kept: Mutex<Option<(Instant, (u64, u64))>>,
 }
+
+/// How long a count of the kept releases' bytes stands.
+const KEPT_COUNTED: Duration = Duration::from_secs(60);
 
 struct Running {
     engine: Arc<Engine>,
@@ -132,6 +137,22 @@ impl Usenet {
                         "providers": providers,
                     }),
                 ))
+            }
+            ("GET", ["disk"]) => {
+                let engine = self.engine()?;
+                let (_, caching) = engine.status().map_err(failure)?;
+                let (nzbs, rebuilt) = {
+                    let mut kept = self.kept.lock().unwrap();
+                    match *kept {
+                        Some((at, counted)) if at.elapsed() < KEPT_COUNTED => counted,
+                        _ => {
+                            let counted = engine.kept_bytes();
+                            *kept = Some((Instant::now(), counted));
+                            counted
+                        }
+                    }
+                };
+                Ok(json(200, &json!({ "cache": caching.disk_bytes, "nzbs": nzbs, "rebuilt": rebuilt })))
             }
             // What an NZB holds, without importing it; `keep=1` keeps it too.
             ("POST", ["identify"]) => {

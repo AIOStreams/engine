@@ -24,7 +24,12 @@ pub struct Torrents {
     running: Mutex<Option<Running>>,
     pub streams: Arc<Streams<(InfoHash, usize)>>,
     metadata: Arc<Metadata>,
+    /// The last count of the downloads' and state's bytes, which takes a walk of their folders.
+    stored: Mutex<Option<(Instant, (u64, u64))>>,
 }
+
+/// How long a count of the downloads' and state's bytes stands.
+const STORED_COUNTED: Duration = Duration::from_secs(60);
 
 struct Running {
     engine: Arc<Engine>,
@@ -157,6 +162,22 @@ impl Torrents {
                 json(200, &())
             }
             ("GET", ["status"]) => json(200, &self.status()?),
+            ("GET", ["disk"]) => {
+                let engine = self.engine()?;
+                let (downloads, metadata) = {
+                    let mut stored = self.stored.lock().unwrap();
+                    match *stored {
+                        Some((at, counted)) if at.elapsed() < STORED_COUNTED => counted,
+                        _ => {
+                            let counted = engine.stored_bytes();
+                            *stored = Some((Instant::now(), counted));
+                            counted
+                        }
+                    }
+                };
+                let cache = engine.cache().map_or(0, |c| c.bytes);
+                json(200, &serde_json::json!({ "cache": cache, "downloads": downloads, "metadata": metadata }))
+            }
             ("GET", ["torrents"]) => {
                 let list: Vec<Torrent> = self
                     .engine()?

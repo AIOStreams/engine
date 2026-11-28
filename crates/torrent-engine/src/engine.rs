@@ -9,7 +9,7 @@ use net::{PortMap, Route, Sockets};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -57,6 +57,8 @@ pub struct Engine {
     state: Option<Arc<State>>,
     /// The disk cache's size and budget, when there is one.
     cache: Option<(Arc<CacheSize>, u64)>,
+    cache_dir: Option<PathBuf>,
+    downloads: Option<PathBuf>,
     events: Mutex<Receiver<Event>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -128,6 +130,8 @@ impl Engine {
             .or_else(|| cache.as_ref().map(|c| c.join("kept")));
         let can_keep = options.downloads.is_some();
         let cache_size = Arc::new(CacheSize::default());
+        let cache_dir = cache.clone();
+        let downloads = options.downloads.clone();
         let disk = match records {
             Some(records) if config.disk > 0 || can_keep => {
                 let folders = Folders {
@@ -180,6 +184,8 @@ impl Engine {
             _port_map: port_map,
             state,
             cache: cache_usage,
+            cache_dir,
+            downloads,
             events: Mutex::new(events),
             thread: Some(thread),
         })
@@ -291,6 +297,20 @@ impl Engine {
         })
     }
 
+    /// Bytes of kept torrents' files, and of their metainfo, records and peers.
+    pub fn stored_bytes(&self) -> (u64, u64) {
+        let skip: Vec<&Path> = self.cache_dir.as_deref().into_iter().collect();
+        let state = self.state.as_ref().map_or(0, |s| tree_bytes(s.dir(), &skip));
+        match self.downloads.as_deref() {
+            // Records go here when there is no state folder.
+            Some(d) => {
+                let records = d.join(".kept");
+                (tree_bytes(d, &[&records]), state + tree_bytes(&records, &[]))
+            }
+            None => (0, state),
+        }
+    }
+
     pub fn metainfo(&self, hash: InfoHash) -> Result<Option<Arc<Metainfo>>, Error> {
         self.shared.call(move |session, _| session.metainfo(hash))
     }
@@ -336,6 +356,20 @@ impl Drop for Engine {
             let _ = thread.join();
         }
     }
+}
+
+fn tree_bytes(path: &Path, skip: &[&Path]) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() && !skip.contains(&e.path().as_path()) => tree_bytes(&e.path(), skip),
+            Ok(m) if m.is_file() => m.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn random_seed() -> u64 {
