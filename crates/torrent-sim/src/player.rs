@@ -167,7 +167,7 @@ impl Player {
 
     /// When it next needs a turn without being woken: to read again, or to finish.
     pub fn turn_at(&self) -> Option<Time> {
-        if !self.playing {
+        if !self.playing || self.played >= self.total as f64 {
             return None;
         }
         let mut target = self.total as f64;

@@ -25,6 +25,16 @@ pub struct Scenario {
     /// Keeps the torrent's files, running until every piece is written.
     pub keep: bool,
     pub peers: fn(&mut Rng) -> Vec<Behaviour>,
+    /// Torrents played at the same time, each from its own swarm.
+    pub players: usize,
+    /// Torrents read whole as fast as they come, each from its own swarm.
+    pub downloads: usize,
+    /// Bytes a second every peer's sends share on the way in.
+    pub line: Option<f64>,
+    /// The session's memory budget, when not the profile's.
+    pub memory: Option<u64>,
+    /// Players tell the core their file's bitrate when they open it.
+    pub tell_bitrate: bool,
 }
 
 pub fn all() -> Vec<Scenario> {
@@ -41,6 +51,21 @@ pub fn all() -> Vec<Scenario> {
         profile: Profile::Desktop,
         keep: false,
         peers,
+        players: 1,
+        downloads: 0,
+        line: None,
+        memory: None,
+        tell_bitrate: true,
+    };
+    // As the server runs: its profile and memory budget, behind a home line.
+    let server = |name, about, piece_length, peers, players, downloads, line: f64| Scenario {
+        length: 1 << 30,
+        profile: Profile::Server,
+        players,
+        downloads,
+        line: Some(line * MIB),
+        memory: Some(512_000_000),
+        ..base(name, about, piece_length, peers)
     };
     vec![
         base(
@@ -140,6 +165,33 @@ pub fn all() -> Vec<Scenario> {
                 healthy,
             )
         },
+        server("dl", "a 1 GiB file read whole as fast as it comes, healthy, 40 MiB/s line", 1 << 20, healthy, 0, 1, 40.0),
+        server("dl-big", "dl with 8 MiB pieces", 8 << 20, healthy, 0, 1, 40.0),
+        server("dl-public", "dl from a public swarm, 2 MiB pieces", 2 << 20, public, 0, 1, 40.0),
+        Scenario {
+            keep: true,
+            play: 16 << 20,
+            ..server("keep-public", "the dl-public swarm kept whole, for what it can give", 2 << 20, public, 1, 0, 40.0)
+        },
+        Scenario {
+            length: 256 << 20,
+            ..server("dl-thin", "a 256 MiB file read whole from six slow seeds", 4 << 20, thin, 0, 1, 40.0)
+        },
+        server("dl-3", "three downloads at once, healthy swarms, 2 MiB pieces, 40 MiB/s line", 2 << 20, healthy, 0, 3, 40.0),
+        server("mixed", "two players and a download at once, healthy swarms, 30 MiB/s line", 2 << 20, healthy, 2, 1, 30.0),
+        server("play-3", "three players at once from public swarms, 30 MiB/s line", 2 << 20, public, 3, 0, 30.0),
+        Scenario {
+            bitrate: 8.0 * MIB,
+            play: 512 << 20,
+            ..server("uhd", "an 8 MiB/s file played from a healthy swarm, 40 MiB/s line", 4 << 20, healthy, 1, 0, 40.0)
+        },
+        Scenario {
+            bitrate: 8.0 * MIB,
+            play: 512 << 20,
+            ..server("uhd-flaky", "an 8 MiB/s file played from the flaky swarm, 40 MiB/s line", 4 << 20, flaky, 1, 0, 40.0)
+        },
+        server("slow", "a player behind a 2 MiB/s line, healthy swarm, 1.5 MiB/s file", 2 << 20, healthy, 1, 0, 2.0),
+        server("slow-public", "a player behind a 2 MiB/s line, public swarm, 1.5 MiB/s file", 2 << 20, public, 1, 0, 2.0),
     ]
 }
 

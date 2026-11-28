@@ -286,12 +286,12 @@ impl Peer {
         Turn::Sent(msg)
     }
 
-    /// How long its upload takes to send `bytes` from `now`, at its rate of the moment.
-    pub fn send_time(&self, bytes: usize, now: Time) -> Duration {
+    /// Its upload rate at `now`, in bytes a second.
+    pub fn rate_at(&self, now: Time) -> f64 {
         let period = now.as_micros() / SWING_PERIOD.as_micros() as u64;
         let u = (mix(self.seed ^ period) >> 11) as f64 / (1u64 << 53) as f64;
         let factor = 1.0 + self.how.swing * (2.0 * u - 1.0);
-        Duration::from_secs_f64(bytes as f64 / (self.how.rate * factor.max(0.05)))
+        self.how.rate * factor.max(0.05)
     }
 
     /// The end of a hiccup it is in at `now`.
