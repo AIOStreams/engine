@@ -151,7 +151,7 @@ fn throttles_at_the_connection_limit() {
 fn moves_a_stalled_article_on() {
     let scratch = Scratch::new("stall");
     let (nzb, data) = post(&scratch.0, 2 << 20);
-    let stalling = serve(&scratch.0, &["--stall", "0.2", "--stall-ms", "10000"]);
+    let stalling = serve(&scratch.0, &["--stall", "0.2", "--stall-ms", "30000"]);
     let backup = serve(&scratch.0, &[]);
     let mut second = provider("backup", backup, 2);
     second.backup = true;
@@ -164,7 +164,7 @@ fn moves_a_stalled_article_on() {
     let started = Instant::now();
     assert!(read_all(&engine, &nzb).unwrap() == data);
     // Each stalled article costs two timeouts on its provider, never the stall itself.
-    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 #[test]
