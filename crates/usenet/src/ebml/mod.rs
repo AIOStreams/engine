@@ -20,6 +20,7 @@ pub(crate) use vint::{Vint, read_id, read_size};
 use crate::store::ZEROS;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 use tracker::{Cluster, Frame, Position, Tracker, cluster_at};
 use vint::{vint_len, void_header};
 
@@ -45,10 +46,26 @@ const LOOKAHEAD: u64 = 16 << 20;
 const MAX_CLUSTER: u64 = 512 << 20;
 
 /// Segment-level Voids placed in a file, shared by its requests, so one starting where a
-/// player computed the next Cluster to be gets the same Void.
+/// player computed the next Cluster to be gets the same Void. Locked for each lookup and
+/// placement alone, never while bytes go out: a write can wait on a player that stopped
+/// reading.
 #[derive(Debug, Default)]
 pub struct Plan {
-    voids: HashMap<u64, u64>,
+    voids: Mutex<HashMap<u64, u64>>,
+}
+
+impl Plan {
+    fn void_at(&self, start: u64) -> Option<u64> {
+        self.voids().get(&start).copied()
+    }
+
+    fn place(&self, start: u64, end: u64) {
+        self.voids().entry(start).or_insert(end);
+    }
+
+    fn voids(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
+        self.voids.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Real bytes scanned for a Cluster start, with a copied tail for one straddling chunks.
@@ -125,13 +142,13 @@ impl Fill {
 
     /// Takes the next bytes of the file, at `cursor`; `holes` are the padded ranges,
     /// sorted. What goes out, as long as what came in, goes to `out`.
-    pub fn feed(&mut self, input: &[u8], holes: &[(u64, u64)], plan: &mut Plan, out: &mut dyn FnMut(&[u8])) {
+    pub fn feed(&mut self, input: &[u8], holes: &[(u64, u64)], plan: &Plan, out: &mut dyn FnMut(&[u8])) {
         self.fed += input.len() as u64;
         if !self.started {
             self.started = true;
             // A request starting inside damage would serve zeros where the player
             // expects an element; a Void to the next Cluster stands there instead.
-            if in_hole(holes, self.cursor) && !plan.voids.contains_key(&self.cursor) {
+            if in_hole(holes, self.cursor) && plan.void_at(self.cursor).is_none() {
                 self.seek_cluster();
             }
         }
@@ -187,9 +204,9 @@ impl Fill {
         self.sync = Scan::default();
     }
 
-    fn run_sync(&mut self, input: &[u8], i: usize, holes: &[(u64, u64)], plan: &mut Plan, out: &mut dyn FnMut(&[u8])) -> usize {
+    fn run_sync(&mut self, input: &[u8], i: usize, holes: &[(u64, u64)], plan: &Plan, out: &mut dyn FnMut(&[u8])) -> usize {
         // A request starting where a Void was placed gets the same Void.
-        if let Some(&end) = plan.voids.get(&self.cursor)
+        if let Some(end) = plan.void_at(self.cursor)
             && end >= self.cursor + 2
             && let Some(header) = void_header(end - self.cursor)
         {
@@ -337,7 +354,7 @@ impl Fill {
         }
     }
 
-    fn run_seeking(&mut self, input: &[u8], i: usize, holes: &[(u64, u64)], plan: &mut Plan, out: &mut dyn FnMut(&[u8])) -> usize {
+    fn run_seeking(&mut self, input: &[u8], i: usize, holes: &[(u64, u64)], plan: &Plan, out: &mut dyn FnMut(&[u8])) -> usize {
         let held = self.pending.as_ref().map_or(0, |p| p.held);
         let room = LOOKAHEAD.saturating_sub(held);
         if room == 0 {
@@ -368,7 +385,7 @@ impl Fill {
     }
 
     /// Emits the Segment-level Void to the Cluster at `found`, the held bytes its payload.
-    fn place(&mut self, found: u64, plan: &mut Plan, out: &mut dyn FnMut(&[u8])) {
+    fn place(&mut self, found: u64, plan: &Plan, out: &mut dyn FnMut(&[u8])) {
         let pending = self.pending.take().expect("seeking");
         let span = found - pending.start;
         let Some(header) = void_header(span) else {
@@ -376,7 +393,7 @@ impl Fill {
             self.fall_back("a gap too short for a Void", out);
             return;
         };
-        plan.voids.entry(pending.start).or_insert(found);
+        plan.place(pending.start, found);
         log::debug!("hole at {} rewritten as a {span}-byte Void to the Cluster at {found}", pending.start);
         self.emit(&header, out);
         let mut skip = header.len() as u64;

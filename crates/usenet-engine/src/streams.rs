@@ -6,7 +6,7 @@ use crate::reactor::{Answer, Command};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use stream::FileInfo;
 use usenet::ebml::{Fill, Plan};
@@ -33,7 +33,7 @@ pub struct Stream {
     checks: Vec<Check>,
     window: u32,
     /// Matroska Voids placed over lost bytes, when they are rewritten.
-    voids: Option<Arc<Mutex<Plan>>>,
+    voids: Option<Arc<Plan>>,
 }
 
 impl Engine {
@@ -174,7 +174,7 @@ pub struct Reader {
 /// A Matroska file's bytes going through the Void rewriter, which may hold some back
 /// until it sees how far damage reaches.
 struct Filling {
-    voids: Arc<Mutex<Plan>>,
+    voids: Arc<Plan>,
     fill: Option<Fill>,
     /// The next byte to ask the reactor for, and the next to hand the player.
     input: u64,
@@ -213,7 +213,6 @@ impl Reader {
         // Until something goes out: a Void being decided holds its bytes back.
         loop {
             let answer = self.ask(f.input, max)?;
-            let mut voids = f.voids.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = |bytes: &[u8]| {
                 if failed.is_none()
                     && let Err(e) = sink(bytes)
@@ -225,7 +224,7 @@ impl Reader {
             let ended = match answer.read {
                 Read::Data(chunks) => {
                     for chunk in &chunks {
-                        fill.feed(chunk.bytes(), &answer.padded, &mut voids, &mut out);
+                        fill.feed(chunk.bytes(), &answer.padded, &f.voids, &mut out);
                         f.input += chunk.bytes().len() as u64;
                     }
                     false
