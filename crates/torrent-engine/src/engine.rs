@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use torrent::{
     Config, Counts, Event, FileChoice, InfoHash, LSD_GROUP, Metainfo, Profile, Session, Source,
-    StreamOptions, Time, TorrentStats, Traffic,
+    StreamOptions, Time, TorrentStats, Totals, Traffic,
 };
 
 /// For HTTP trackers and web seeds.
@@ -210,17 +210,32 @@ impl Engine {
 
     /// Keeps a torrent's files, all of them or those listed, in the download folder.
     pub fn keep(&self, hash: InfoHash, files: Option<Vec<usize>>) -> Result<(), Error> {
-        if !self.can_keep {
-            return Err(Error::NoDownloadFolder);
-        }
-        let prior = self
-            .state
-            .as_ref()
-            .map(|s| s.totals(hash))
-            .unwrap_or_default();
+        let prior = self.prior(hash)?;
         Ok(self
             .shared
             .call(move |session, now| session.keep(hash, files, prior, now))??)
+    }
+
+    /// Adds a torrent and keeps all its files at once, so one already complete and past
+    /// its seeding goal never reaches the network.
+    pub fn add_kept(&self, source: Source) -> Result<InfoHash, Error> {
+        let source = self.remembered(source);
+        let prior = self.prior(source.info_hash())?;
+        Ok(self.shared.call(move |session, now| {
+            let hash = session.add(source, now);
+            session.keep(hash, None, prior, now).map(|()| hash)
+        })??)
+    }
+
+    fn prior(&self, hash: InfoHash) -> Result<Totals, Error> {
+        if !self.can_keep {
+            return Err(Error::NoDownloadFolder);
+        }
+        Ok(self
+            .state
+            .as_ref()
+            .map(|s| s.totals(hash))
+            .unwrap_or_default())
     }
 
     pub fn remove(&self, hash: InfoHash) -> Result<(), Error> {

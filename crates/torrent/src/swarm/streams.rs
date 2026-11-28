@@ -71,6 +71,7 @@ impl Torrent {
     pub fn open(&mut self, id: StreamId, choice: FileChoice, opts: StreamOptions, ctx: &mut Ctx) {
         self.unpark(ctx);
         self.last_used = ctx.now;
+        self.streamed = true;
         self.streams.push(Stream::new(id, choice, opts, ctx.now));
         self.resolve_streams(ctx);
         self.wants_dirty = true;

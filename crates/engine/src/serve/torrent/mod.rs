@@ -178,7 +178,10 @@ impl Torrents {
                     .and_then(|ms| ms.parse().ok())
                     .map_or(Duration::ZERO, Duration::from_millis)
                     .min(MAX_WAIT);
-                let hash = self.engine()?.add(source)?;
+                let hash = match param(query, "keep") {
+                    Some("1") => self.engine()?.add_kept(source)?,
+                    _ => self.engine()?.add(source)?,
+                };
                 let meta = self.wait_for_metadata(hash, wait)?;
                 json(200, &torrent(hash, meta.as_deref(), self.engine()?.stats(hash)?))
             }

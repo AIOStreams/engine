@@ -14,6 +14,7 @@ impl Torrent {
         let wanted = ctx.config.disk > 0 || self.keep.is_some();
         if wanted && self.meta.is_some() && !self.cache_open && !self.parked {
             self.cache_open = true;
+            self.opening += 1;
             ctx.out.act(Action::OpenCache {
                 torrent: self.hash,
                 keep: self.keep.is_some(),
@@ -284,6 +285,8 @@ impl Torrent {
     }
 
     pub fn restore_cache(&mut self, held: &[u32], trusted: bool, ctx: &mut Ctx) {
+        // Each open gets one answer, also one closed again before it came.
+        self.opening = self.opening.saturating_sub(1);
         if !self.cache_open {
             return;
         }

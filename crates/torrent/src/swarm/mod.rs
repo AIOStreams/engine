@@ -106,6 +106,10 @@ pub(crate) struct Torrent {
     web: WebSeeds,
     parked: bool,
     last_used: Time,
+    /// A stream has opened it this run.
+    streamed: bool,
+    /// Opens of the cache or kept files the disk hasn't answered yet.
+    opening: u32,
     /// Pieces being read back from the disk cache.
     loading: HashSet<u32>,
     /// Pieces read back from a cache that wasn't closed cleanly, waiting on their hash.
@@ -154,6 +158,8 @@ impl Torrent {
             web: WebSeeds::default(),
             parked: false,
             last_used: now,
+            streamed: false,
+            opening: 0,
             loading: HashSet::new(),
             rechecks: HashMap::new(),
             unhashed: HashSet::new(),
@@ -232,12 +238,19 @@ impl Torrent {
         self.last_used
     }
 
+    /// Kept with nothing streamed, before its files say whether there is anything left to
+    /// fetch or seed: it stays off the network until they do.
+    pub fn holding(&self) -> bool {
+        self.keep.is_some() && !self.streamed && self.opening > 0
+    }
+
     pub fn should_park(&self, config: &Config, now: Time) -> bool {
         !self.parked
             && self.streams.is_empty()
             && !self.is_filling()
             && !self.is_seeding(config, now)
-            && now.since(self.last_used) >= PARK_AFTER
+            // A kept torrent nothing streamed has no reader to hold its peers for.
+            && (now.since(self.last_used) >= PARK_AFTER || (self.is_kept() && !self.streamed))
     }
 
     /// Drops every connection and all it holds in memory, keeping the metainfo, the
@@ -286,6 +299,17 @@ impl Torrent {
             return;
         }
         let now = ctx.now;
+        if let Some(k) = &mut self.keep
+            && k.check(&self.cached)
+        {
+            log::debug!("{}: every kept piece written", self.hash);
+            self.upload.seeding_since = Some(now);
+            ctx.out.emit(Event::Completed { torrent: self.hash });
+        }
+        // Nothing to dial for yet, or at all.
+        if self.should_park(ctx.config, now) || self.holding() {
+            return;
+        }
         let late: Vec<ConnId> = self
             .peers
             .values()
@@ -362,13 +386,6 @@ impl Torrent {
         self.report_verdicts(now, ctx.out);
         self.punching.retain(|_, at| now.since(*at) < PUNCH_WINDOW);
         self.recheck_kept(ctx);
-        if let Some(k) = &mut self.keep
-            && k.check(&self.cached)
-        {
-            log::debug!("{}: every kept piece written", self.hash);
-            self.upload.seeding_since = Some(now);
-            ctx.out.emit(Event::Completed { torrent: self.hash });
-        }
         self.announce_holdings(ctx);
         self.rechoke(ctx);
         self.serve_all(ctx);

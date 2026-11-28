@@ -251,6 +251,24 @@ impl Session {
         log::debug!("{hash}: parked");
     }
 
+    fn park_idle(&mut self, hashes: &[InfoHash], now: Time) {
+        for &hash in hashes {
+            // Only one that sent something this run has just finished seeding.
+            if let Some(totals) = self
+                .torrents
+                .get(&hash)
+                .filter(|t| t.stats.uploaded > 0)
+                .and_then(|t| t.totals(now).filter(|_| !t.is_filling()))
+            {
+                log::info!("{hash}: done seeding, {} sent for {} received", totals.uploaded, totals.downloaded);
+            }
+            self.park(hash, now);
+        }
+        if !hashes.is_empty() {
+            self.share_disk(now);
+        }
+    }
+
     fn admit(&mut self, keep: InfoHash, now: Time) {
         loop {
             let active = self.torrents.values().filter(|t| !t.is_parked()).count();
@@ -795,23 +813,20 @@ impl Session {
             .filter(|(_, t)| t.should_park(&self.config, now))
             .map(|(h, _)| *h)
             .collect();
-        for &hash in &idle {
-            if let Some(totals) = self.torrents.get(&hash).and_then(|t| t.totals(now).filter(|_| !t.is_filling())) {
-                log::info!("{hash}: done seeding, {} sent for {} received", totals.uploaded, totals.downloaded);
-            }
-            self.park(hash, now);
-        }
-        if !idle.is_empty() {
-            self.share_disk(now);
-        }
+        self.park_idle(&idle, now);
         self.resume_fills(now);
         self.announce_locally(now);
         let memory = self.memory_share();
         let hashes: Vec<InfoHash> = self.torrents.keys().copied().collect();
+        let mut done = Vec::new();
         for hash in hashes {
             let t = self.torrents.get_mut(&hash).unwrap();
             t.tick(&mut ctx!(self, now, memory));
-            if !self.online {
+            if t.should_park(&self.config, now) {
+                done.push(hash);
+                continue;
+            }
+            if !self.online || t.holding() {
                 continue;
             }
             for (url, mut req) in t.due_announces(now) {
@@ -832,6 +847,7 @@ impl Session {
                 }
             }
         }
+        self.park_idle(&done, now);
         self.trackers.tick(now, &mut self.out);
         self.utp.tick(now, &mut self.out);
         self.route_utp(now);
