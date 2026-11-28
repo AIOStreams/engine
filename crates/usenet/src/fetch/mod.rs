@@ -3,7 +3,7 @@
 //! carries out `Action`s and reports back through the socket calls.
 
 mod affinity;
-mod disk;
+pub mod disk;
 mod link;
 mod misses;
 mod order;
@@ -11,7 +11,7 @@ mod provider;
 mod ram;
 mod wire;
 
-pub use disk::DiskKey;
+pub use disk::{DiskKey, Spot, Stored};
 pub use provider::{Counters, ProviderConfig};
 
 use crate::Time;
@@ -188,13 +188,10 @@ pub enum Action {
     Flush(u64),
     /// Close the connection; no call follows.
     Close(u64),
-    /// Read an article from the disk cache, or the host's own articles when `local`,
-    /// checking it is the one asked for, then call `loaded`.
-    Load { load: u64, key: DiskKey, id: String, part: u32, local: bool },
+    /// Read an article from disk, checking it is the one asked for, then call `loaded`.
+    Load { load: u64, id: String, part: u32, at: Stored },
     /// Write an article to the disk cache; nothing reports back.
-    Store { key: DiskKey, id: String, article: Arc<Article> },
-    /// Delete these from the disk cache.
-    Discard(Vec<DiskKey>),
+    Store { id: String, article: Arc<Article>, at: Spot },
 }
 
 #[derive(Debug)]
@@ -377,11 +374,13 @@ impl Session {
         let flight_id = self.id();
         let candidates = order::candidates(&self.providers, &self.affinity, request.release, now);
         let key = DiskKey::of(&request.id);
-        let local = self.local.contains(&key);
-        let on_disk = local || self.disk.has(key);
-        match on_disk {
-            true => self.caching.disk_hits += 1,
-            false => self.caching.misses += 1,
+        let stored = match self.local.contains(&key) {
+            true => Some(Stored::Kept(key)),
+            false => self.disk.spot(key).map(Stored::Cache),
+        };
+        match stored {
+            Some(_) => self.caching.disk_hits += 1,
+            None => self.caching.misses += 1,
         }
         self.by_id.entry(request.id.clone()).or_default().push(flight_id);
         self.flights.insert(
@@ -391,7 +390,7 @@ impl Session {
                 part: request.part,
                 bytes: request.bytes,
                 // An article on disk is read whole.
-                keep: if on_disk { Keep::All } else { request.keep },
+                keep: if stored.is_some() { Keep::All } else { request.keep },
                 priority: request.priority,
                 release: request.release,
                 cache: request.cache,
@@ -410,14 +409,13 @@ impl Session {
             },
         );
         self.waiting.insert(fetch, flight_id);
-        if on_disk {
+        if let Some(at) = stored {
             self.flights.get_mut(&flight_id).expect("new flight").place = Place::Loading;
             self.actions.push_back(Action::Load {
                 load: flight_id,
-                key,
                 id: request.id,
                 part: request.part,
-                local,
+                at,
             });
         } else {
             self.attempt(flight_id);
@@ -484,8 +482,8 @@ impl Session {
         let key = DiskKey::of(&flight.id);
         match article {
             Some(article) => {
-                self.disk.touch(key);
-                self.deliver(load, article, false);
+                let again = self.disk.fading(key);
+                self.deliver(load, article, again);
             }
             None => {
                 self.disk.remove(key);
@@ -502,12 +500,9 @@ impl Session {
         self.local.contains(&DiskKey::of(id))
     }
 
-    /// What the disk cache held at startup, least recently used first.
-    pub fn restore_disk(&mut self, entries: Vec<(DiskKey, u64)>) {
-        let over = self.disk.restore(entries);
-        if !over.is_empty() {
-            self.actions.push_back(Action::Discard(over));
-        }
+    /// What the disk cache held at startup, by slab.
+    pub fn restore_disk(&mut self, held: Vec<disk::Held>) {
+        self.disk.restore(held);
     }
 
     fn join(&mut self, flight_id: FlightId, fetch: FetchId, priority: Priority) {
@@ -653,7 +648,7 @@ impl Session {
     }
 
     /// Hands the article to every request for it, keeping it in memory, and on disk when
-    /// it came from a provider.
+    /// `store`: it came from a provider, or from a slab emptied soon.
     fn deliver(&mut self, flight_id: FlightId, article: Article, store: bool) {
         let Some(flight) = self.forget(flight_id) else {
             return;
@@ -664,17 +659,12 @@ impl Session {
             if self.disk.enabled() {
                 self.ram.fit(RAM_BESIDE_DISK);
             }
-            if store && self.disk.enabled() {
-                let key = DiskKey::of(&flight.id);
-                let evicted = self.disk.add(key, article.data.len() as u64);
+            if store && let Some(at) = self.disk.add(DiskKey::of(&flight.id), article.data.len() as u64) {
                 self.actions.push_back(Action::Store {
-                    key,
                     id: flight.id.clone(),
                     article: article.clone(),
+                    at,
                 });
-                if !evicted.is_empty() {
-                    self.actions.push_back(Action::Discard(evicted));
-                }
             }
         }
         for fetch in flight.waiters {

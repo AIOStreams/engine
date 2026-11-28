@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 use usenet::Time;
 use usenet::article::Article;
+use usenet::fetch::disk::Layout;
 use usenet::fetch::{self, ProviderConfig, Request, Session};
 use usenet::memory::Memory;
 
@@ -128,24 +129,24 @@ impl Engine {
         let (done_tx, done) = channel();
         let (local, kept) = match &options.state {
             Some(dir) => {
-                let (local, kept) = Disk::start(dir.join("repairs"), memory.clone(), done_tx.clone(), waker.clone())?;
+                let (local, kept) = Disk::kept(dir.join("repairs"), memory.clone(), done_tx.clone(), waker.clone())?;
                 (Some(Arc::new(local)), kept)
             }
             None => (None, Vec::new()),
         };
-        let (disk, held) = match options.cache.filter(|_| options.fetch.disk_cache > 0) {
-            Some(dir) => {
-                let (disk, held) = Disk::start(dir, memory.clone(), done_tx, waker.clone())?;
+        let (disk, held) = match (options.cache, Layout::of(options.fetch.disk_cache)) {
+            (Some(dir), Some(layout)) => {
+                let (disk, held) = Disk::cache(dir, layout, memory.clone(), done_tx, waker.clone())?;
                 (Some(disk), held)
             }
-            None => {
+            _ => {
                 options.fetch.disk_cache = 0;
                 (None, Vec::new())
             }
         };
         let mut session = Session::new(providers, options.fetch, memory.clone(), Time::ZERO);
         session.restore_disk(held);
-        session.add_local(kept.into_iter().map(|(key, _)| key));
+        session.add_local(kept);
         let (commands, command_rx) = channel();
         let (events_tx, events) = channel();
         let disks = Disks {

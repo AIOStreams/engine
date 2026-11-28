@@ -186,16 +186,11 @@ fn serves_checked_articles_from_disk_after_a_restart() {
     assert!(read_all(&engine, &nzb).unwrap() == data);
     drop(engine);
 
-    // A cached file that no longer checks out is not served.
-    let mut files: Vec<PathBuf> = std::fs::read_dir(scratch.0.join("cache"))
-        .unwrap()
-        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
-        .map(|f| f.unwrap().path())
-        .collect();
-    files.sort();
-    let mut bytes = std::fs::read(&files[0]).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&files[0], bytes).unwrap();
+    // A cached article that no longer checks out is not served.
+    let slab = scratch.0.join("cache").join("000.slab");
+    let mut bytes = std::fs::read(&slab).unwrap();
+    bytes[4096] ^= 1;
+    std::fs::write(&slab, bytes).unwrap();
     let engine = Engine::start(vec![provider("empty", empty, 2)], cached()).unwrap();
     assert!(matches!(read_all(&engine, &nzb), Err(Error::Fetch(FetchError::Missing { .. }))));
 }

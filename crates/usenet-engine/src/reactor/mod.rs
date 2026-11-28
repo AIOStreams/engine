@@ -4,7 +4,7 @@ mod reading;
 pub(crate) use audit::Audited;
 pub(crate) use reading::Sized;
 
-use crate::disk::{Disk, Loaded, Job};
+use crate::disk::{Disk, Loaded};
 use crate::repair::blocks_of;
 use audit::Auditing;
 use reading::{Open, Sizing, Waiting, request};
@@ -20,7 +20,7 @@ use usenet::Time;
 use usenet::archive::Stop;
 use usenet::article::{Article, Keep};
 use usenet::census::{self, Census, Judgement, Snapshot, Trust};
-use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session};
+use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session, Stored};
 use usenet::filetype::{self, Category};
 use usenet::holes::{Damage, Kind, Lost, Runs, Verdict};
 use usenet::layout::Layout;
@@ -397,18 +397,19 @@ impl Reactor {
                 Action::Connect { conn, addr } => self.sockets.connect(conn, addr, &mut core),
                 Action::Flush(conn) => self.sockets.flush(conn, &mut core),
                 Action::Close(conn) => self.sockets.close(conn),
-                Action::Load { load, key, id, part, local } => match if local { self.local.as_deref() } else { self.disk.as_ref() } {
-                    Some(disk) => disk.run(Job::Load { load, key, id, part }),
-                    None => self.session.loaded(load, None, now),
-                },
-                Action::Store { key, id, article } => {
-                    if let Some(disk) = &self.disk {
-                        disk.run(Job::Store { key, id, article });
+                Action::Load { load, id, part, at } => {
+                    let disk = match at {
+                        Stored::Cache(_) => self.disk.as_ref(),
+                        Stored::Kept(_) => self.local.as_deref(),
+                    };
+                    match disk {
+                        Some(disk) => disk.load(load, id, part, at),
+                        None => self.session.loaded(load, None, now),
                     }
                 }
-                Action::Discard(keys) => {
+                Action::Store { id, article, at } => {
                     if let Some(disk) = &self.disk {
-                        disk.run(Job::Discard(keys));
+                        disk.store(id, article, at);
                     }
                 }
             }
