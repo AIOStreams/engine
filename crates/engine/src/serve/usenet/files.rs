@@ -147,6 +147,7 @@ pub(super) fn damage(h: &Health, progress: Option<(u32, u32)>) -> Value {
             "running": r.result.is_none(),
             "queued": r.queued,
             "rebuilt": r.result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.articles),
+            "tookMs": r.result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.took.as_millis() as u64),
             "error": r.result.as_ref().and_then(|r| r.as_ref().err()),
         })),
         "checked": h.checked.as_ref().map(|c| json!({

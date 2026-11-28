@@ -76,7 +76,7 @@ impl Worker {
                 self.finish(hash, Err("the release isn't kept".into()), &[]);
                 continue;
             };
-            log::info!("release {hash}: repairing {} missing articles", holes.iter().map(|r| r.count as u64).sum::<u64>());
+            log::debug!("release {hash}: repairing {} missing articles", holes.iter().map(|r| r.count as u64).sum::<u64>());
             // What was just found may not be kept with the release yet.
             added.release.holes = holes;
             let report = |progress: Progress| {
@@ -86,8 +86,8 @@ impl Worker {
             };
             let result = engine.repair(&added.release, &added.listing, known, &report, &stop);
             match &result {
-                Ok(r) => log::info!("release {hash}: {} articles rebuilt from {} bytes in {:?}", r.articles, r.read, r.took),
-                Err(e) => log::warn!("release {hash} not repaired: {e}"),
+                Ok(r) => log::debug!("release {hash}: {} articles rebuilt from {} bytes in {:?}", r.articles, r.read, r.took),
+                Err(e) => log::debug!("release {hash} not repaired: {e}"),
             }
             self.finish(hash, result.map_err(|e| e.to_string()), &added.listing.targets());
         }
