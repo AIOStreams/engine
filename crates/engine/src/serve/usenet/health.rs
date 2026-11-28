@@ -148,7 +148,11 @@ impl Watcher {
             if (h.verdict, h.suspect()) != (before.0, before.3) {
                 match h.verdict {
                     Some(Verdict::Failed) => log::warn!("release {release} unplayable: {}", h.why.unwrap_or("damaged")),
-                    Some(Verdict::Degraded) => log::info!("release {release} damaged: {} articles missing", h.missing.total()),
+                    Some(Verdict::Degraded) => log::info!(
+                        "release {release} damaged: {} articles missing everywhere, {} lost another way",
+                        h.missing.total(),
+                        h.lost
+                    ),
                     _ if h.suspect() => log::warn!("release {release} suspect: runs of all-zero articles"),
                     _ => log::debug!("release {release} clean"),
                 }
