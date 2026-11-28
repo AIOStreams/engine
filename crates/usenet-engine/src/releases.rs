@@ -70,8 +70,8 @@ impl Releases {
         Releases { dir }
     }
 
-    fn save(&self, nzb: &[u8], added: &Added) -> io::Result<()> {
-        let dir = self.dir.join(added.hash.to_string());
+    fn save_nzb(&self, hash: ContentHash, nzb: &[u8]) -> io::Result<PathBuf> {
+        let dir = self.dir.join(hash.to_string());
         fs::create_dir_all(&dir)?;
         let kept = dir.join("nzb.gz");
         if !kept.exists() {
@@ -79,6 +79,11 @@ impl Releases {
             gz.write_all(nzb)?;
             write_whole(&kept, &gz.finish()?)?;
         }
+        Ok(dir)
+    }
+
+    fn save(&self, nzb: &[u8], added: &Added) -> io::Result<()> {
+        let dir = self.save_nzb(added.hash, nzb)?;
         let record = Record {
             version: VERSION,
             took_ms: added.took.as_millis() as u64,
@@ -89,15 +94,20 @@ impl Releases {
         write_whole(&dir.join("release.json"), &serde_json::to_vec(&record)?)
     }
 
-    fn load(&self, hash: ContentHash) -> io::Result<Option<Kept>> {
-        let dir = self.dir.join(hash.to_string());
-        let gz = match fs::read(dir.join("nzb.gz")) {
+    fn nzb(&self, hash: ContentHash) -> io::Result<Option<Vec<u8>>> {
+        let gz = match fs::read(self.dir.join(hash.to_string()).join("nzb.gz")) {
             Ok(gz) => gz,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let mut text = Vec::new();
         GzDecoder::new(&gz[..]).read_to_end(&mut text)?;
+        Ok(Some(text))
+    }
+
+    fn load(&self, hash: ContentHash) -> io::Result<Option<Kept>> {
+        let dir = self.dir.join(hash.to_string());
+        let Some(text) = self.nzb(hash)? else { return Ok(None) };
         let nzb = Nzb::parse(&text).map_err(io::Error::other)?;
         if nzb.hash != hash {
             return Ok(None);
@@ -179,6 +189,21 @@ impl Engine {
         match self.kept(hash)? {
             Kept::Ready(added) => Some(*added),
             Kept::Nzb(..) => None,
+        }
+    }
+
+    /// Keeps an NZB before any import, which a later open imports from.
+    pub fn keep_nzb(&self, nzb: &Nzb, text: &[u8]) -> io::Result<()> {
+        match self.releases.as_ref() {
+            Some(releases) => releases.save_nzb(nzb.hash, text).map(drop),
+            None => Err(io::Error::other("the engine has no state folder")),
+        }
+    }
+
+    pub fn kept_nzb(&self, hash: ContentHash) -> io::Result<Option<Vec<u8>>> {
+        match self.releases.as_ref() {
+            Some(releases) => releases.nzb(hash),
+            None => Ok(None),
         }
     }
 

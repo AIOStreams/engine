@@ -133,6 +133,14 @@ impl Usenet {
                     }),
                 ))
             }
+            // What an NZB holds, without importing it; `keep=1` keeps it too.
+            ("POST", ["identify"]) => {
+                let nzb = Nzb::parse(&request.body).map_err(|e| Failure::bad(&e.to_string()))?;
+                if param(query, "keep") == Some("1") {
+                    self.engine()?.keep_nzb(&nzb, &request.body).map_err(|e| Failure(500, e.to_string()))?;
+                }
+                Ok(json(200, &identity(&nzb)))
+            }
             ("POST", ["releases"]) => {
                 let password = param(query, "password").map(|p| decode(p, true)).filter(|p| !p.is_empty());
                 let (hash, held) = self.add(&request.body, password)?;
@@ -154,6 +162,18 @@ impl Usenet {
                     engine.forget(hash);
                 }
                 Ok(json(200, &()))
+            }
+            ("GET", ["releases", hash, "nzb"]) => {
+                let nzb = self
+                    .engine()?
+                    .kept_nzb(release_hash(hash)?)
+                    .map_err(|e| Failure(500, e.to_string()))?
+                    .ok_or(Failure(404, "release not kept".into()))?;
+                Ok(Reply::Body {
+                    status: 200,
+                    content_type: "application/x-nzb",
+                    body: nzb,
+                })
             }
             ("GET" | "HEAD", ["releases", hash, "files", selector]) => {
                 let hash = release_hash(hash)?;
@@ -342,4 +362,15 @@ fn failure(e: Error) -> Failure {
 
 fn release_hash(text: &str) -> Result<ContentHash, Failure> {
     text.parse().map_err(|_| Failure::bad("bad release hash"))
+}
+
+fn identity(nzb: &Nzb) -> Value {
+    let meta: serde_json::Map<String, Value> = nzb.meta.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect();
+    json!({
+        "hash": nzb.hash.to_string(),
+        "meta": meta,
+        "files": nzb.files.len(),
+        "name": nzb.files.first().and_then(|f| f.name.as_deref()),
+        "posted": nzb.files.iter().filter_map(|f| f.date).filter(|&d| d > 0).min(),
+    })
 }
