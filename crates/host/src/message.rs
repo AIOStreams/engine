@@ -32,12 +32,22 @@ pub enum Request {
         request: String,
         torrents: Vec<TorrentSource>,
     },
-    /// Taken up the next time the engine starts.
-    TorrentSettings(Settings),
-    /// Answered with `torrent-cache`; `clear` empties it first while no stream is open.
-    TorrentCache {
+    /// Taken up the next time each engine starts.
+    EngineSettings(Settings),
+    /// Answered with `engine-cache`; `clear` empties it first while no stream is open.
+    EngineCache {
         #[serde(default)]
         clear: bool,
+    },
+    /// Answered with `engine-networks`: the network adapters a VPN's traffic may be bound to.
+    EngineNetworks,
+    /// Answered with `engine-probed` carrying the same `request`, once the address serves its
+    /// first byte or fails, following redirects.
+    EngineProbe {
+        request: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
 }
 
@@ -95,10 +105,29 @@ pub struct FileChoice {
 pub struct Settings {
     /// Bytes a second sent to peers; `None` has no cap.
     pub upload: Option<u64>,
-    /// Bytes of what was played kept on disk.
+    /// Bytes of what was played kept on disk, shared by the kinds of stream the page plays.
     pub cache: u64,
     /// Takes connections from peers and asks the router to forward the port.
     pub incoming: bool,
+    pub torrent: bool,
+    pub usenet: bool,
+    /// Where the engines' traffic leaves; straight out without one.
+    pub vpn: Option<Vpn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum Vpn {
+    /// A WireGuard `.conf`, whose tunnel the host runs itself.
+    Wireguard { config: String },
+    /// Only out of this network adapter, such as a VPN app's.
+    Network { name: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Network {
+    pub name: String,
+    pub addresses: Vec<String>,
 }
 
 /// What the host tells the app.
@@ -142,9 +171,19 @@ pub enum Message {
         torrents: BTreeMap<String, Scrape>,
     },
     /// Bytes the disk cache holds and may hold.
-    TorrentCache {
+    EngineCache {
         used: u64,
         limit: u64,
+    },
+    EngineNetworks {
+        networks: Vec<Network>,
+    },
+    /// `status` and the file's whole `size` once the first byte came, else `error`.
+    EngineProbed {
+        request: String,
+        status: Option<u16>,
+        size: Option<u64>,
+        error: Option<String>,
     },
 }
 

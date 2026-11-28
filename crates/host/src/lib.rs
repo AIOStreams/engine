@@ -4,11 +4,13 @@
 
 mod message;
 mod pick;
+mod probe;
 mod usenet;
 mod worker;
 
 pub use message::{
-    FileChoice, Held, Message, Request, Scrape, Settings, TorrentSource, UsenetSource,
+    FileChoice, Held, Message, Network, Request, Scrape, Settings, TorrentSource,
+    UsenetSource, Vpn,
 };
 pub use torrent_engine::torrent::Profile;
 

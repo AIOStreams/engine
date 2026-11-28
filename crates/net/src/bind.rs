@@ -206,6 +206,18 @@ fn interfaces() -> Vec<if_addrs::Interface> {
     if_addrs::get_if_addrs().unwrap_or_default()
 }
 
+/// The host's networks by the names `Bind` takes, with their addresses, loopback aside.
+pub fn networks() -> Vec<(String, Vec<IpAddr>)> {
+    let mut networks: Vec<(String, Vec<IpAddr>)> = Vec::new();
+    for interface in interfaces().into_iter().filter(|i| !i.is_loopback()) {
+        match networks.iter_mut().find(|(name, _)| *name == interface.name) {
+            Some((_, addresses)) => addresses.push(interface.ip()),
+            None => networks.push((interface.name.clone(), vec![interface.ip()])),
+        }
+    }
+    networks
+}
+
 /// The host's IPv4 addresses on its networks, loopback aside.
 pub(crate) fn local_v4() -> Vec<Ipv4Addr> {
     interfaces()

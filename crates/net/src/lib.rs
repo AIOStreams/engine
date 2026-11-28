@@ -8,7 +8,7 @@ mod sockets;
 mod socks;
 mod tunnel;
 
-pub use bind::Bind;
+pub use bind::{Bind, networks};
 pub use portmap::PortMap;
 pub use route::Route;
 pub use sockets::{Handler, Sockets};

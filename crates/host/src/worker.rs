@@ -15,9 +15,9 @@ use usenet_engine::files::File;
 use usenet_engine::usenet::import::Listing;
 
 use crate::message::{
-    self, Held, Message, Request, Scrape, Settings, TorrentSource, UsenetSource,
+    self, Held, Message, Request, Scrape, Settings, TorrentSource, UsenetSource, Vpn,
 };
-use crate::{pick, usenet};
+use crate::{pick, probe, usenet};
 
 const STATS_EVERY: Duration = Duration::from_millis(500);
 /// How long the engine runs on with no stream open, for one opened again soon.
@@ -68,6 +68,7 @@ pub(crate) fn spawn(
         server: None,
         running: None,
         usenet: None,
+        way_out: None,
         streams: HashMap::new(),
         idle_since: None,
         inputs: inputs.0,
@@ -143,6 +144,8 @@ struct Worker {
     server: Option<Server>,
     running: Option<Running>,
     usenet: Option<Usenet>,
+    /// Where both engines' traffic leaves, and the VPN setting it was made for.
+    way_out: Option<(Option<Vpn>, Arc<net::Route>)>,
     streams: HashMap<Owner, Open>,
     idle_since: Option<Instant>,
     inputs: Sender<Input>,
@@ -228,29 +231,95 @@ impl Worker {
                 }
             }
             Request::TorrentScrape { request, torrents } => self.scrape(request, torrents),
-            Request::TorrentSettings(settings) => {
+            Request::EngineSettings(settings) => {
                 if self.settings.as_ref() == Some(&settings) {
                     return;
                 }
+                let keeps_nothing = settings.cache == 0;
                 self.settings = Some(settings);
                 if self.streams.is_empty() {
                     self.stop();
-                }
-            }
-            Request::TorrentCache { clear } => {
-                let cache = self.dir.join("cache");
-                if clear && self.streams.is_empty() {
-                    self.stop();
-                    if let Err(e) = std::fs::remove_dir_all(&cache) {
-                        log::warn!("torrent cache not cleared: {e}");
+                    // What an earlier setting kept goes back to the device.
+                    if keeps_nothing {
+                        self.clear_caches();
                     }
                 }
-                (self.emit)(Message::TorrentCache {
-                    used: size_of(&cache),
+            }
+            Request::EngineCache { clear } => {
+                if clear && self.streams.is_empty() {
+                    self.stop();
+                    self.clear_caches();
+                }
+                (self.emit)(Message::EngineCache {
+                    used: self.caches().iter().map(|dir| size_of(dir)).sum(),
                     limit: self.settings().cache,
                 });
             }
+            Request::EngineNetworks => {
+                let networks = net::networks()
+                    .into_iter()
+                    .map(|(name, addresses)| message::Network {
+                        name,
+                        addresses: addresses.iter().map(ToString::to_string).collect(),
+                    })
+                    .collect();
+                (self.emit)(Message::EngineNetworks { networks });
+            }
+            Request::EngineProbe { request, url, headers } => {
+                let to = self.inputs.clone();
+                let spawned = thread::Builder::new().name("url-probe".into()).spawn(move || {
+                    let probed = probe::probe(&url, &headers);
+                    let message = match probed {
+                        Ok((status, size)) => Message::EngineProbed { request, status: Some(status), size, error: None },
+                        Err(error) => Message::EngineProbed { request, status: None, size: None, error: Some(error) },
+                    };
+                    let _ = to.send(Input::Emit(message));
+                });
+                if let Err(e) = spawned {
+                    log::warn!("url probe: {e}");
+                }
+            }
         }
+    }
+
+    fn caches(&self) -> [PathBuf; 2] {
+        [self.dir.join("cache"), usenet::cache_dir(&self.dir)]
+    }
+
+    fn clear_caches(&self) {
+        for dir in self.caches() {
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("disk cache not cleared: {e}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// A VPN that can't start fails the stream rather than letting its traffic leave another
+    /// way.
+    fn way_out(&mut self) -> Result<Arc<net::Route>, String> {
+        let vpn = self.settings().vpn;
+        if let Some((made_for, route)) = &self.way_out
+            && *made_for == vpn
+        {
+            return Ok(route.clone());
+        }
+        let route = match &vpn {
+            None => net::Route::direct(),
+            Some(Vpn::Wireguard { config }) => {
+                let config = net::WireGuard::parse(config).map_err(|e| format!("the VPN's WireGuard file: {e}"))?;
+                net::Route::wireguard(config, None).map_err(|e| format!("the VPN didn't start: {e}"))?
+            }
+            Some(Vpn::Network { name }) => {
+                if !net::networks().iter().any(|(n, _)| n == name) {
+                    return Err(format!("the VPN's network {name} isn't connected"));
+                }
+                net::Route::new(Some(net::Bind::parse(name)), None).map_err(|e| e.to_string())?
+            }
+        };
+        let route = Arc::new(route);
+        self.way_out = Some((vpn, route.clone()));
+        Ok(route)
     }
 
     fn hold(&mut self, owner: Owner, held: Held, answer: Answer) {
@@ -332,6 +401,7 @@ impl Worker {
     fn open_usenet(&mut self, owner: Owner, source: UsenetSource) -> Result<(), String> {
         self.close(&owner);
         let engine = self.usenet_engine(&source.servers)?;
+        let route = self.way_out()?;
         self.streams.insert(
             owner.clone(),
             Open {
@@ -350,6 +420,7 @@ impl Worker {
             .spawn(move || {
                 let result = usenet::import(
                     &engine,
+                    &route,
                     &source.nzb_url,
                     source.filename.as_deref(),
                     source.user_agent.as_deref(),
@@ -473,7 +544,12 @@ impl Worker {
                 self.fail(&owner, "the usenet servers changed".into());
             }
         }
-        let engine = usenet::start(&self.dir, self.profile, servers)?;
+        let settings = self.settings();
+        let setup = usenet::Setup {
+            cache: share(&settings),
+            route: self.way_out()?,
+        };
+        let engine = usenet::start(&self.dir, self.profile, servers, &setup)?;
         log::info!("usenet engine started");
         self.usenet = Some(Usenet {
             engine: engine.clone(),
@@ -648,13 +724,16 @@ impl Worker {
             return Ok(running.engine.clone());
         }
         let settings = self.settings();
+        let route = self.way_out()?;
         let mut config = Config::new(self.profile);
-        config.disk = settings.cache;
+        config.disk = share(&settings);
         config.upload_rate = settings.upload.unwrap_or(u64::MAX);
         config.listen = settings.incoming.then_some(0);
         let options = Options {
             state: Some(self.dir.clone()),
-            map_port: settings.incoming,
+            // The router forwards to this device, not to a VPN's address.
+            map_port: settings.incoming && route.is_direct(),
+            route: Some(route),
             ..Options::default()
         };
         self.server()?;
@@ -688,12 +767,13 @@ impl Worker {
         if self.usenet.take().is_some() {
             log::info!("usenet engine stopped");
         }
-        let Some(Running { engine, events }) = self.running.take() else {
-            return;
-        };
-        drop(engine);
-        let _ = events.join();
-        log::info!("torrent engine stopped");
+        if let Some(Running { engine, events }) = self.running.take() {
+            drop(engine);
+            let _ = events.join();
+            log::info!("torrent engine stopped");
+        }
+        // A VPN's tunnel closes with the engines that used it.
+        self.way_out = None;
     }
 }
 
@@ -720,13 +800,23 @@ fn defaults(profile: Profile) -> Settings {
     let cache: u64 = match profile {
         Profile::Desktop => 5 << 30,
         Profile::Phone => 2 << 30,
-        Profile::Tv => 1 << 30,
-        Profile::Lite | Profile::Server => 0,
+        Profile::Tv | Profile::Lite | Profile::Server => 0,
     };
     Settings {
         upload: (upload != u64::MAX).then_some(upload),
         cache,
         incoming: false,
+        torrent: true,
+        usenet: true,
+        vpn: None,
+    }
+}
+
+/// Each engine's part of the disk cache: all of it while the page plays one kind alone.
+fn share(settings: &Settings) -> u64 {
+    match settings.torrent && settings.usenet {
+        true => settings.cache / 2,
+        false => settings.cache,
     }
 }
 

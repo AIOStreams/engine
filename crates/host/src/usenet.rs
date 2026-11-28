@@ -1,10 +1,11 @@
 //! Usenet releases for an app: the NZB fetched from its address, imported with the
 //! stream's own servers as providers, and one of its files chosen to play.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use net::Route;
 use torrent_engine::torrent::Profile;
 use torrent_engine::torrent::url::percent_decode;
 use usenet_engine::files::{self, File};
@@ -27,9 +28,15 @@ pub(crate) struct Imported {
     pub file: Option<File>,
 }
 
-/// An engine fetching from `servers`. Without a disk cache or census: a device pays for
-/// both in CPU, and the release is played straight away.
-pub(crate) fn start(dir: &Path, profile: Profile, servers: &[String]) -> Result<Arc<Engine>, String> {
+pub(crate) struct Setup {
+    /// Bytes of what was played kept on disk.
+    pub cache: u64,
+    pub route: Arc<Route>,
+}
+
+/// An engine fetching from `servers`. Without a census: a device pays for it in CPU, and the
+/// release is played straight away.
+pub(crate) fn start(dir: &Path, profile: Profile, servers: &[String], setup: &Setup) -> Result<Arc<Engine>, String> {
     let providers = servers
         .iter()
         .enumerate()
@@ -42,9 +49,12 @@ pub(crate) fn start(dir: &Path, profile: Profile, servers: &[String]) -> Result<
     let options = Options {
         fetch: fetch::Options {
             idle_trim: IDLE_TRIM,
+            disk_cache: setup.cache,
             ..defaults.fetch.clone()
         },
         memory: memory(profile),
+        route: Some(setup.route.clone()),
+        cache: Some(cache_dir(dir)),
         state: Some(dir.join("usenet")),
         census: CensusOptions {
             on: false,
@@ -56,6 +66,10 @@ pub(crate) fn start(dir: &Path, profile: Profile, servers: &[String]) -> Result<
     // Holes are padded as the stream plays; nothing here reports them.
     drop(engine.take_events());
     Ok(Arc::new(engine))
+}
+
+pub(crate) fn cache_dir(dir: &Path) -> PathBuf {
+    dir.join("usenet-cache")
 }
 
 /// Read-ahead and recently played articles share this.
@@ -116,6 +130,7 @@ fn provider(text: &str, place: usize) -> Result<ProviderConfig, String> {
 /// only playable one, else none and the page chooses.
 pub(crate) fn import(
     engine: &Engine,
+    route: &Route,
     url: &str,
     filename: Option<&str>,
     user_agent: Option<&str>,
@@ -124,7 +139,7 @@ pub(crate) fn import(
         Some(given) if !given.is_empty() => given.to_string(),
         _ => format!("engine/{}", env!("CARGO_PKG_VERSION")),
     };
-    let agent = net::Route::direct().http(user_agent, FETCH_TIMEOUT);
+    let agent = route.http(user_agent, FETCH_TIMEOUT);
     let text = agent
         .get(url)
         .call()
