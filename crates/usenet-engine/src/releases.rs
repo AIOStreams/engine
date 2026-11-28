@@ -75,7 +75,7 @@ impl Releases {
         fs::create_dir_all(&dir)?;
         let kept = dir.join("nzb.gz");
         if !kept.exists() {
-            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
             gz.write_all(nzb)?;
             write_whole(&kept, &gz.finish()?)?;
         }
