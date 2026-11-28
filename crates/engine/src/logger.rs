@@ -1,5 +1,20 @@
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::time::Instant;
+
+/// The workspace's crates this program runs. Below trace, any other crate only gets through
+/// with a warning or an error.
+const OURS: &[&str] = &[
+    "aiostreams_engine",
+    "gf16",
+    "net",
+    "stream",
+    "torrent",
+    "torrent_engine",
+    "usenet",
+    "usenet_engine",
+    "wireguard",
+    "yenc",
+];
 
 /// The level comes from `ENGINE_LOG`: error, warn, info, debug or trace.
 struct Stderr {
@@ -7,12 +22,17 @@ struct Stderr {
 }
 
 impl Log for Stderr {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.level() <= Level::Warn
+            || log::max_level() == LevelFilter::Trace
+            || OURS.contains(&metadata.target().split("::").next().unwrap_or_default())
     }
 
     /// A parent parses these lines: `[  12 ms] LEVEL crate: message`.
     fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         let t = self.start.elapsed();
         let source = record.target().split("::").next().unwrap_or_default();
         eprintln!(
