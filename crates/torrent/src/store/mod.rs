@@ -55,6 +55,8 @@ pub(crate) struct Held {
     /// Where `buf` starts in the piece.
     pub start: u32,
     pub whole: bool,
+    /// Its place in the order pieces were stored.
+    stored: u64,
 }
 
 impl Held {
@@ -72,6 +74,7 @@ impl Held {
 pub(crate) struct MemoryStore {
     pieces: HashMap<u32, Held>,
     bytes: u64,
+    stored: u64,
 }
 
 impl MemoryStore {
@@ -92,10 +95,12 @@ impl MemoryStore {
 
     pub fn insert(&mut self, piece: u32, buf: Arc<Vec<u8>>) {
         self.bytes += buf.len() as u64;
+        self.stored += 1;
         let held = Held {
             buf,
             start: 0,
             whole: true,
+            stored: self.stored,
         };
         if let Some(old) = self.pieces.insert(piece, held) {
             self.bytes -= old.buf.len() as u64;
@@ -129,5 +134,11 @@ impl MemoryStore {
 
     pub fn pieces(&self) -> impl Iterator<Item = u32> + '_ {
         self.pieces.keys().copied()
+    }
+
+    pub fn newest_first(&self) -> Vec<u32> {
+        let mut pieces: Vec<(u64, u32)> = self.pieces.iter().map(|(p, h)| (h.stored, *p)).collect();
+        pieces.sort_unstable_by(|a, b| b.cmp(a));
+        pieces.into_iter().map(|(_, p)| p).collect()
     }
 }

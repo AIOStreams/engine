@@ -99,6 +99,7 @@ impl Torrent {
         let readers: Vec<ReaderId> = s.readers.iter().map(|r| r.id).collect();
         self.waiters.retain(|w| !readers.contains(&w.reader));
         self.wants_dirty = true;
+        self.release(self.memory);
         readers
     }
 

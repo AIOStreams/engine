@@ -97,6 +97,8 @@ pub(crate) struct Torrent {
     peers: IdMap<ConnId, Peer>,
     pieces: Option<Pieces>,
     store: MemoryStore,
+    /// Its latest share of the memory budget.
+    memory: u64,
     cached: DiskCache,
     cache_open: bool,
     upload: Upload,
@@ -150,6 +152,7 @@ impl Torrent {
             peers: IdMap::default(),
             pieces: None,
             store: MemoryStore::default(),
+            memory: u64::MAX,
             cached: DiskCache::default(),
             cache_open: false,
             upload: Upload::default(),

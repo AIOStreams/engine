@@ -4,6 +4,7 @@ use super::Torrent;
 use crate::ctx::Ctx;
 use crate::id::ConnId;
 use crate::peer::Peer;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -11,11 +12,54 @@ use std::time::Duration;
 const SETTLE: Duration = Duration::from_secs(20);
 /// Smallest saving worth copying a held piece's remaining bytes for.
 const MIN_TRIM: u64 = 1 << 20;
+/// Bytes of held pieces no reader needs that stay anyway, newest first, for a peer to ask
+/// for or a reader to come back to.
+const SPARE: u64 = 16 << 20;
 
 impl Torrent {
+    pub(super) fn evict(&mut self, budget: u64) {
+        self.memory = budget;
+        self.release(budget);
+        self.evict_to(budget);
+    }
+
+    /// Drops the held pieces readers don't need and peers aren't fetching, past the newest
+    /// `SPARE` of them.
+    pub(super) fn release(&mut self, budget: u64) {
+        let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
+            return;
+        };
+        let share = budget / self.streams.len().max(1) as u64;
+        let zones: Vec<(u64, u64)> = self.streams.iter().flat_map(|s| s.held(meta, share)).collect();
+        let asked: HashSet<u32> = self
+            .peers
+            .values()
+            .flat_map(|p| p.asked.iter().map(|b| b.piece))
+            .collect();
+        let mut spare = 0;
+        for piece in self.store.newest_first() {
+            let start = meta.piece_offset(piece);
+            let end = start + meta.piece_size(piece) as u64;
+            if asked.contains(&piece) || zones.iter().any(|&(from, to)| from < end && start < to) {
+                continue;
+            }
+            let len = self.store.get(piece).map_or(0, |h| h.buf.len() as u64);
+            if spare + len <= SPARE {
+                spare += len;
+                continue;
+            }
+            if let Some(buf) = self.store.remove(piece) {
+                pieces.recycle(buf);
+            }
+            if !self.cached.contains(piece) {
+                pieces.evicted(piece);
+            }
+        }
+    }
+
     /// Drops held pieces farthest from every reader until memory fits the budget,
     /// then cuts the pieces readers keep down to the bytes they need.
-    pub(super) fn evict(&mut self, budget: u64) {
+    fn evict_to(&mut self, budget: u64) {
         let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
             return;
         };

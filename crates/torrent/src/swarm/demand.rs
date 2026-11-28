@@ -9,6 +9,11 @@ const DEFAULT_BITRATE: u64 = 2_500_000;
 const URGENT_SECS: u64 = 3;
 const MIN_URGENT: u64 = 2 << 20;
 const READ_AHEAD_SECS: u64 = 60;
+/// What a read with no bitrate fetches ahead: seconds of its own pace, and at least this.
+const PACE_AHEAD_SECS: f64 = 2.0;
+const PACE_FLOOR: u64 = 32 << 20;
+/// Seconds behind a player kept for it to go back to.
+const BEHIND_SECS: u64 = 10;
 const HEAD: u64 = 2 << 20;
 const TAIL: u64 = 2 << 20;
 
@@ -117,10 +122,50 @@ impl Stream {
         (self.bitrate() * URGENT_SECS).max(MIN_URGENT)
     }
 
+    /// A minute at the stream's bitrate; without one, what keeps up with the pace it fills at.
     pub fn read_ahead_bytes(&self, budget: u64) -> u64 {
-        (self.bitrate() * READ_AHEAD_SECS)
-            .min(budget)
-            .max(self.urgent_bytes())
+        let ahead = match self.opts.bitrate.filter(|b| *b > 0) {
+            Some(rate) => rate * READ_AHEAD_SECS,
+            None => ((self.filling.unwrap_or(0.0) * PACE_AHEAD_SECS) as u64).max(PACE_FLOOR),
+        };
+        ahead.min(budget).max(self.urgent_bytes())
+    }
+
+    pub fn behind_bytes(&self) -> u64 {
+        self.opts.bitrate.filter(|b| *b > 0).map_or(0, |rate| rate * BEHIND_SECS)
+    }
+
+    /// Where the newest player's read-ahead ends: its window within 60% of `share`, and no
+    /// more whole pieces from the playhead's than fit in `share` beside the head and tail.
+    fn ahead_end(&self, f: FileSpan, pos: u64, meta: &Metainfo, share: u64) -> u64 {
+        let at = f.offset + pos.min(f.length);
+        let window = self.read_ahead_bytes(share / 10 * 6);
+        let span = meta.piece_offset(meta.piece_at(at)) + share.saturating_sub(HEAD + TAIL);
+        (f.offset + (pos + window).min(f.length)).min(meta.piece_offset(meta.piece_at(span)))
+    }
+
+    /// The torrent bytes the stream keeps in memory: the file's head and tail, and around
+    /// each reader.
+    pub fn held(&self, meta: &Metainfo, share: u64) -> Vec<Range> {
+        let Some(f) = self.file else {
+            return Vec::new();
+        };
+        let end = f.offset + f.length;
+        let mut zones: Vec<Range> = self.head_range().into_iter().chain(self.tail_range()).collect();
+        for (i, pos) in self.positions().into_iter().enumerate() {
+            let at = f.offset + pos.min(f.length);
+            let urgent = (at + self.urgent_bytes()).min(end);
+            let ahead = match i {
+                0 => self.ahead_end(f, pos, meta, share).max(urgent),
+                _ => urgent,
+            };
+            zones.push((at.saturating_sub(self.behind_bytes()).max(f.offset), ahead.max(at + 1)));
+        }
+        for r in self.readers.iter().filter(|r| r.background && r.pos < f.length) {
+            let at = f.offset + r.pos;
+            zones.push((at, (at + self.urgent_bytes()).min(end)));
+        }
+        zones
     }
 
     /// Player positions, the most recent first; the cursor when none is open.
@@ -150,8 +195,7 @@ impl Stream {
 /// The pieces streams want, most pressing first: the newest player's next seconds,
 /// the file's end until fetched once, other players' next seconds, read-ahead, then the
 /// pieces background readers are at. `needs` is asked with the torrent bytes of the piece
-/// a zone covers. Read-ahead takes up to 60% of `memory`, and no more whole pieces from
-/// the playhead's than fit in it beside the head and tail kept.
+/// a zone covers.
 pub(crate) fn wanted(
     streams: &[&Stream],
     meta: &Metainfo,
@@ -201,10 +245,7 @@ pub(crate) fn wanted(
                 {
                     push((start, end), start, rate, true, true);
                 }
-                let window = s.read_ahead_bytes(share / 10 * 6);
-                let span = meta.piece_offset(meta.piece_at(at)) + share.saturating_sub(HEAD + TAIL);
-                let stop = (f.offset + (pos + window).min(f.length))
-                    .min(meta.piece_offset(meta.piece_at(span)));
+                let stop = s.ahead_end(f, pos, meta, share);
                 ahead.push(((end, stop.max(end)), at, rate));
             }
         }

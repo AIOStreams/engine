@@ -436,6 +436,8 @@ impl Torrent {
             return;
         }
         self.wants_dirty = false;
+        self.memory = memory;
+        self.release(memory);
         let (Some(meta), Some(pieces)) = (self.meta.as_ref(), self.pieces.as_mut()) else {
             return;
         };
