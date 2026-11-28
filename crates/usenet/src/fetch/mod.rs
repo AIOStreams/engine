@@ -69,8 +69,9 @@ pub struct Caching {
 const UNDECLARED: usize = 1 << 20;
 /// The message-id a keepalive asks about; any answer shows the connection works.
 const KEEPALIVE_ID: &str = "keepalive@engine.invalid";
-/// Bytes of articles no reader holds kept in memory while the disk cache has them too.
-const RAM_BESIDE_DISK: u64 = 16 << 20;
+/// Bytes of articles no reader holds that stay in memory, for a reader going back a little;
+/// keeping more is the disk cache's job.
+const RAM_SPARE: u64 = 16 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -656,9 +657,7 @@ impl Session {
         let article = Arc::new(article);
         if article.is_whole() && flight.cache {
             self.ram.insert(&flight.id, article.clone());
-            if self.disk.enabled() {
-                self.ram.fit(RAM_BESIDE_DISK);
-            }
+            self.ram.fit(RAM_SPARE);
             if store && let Some(at) = self.disk.add(DiskKey::of(&flight.id), article.data.len() as u64) {
                 self.actions.push_back(Action::Store {
                     id: flight.id.clone(),
