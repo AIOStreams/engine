@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use usenet_engine::Options;
 use usenet_engine::usenet::article::Keep;
-use usenet_engine::usenet::fetch::{FetchError, Priority, Request as Fetch};
+use usenet_engine::usenet::fetch::{Ask, Priority, Probed, Request as Fetch};
 use usenet_engine::usenet::filetype;
 
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
@@ -23,11 +23,6 @@ pub(super) struct SpeedTest {
     nzb: String,
 }
 
-/// Whether a server answered, having it or not.
-fn answered(result: &Result<Arc<usenet_engine::usenet::article::Article>, Error>) -> bool {
-    matches!(result, Ok(_) | Err(Error::Fetch(FetchError::Missing { .. })))
-}
-
 /// Why nothing answered, from what the engine saw of the provider.
 fn refusal(engine: &Engine, error: Option<String>) -> Value {
     let status = engine.status().ok().and_then(|(s, _)| s.into_iter().next());
@@ -39,34 +34,23 @@ fn refusal(engine: &Engine, error: Option<String>) -> Value {
     json!({ "ok": false, "code": code, "error": error })
 }
 
-/// Signs in and asks for an article no server has: the time of a second such ask, once
-/// the connection is up, is the provider's response time.
+/// Signs in and asks the server's clock: the time of a second ask, once the connection is
+/// up, is the provider's response time.
 pub(super) fn test(provider: &Provider) -> Value {
     let engine = match Engine::start(vec![provider.engine_config(0)], Options::default()) {
         Ok(engine) => engine,
         Err(e) => return json!({ "ok": false, "code": "unknown", "error": e.to_string() }),
     };
-    let ask = |n: u32| {
-        engine
-            .fetch(Fetch {
-                id: format!("test-{n}@engine.invalid"),
-                part: 1,
-                bytes: 0,
-                priority: Priority::High,
-                release: None,
-                keep: Keep::head(1),
-                cache: false,
-            })
-            .wait(ANSWER_WAIT)
+    let ask = || {
+        let answer = engine.probe("date@engine.invalid".into(), Ask::Date, vec![0], ANSWER_WAIT);
+        answer == Some(Probed::Present(0))
     };
-    let first = ask(1);
-    if !answered(&first) {
-        return refusal(&engine, first.err().map(|e| e.to_string()));
+    if !ask() {
+        return refusal(&engine, None);
     }
     let start = Instant::now();
-    let second = ask(2);
-    if !answered(&second) {
-        return refusal(&engine, second.err().map(|e| e.to_string()));
+    if !ask() {
+        return refusal(&engine, None);
     }
     json!({ "ok": true, "latencyMs": start.elapsed().as_millis() as u64 })
 }

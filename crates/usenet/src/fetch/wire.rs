@@ -37,10 +37,13 @@ impl Session {
     /// says wait.
     pub(super) fn send(&mut self, p: usize, conn: u64, flight_id: FlightId, class: Priority) -> bool {
         let flight = &self.flights[&flight_id];
-        if flight.ask == Some(Ask::Stat) {
-            let command = Command::Stat {
-                tag: flight_id,
-                id: flight.id.clone(),
+        if let Some(ask @ (Ask::Stat | Ask::Date)) = flight.ask {
+            let command = match ask {
+                Ask::Date => Command::Date { tag: flight_id },
+                _ => Command::Stat {
+                    tag: flight_id,
+                    id: flight.id.clone(),
+                },
             };
             let link = self.links.get_mut(&conn).expect("ready link");
             link.start(self.now);

@@ -14,7 +14,7 @@ use std::time::Duration;
 use usenet::Time;
 use usenet::article::Article;
 use usenet::fetch::disk::Layout;
-use usenet::fetch::{self, ProviderConfig, Request, Session};
+use usenet::fetch::{self, Ask, Probed, ProviderConfig, Request, Session};
 use usenet::memory::Memory;
 
 /// Wakes the reactor from its poll, or from resting while sockets fill.
@@ -208,6 +208,15 @@ impl Engine {
             reply: Reply::Tagged(tag, to),
         });
         ticket
+    }
+
+    /// Asks `providers`, by index, as `ask` says; `None` when no answer came within `wait`.
+    pub fn probe(&self, id: String, ask: Ask, providers: Vec<usize>, wait: Duration) -> Option<Probed> {
+        let (reply, answer) = sync_channel(1);
+        if !self.shared.send(Command::Probe { id, ask, providers, reply }) {
+            return None;
+        }
+        answer.recv_timeout(wait).ok()
     }
 
     pub fn cancel(&self, ticket: u64) {

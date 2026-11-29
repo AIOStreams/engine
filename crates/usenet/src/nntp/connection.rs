@@ -28,6 +28,10 @@ pub enum Command {
         tag: u64,
         id: String,
     },
+    /// The server's clock, which it answers without looking an article up.
+    Date {
+        tag: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -47,6 +51,7 @@ pub enum Reply {
     Article(Result<Article, DecodeError>),
     /// 430 or 423.
     Missing,
+    /// STAT found the article, or DATE was answered.
     Present,
     /// Any other status, with its line.
     Status(u16, String),
@@ -122,12 +127,14 @@ impl Connection {
                 expected,
             } => (tag, id, Kind::Body(out, keep, expected)),
             Command::Stat { tag, id } => (tag, id, Kind::Stat),
+            Command::Date { tag } => (tag, String::new(), Kind::Date),
         };
-        let verb = match kind {
-            Kind::Body(..) => "BODY",
-            Kind::Stat => "STAT",
+        let line = match kind {
+            Kind::Body(..) => format!("BODY <{id}>"),
+            Kind::Stat => format!("STAT <{id}>"),
+            Kind::Date => "DATE".to_string(),
         };
-        self.reader.write(&format!("{verb} <{id}>"));
+        self.reader.write(&line);
         self.reader.pending.push_back(Pending { tag, id, kind });
         self.pump();
     }
@@ -278,6 +285,7 @@ struct Pending {
 enum Kind {
     Body(Buffer, Keep, Expected),
     Stat,
+    Date,
 }
 
 /// The plaintext side: reply lines and article bodies in, commands out.
@@ -399,7 +407,7 @@ impl Reader {
                 return;
             }
             (_, 430 | 423) => Reply::Missing,
-            (Kind::Stat, 223) => Reply::Present,
+            (Kind::Stat, 223) | (Kind::Date, 111) => Reply::Present,
             (_, code) => Reply::Status(code, text(line)),
         };
         self.events.push_back(Event::Reply { tag, reply });

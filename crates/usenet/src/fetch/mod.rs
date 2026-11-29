@@ -201,14 +201,16 @@ pub enum Event {
     Probed { fetch: FetchId, result: Probed },
 }
 
-/// How a probe asks about an article: never shared, cached or remembered, as it is the
-/// providers' answers it wants, not the article.
+/// How a probe asks the providers: never shared, cached or remembered, as it is their
+/// answers it wants, not the article.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
     /// STAT on each provider in turn until one has it.
     Stat,
     /// BODY on each provider in turn until one has it.
     Body,
+    /// DATE on each provider in turn until one answers; the id is ignored.
+    Date,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -20,7 +20,7 @@ use usenet::Time;
 use usenet::archive::Stop;
 use usenet::article::{Article, Keep};
 use usenet::census::{self, Census, Judgement, Snapshot, Trust};
-use usenet::fetch::{self, Action, FetchError, FetchId, Priority, Request, Session, Stored};
+use usenet::fetch::{self, Action, Ask, FetchError, FetchId, Priority, Probed, Request, Session, Stored};
 use usenet::filetype::{self, Category};
 use usenet::holes::{Damage, Kind, Lost, Runs, Verdict};
 use usenet::layout::Layout;
@@ -56,6 +56,7 @@ impl Reply {
 
 pub(crate) enum Command {
     Fetch { ticket: u64, request: Request, reply: Reply },
+    Probe { id: String, ask: Ask, providers: Vec<usize>, reply: SyncSender<Probed> },
     Cancel(u64),
     Call(Box<dyn FnOnce(&mut Session) + Send>),
     Release { id: u64, release: Box<Release> },
@@ -133,6 +134,7 @@ pub(crate) struct Reactor {
     clock: Instant,
     tickets: IdMap<u64, FetchId>,
     replies: IdMap<FetchId, (u64, Reply)>,
+    probes: IdMap<FetchId, SyncSender<Probed>>,
     releases: IdMap<u64, Release>,
     readers: IdMap<u64, Open>,
     /// Fetches for readers, both ways.
@@ -172,6 +174,7 @@ impl Reactor {
             clock: Instant::now(),
             tickets: IdMap::default(),
             replies: IdMap::default(),
+            probes: IdMap::default(),
             releases: IdMap::default(),
             readers: IdMap::default(),
             reads: IdMap::default(),
@@ -250,6 +253,7 @@ impl Reactor {
     /// flight.
     fn unwatched(&self) -> bool {
         self.replies.is_empty()
+            && self.probes.is_empty()
             && self.sizings.is_empty()
             && self.readers.values().all(|r| r.waiting.is_none() && r.reader.ahead())
             && self.censuses.values().all(|a| a.priority == Priority::Idle)
@@ -262,6 +266,10 @@ impl Reactor {
                     let fetch = self.session.fetch(request, now);
                     self.tickets.insert(ticket, fetch);
                     self.replies.insert(fetch, (ticket, reply));
+                }
+                Ok(Command::Probe { id, ask, providers, reply }) => {
+                    let fetch = self.session.probe(id, 0, ask, providers, Priority::High, now);
+                    self.probes.insert(fetch, reply);
                 }
                 Ok(Command::Cancel(ticket)) => {
                     if let Some(fetch) = self.tickets.remove(&ticket) {
@@ -444,7 +452,9 @@ impl Reactor {
                     }
                 }
                 fetch::Event::Probed { fetch, result } => {
-                    if let Some(id) = self.census_of.remove(&fetch)
+                    if let Some(reply) = self.probes.remove(&fetch) {
+                        let _ = reply.try_send(result);
+                    } else if let Some(id) = self.census_of.remove(&fetch)
                         && let Some(a) = self.censuses.get_mut(&id)
                         && let Some(tag) = a.probes.remove(&fetch)
                     {
