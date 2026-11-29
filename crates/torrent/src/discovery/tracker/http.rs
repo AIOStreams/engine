@@ -1,35 +1,44 @@
 use super::{AnnounceEvent, AnnounceReply, AnnounceRequest, Counts};
 use crate::InfoHash;
 use crate::bencode::{self, Value};
-use crate::url::percent_encode;
 use crate::wire::pex::compact;
 
-pub(crate) fn announce_url(
-    base: &str,
-    req: &AnnounceRequest,
-    peer_id: &[u8; 20],
-    key: u32,
-) -> String {
+pub(crate) fn announce_url(base: &str, req: &AnnounceRequest) -> String {
     let mut url = String::from(base);
     url.push(if base.contains('?') { '&' } else { '?' });
-    url.push_str("info_hash=");
-    url.push_str(&percent_encode(req.info_hash.as_bytes()));
-    url.push_str("&peer_id=");
-    url.push_str(&percent_encode(peer_id));
     url.push_str(&format!(
-        "&port={}&uploaded={}&downloaded={}&left={}&compact=1&no_peer_id=1&numwant={}&key={key:08x}",
+        "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&corrupt={}&key={:08X}",
+        escape(req.info_hash.as_bytes()),
+        escape(&req.peer_id),
         req.port.max(1),
         req.uploaded,
         req.downloaded,
         req.left,
-        req.numwant
+        req.corrupt,
+        req.key,
     ));
     match req.event {
         AnnounceEvent::None => {}
         AnnounceEvent::Started => url.push_str("&event=started"),
         AnnounceEvent::Stopped => url.push_str("&event=stopped"),
     }
+    url.push_str(&format!(
+        "&numwant={}&compact=1&no_peer_id=1&supportcrypto=1&redundant={}",
+        req.numwant, req.redundant
+    ));
     url
+}
+
+fn escape(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"-_!.~*()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
 }
 
 /// BEP 48: the announce URL with `announce` in its last path part turned into `scrape`.
@@ -47,7 +56,7 @@ pub(crate) fn scrape_url(announce: &str, hashes: &[InfoHash]) -> Option<String> 
     for hash in hashes {
         url.push(sep);
         url.push_str("info_hash=");
-        url.push_str(&percent_encode(hash.as_bytes()));
+        url.push_str(&escape(hash.as_bytes()));
         sep = '&';
     }
     Some(url)
@@ -125,26 +134,30 @@ mod tests {
 
     #[test]
     fn builds_the_query() {
+        let mut hash = [0; 20];
+        for (i, b) in hash.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&"36c49c07fa0bfbb3f99405bd4a8fe4c1e2f34525"[i * 2..i * 2 + 2], 16).unwrap();
+        }
         let req = AnnounceRequest {
-            info_hash: InfoHash::new([0xab; 20]),
-            downloaded: 1,
-            uploaded: 2,
-            left: 3,
+            info_hash: InfoHash::new(hash),
+            peer_id: *b"-AS1000-KHUjT.TtYwH7",
+            key: 0xce10_3642,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1_048_576,
+            corrupt: 0,
+            redundant: 0,
             event: AnnounceEvent::Started,
-            numwant: 50,
-            port: 0,
+            numwant: 200,
+            port: 6881,
         };
-        let url = announce_url(
-            "https://t.example/announce?passkey=x",
-            &req,
-            b"-AS0100-abcdefghijkl",
-            1,
+        // As libtorrent announces this torrent.
+        assert_eq!(
+            announce_url("http://t.example/announce", &req),
+            "http://t.example/announce?info_hash=6%c4%9c%07%fa%0b%fb%b3%f9%94%05%bdJ%8f%e4%c1%e2%f3E%25&peer_id=-AS1000-KHUjT.TtYwH7&port=6881&uploaded=0&downloaded=0&left=1048576&corrupt=0&key=CE103642&event=started&numwant=200&compact=1&no_peer_id=1&supportcrypto=1&redundant=0"
         );
-        assert!(url.starts_with("https://t.example/announce?passkey=x&info_hash=%AB%AB"));
-        assert!(
-            url.contains("&peer_id=-AS0100-abcdefghijkl&port=1&uploaded=2&downloaded=1&left=3")
-        );
-        assert!(url.ends_with("&event=started"));
+        let url = announce_url("https://t.example/announce?passkey=x", &req);
+        assert!(url.starts_with("https://t.example/announce?passkey=x&info_hash=6%c4"));
     }
 
     #[test]
@@ -172,7 +185,7 @@ mod tests {
     fn scrapes_where_the_announce_url_allows() {
         let hashes = [InfoHash::new([0xab; 20])];
         let url = scrape_url("http://t.example/x/announce.php?k=1", &hashes).unwrap();
-        assert!(url.starts_with("http://t.example/x/scrape.php?k=1&info_hash=%AB"));
+        assert!(url.starts_with("http://t.example/x/scrape.php?k=1&info_hash=%ab"));
         assert!(scrape_url("http://t.example/a", &hashes).is_none());
         let mut body = b"d5:filesd20:".to_vec();
         body.extend_from_slice(&[0xab; 20]);

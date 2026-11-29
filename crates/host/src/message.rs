@@ -113,6 +113,8 @@ pub struct Settings {
     pub usenet: bool,
     /// Where the engines' traffic leaves; straight out without one.
     pub vpn: Option<Vpn>,
+    /// The app's version.
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

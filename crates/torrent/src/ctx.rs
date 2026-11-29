@@ -10,7 +10,6 @@ use std::net::SocketAddr;
 pub(crate) struct Ctx<'a> {
     pub now: Time,
     pub config: &'a Config,
-    pub peer_id: &'a [u8; 20],
     pub rng: &'a mut Rng,
     pub out: &'a mut Outbox,
     pub routes: &'a mut IdMap<ConnId, InfoHash>,

@@ -1,6 +1,39 @@
 use crate::peer::Blocklist;
+use crate::rand::Rng;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub agent: String,
+    pub peer_id_prefix: [u8; 8],
+}
+
+const PEER_ID_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.!~*()";
+
+impl Identity {
+    pub fn aiostreams(version: &str) -> Identity {
+        let release = version.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("");
+        let mut digits = release.bytes().filter(u8::is_ascii_digit);
+        let mut peer_id_prefix = *b"-AS0000-";
+        for b in &mut peer_id_prefix[3..7] {
+            *b = digits.next().unwrap_or(b'0');
+        }
+        Identity {
+            agent: format!("AIOStreams/{version}"),
+            peer_id_prefix,
+        }
+    }
+
+    pub(crate) fn peer_id(&self, rng: &mut Rng) -> [u8; 20] {
+        let mut id = [0; 20];
+        id[..8].copy_from_slice(&self.peer_id_prefix);
+        for b in &mut id[8..] {
+            *b = PEER_ID_CHARS[rng.next_u32() as usize % PEER_ID_CHARS.len()];
+        }
+        id
+    }
+}
 
 /// The kind of device the engine runs on; sets every default below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,10 +49,7 @@ pub enum Profile {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub profile: Profile,
-    /// The name peers see in the extension handshake.
-    pub client: String,
-    /// The first 8 bytes of our peer id, such as `-AS0100-`.
-    pub peer_id_prefix: [u8; 8],
+    pub identity: Identity,
     /// Live peers per torrent while a stream starts, then once it is steady.
     pub start_peers: usize,
     pub steady_peers: usize,
@@ -121,8 +151,7 @@ impl Config {
         };
         Config {
             profile,
-            client: format!("torrent {}", env!("CARGO_PKG_VERSION")),
-            peer_id_prefix: *b"-AS0100-",
+            identity: Identity::aiostreams(env!("CARGO_PKG_VERSION")),
             start_peers,
             steady_peers,
             half_open,

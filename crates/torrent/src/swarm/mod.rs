@@ -19,6 +19,7 @@ use crate::action::{Event, Failure};
 use crate::ctx::Ctx;
 use crate::id::{ConnId, IdMap, ReaderId, StreamId};
 use crate::peer::{Origin, Peer, PeerBook, State};
+use crate::rand::Rng;
 use crate::store::{DiskCache, MemoryStore};
 use crate::wire::{BLOCK, Message};
 use crate::{Config, InfoHash, Metainfo, Source, Time};
@@ -67,6 +68,8 @@ pub(crate) struct Counters {
     pub downloaded: u64,
     pub uploaded: u64,
     pub wasted: u64,
+    /// The part of `wasted` in pieces that failed their hash.
+    pub corrupt: u64,
     pub verified: u64,
     pub hash_fails: u32,
 }
@@ -88,6 +91,8 @@ struct Waiter {
 /// One swarm: its peers, pieces and the streams reading it.
 pub(crate) struct Torrent {
     pub hash: InfoHash,
+    peer_id: [u8; 20],
+    tracker_key: u32,
     name: Option<String>,
     meta: Option<Arc<Metainfo>>,
     private: bool,
@@ -139,10 +144,12 @@ pub(crate) struct Torrent {
 }
 
 impl Torrent {
-    pub fn new(source: Source, config: &Config, now: Time) -> Torrent {
+    pub fn new(source: Source, config: &Config, rng: &mut Rng, now: Time) -> Torrent {
         let private = source.metainfo.as_ref().is_some_and(|m| m.is_private());
         let mut torrent = Torrent {
             hash: source.info_hash,
+            peer_id: config.identity.peer_id(rng),
+            tracker_key: rng.next_u32(),
             name: source.name.clone(),
             meta: None,
             private,

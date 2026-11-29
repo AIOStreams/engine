@@ -17,23 +17,27 @@ const NUMWANT: u32 = 200;
 const UNKNOWN_LEFT: u64 = 1 << 34;
 
 impl Torrent {
-    fn announce_request(&self, event: AnnounceEvent) -> AnnounceRequest {
+    fn announce_request(&self, event: AnnounceEvent, listen: Option<u16>) -> AnnounceRequest {
         let left = match &self.meta {
             Some(meta) => meta.length().saturating_sub(self.stats.verified),
             None => UNKNOWN_LEFT,
         };
         AnnounceRequest {
             info_hash: self.hash,
+            peer_id: self.peer_id,
+            key: self.tracker_key,
             downloaded: self.stats.downloaded,
             uploaded: self.stats.uploaded,
             left,
+            corrupt: self.stats.corrupt,
+            redundant: self.stats.wasted - self.stats.corrupt,
             event,
-            numwant: NUMWANT,
-            port: 0,
+            numwant: if event == AnnounceEvent::Stopped { 0 } else { NUMWANT },
+            port: listen.unwrap_or(0),
         }
     }
 
-    pub fn due_announces(&mut self, now: Time) -> Vec<(String, AnnounceRequest)> {
+    pub fn due_announces(&mut self, listen: Option<u16>, now: Time) -> Vec<(String, AnnounceRequest)> {
         let mut due = Vec::new();
         if self.parked {
             return due;
@@ -48,7 +52,7 @@ impl Torrent {
             } else {
                 AnnounceEvent::Started
             };
-            due.push((a.url.clone(), self.announce_request(event)));
+            due.push((a.url.clone(), self.announce_request(event, listen)));
             self.announces[i].pending = true;
             self.announces[i].last = now;
         }
@@ -56,10 +60,10 @@ impl Torrent {
     }
 
     /// Tells the trackers that heard from us that we have left.
-    pub fn stop_announces(&self) -> Vec<(String, AnnounceRequest)> {
+    pub fn stop_announces(&self, listen: Option<u16>) -> Vec<(String, AnnounceRequest)> {
         let started = self.announces.iter().filter(|a| a.started);
         started
-            .map(|a| (a.url.clone(), self.announce_request(AnnounceEvent::Stopped)))
+            .map(|a| (a.url.clone(), self.announce_request(AnnounceEvent::Stopped, listen)))
             .collect()
     }
 

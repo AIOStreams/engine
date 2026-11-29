@@ -9,6 +9,8 @@ const CONNECT: u32 = 0;
 const ANNOUNCE: u32 = 1;
 const SCRAPE: u32 = 2;
 const ERROR: u32 = 3;
+/// BEP 41.
+const URL_DATA: u8 = 2;
 
 pub(crate) enum Response {
     Connect {
@@ -49,32 +51,30 @@ pub(crate) fn connect(tid: u32) -> Vec<u8> {
     out
 }
 
-pub(crate) fn announce(
-    connection: u64,
-    tid: u32,
-    req: &AnnounceRequest,
-    peer_id: &[u8; 20],
-    key: u32,
-) -> Vec<u8> {
+pub(crate) fn announce(connection: u64, tid: u32, req: &AnnounceRequest, target: &str) -> Vec<u8> {
     let event: u32 = match req.event {
         AnnounceEvent::None => 0,
         AnnounceEvent::Started => 2,
         AnnounceEvent::Stopped => 3,
     };
-    let mut out = Vec::with_capacity(98);
+    let mut out = Vec::with_capacity(100 + target.len());
     out.extend_from_slice(&connection.to_be_bytes());
     out.extend_from_slice(&ANNOUNCE.to_be_bytes());
     out.extend_from_slice(&tid.to_be_bytes());
     out.extend_from_slice(req.info_hash.as_bytes());
-    out.extend_from_slice(peer_id);
+    out.extend_from_slice(&req.peer_id);
     out.extend_from_slice(&req.downloaded.to_be_bytes());
     out.extend_from_slice(&req.left.to_be_bytes());
     out.extend_from_slice(&req.uploaded.to_be_bytes());
     out.extend_from_slice(&event.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(&key.to_be_bytes());
+    out.extend_from_slice(&req.key.to_be_bytes());
     out.extend_from_slice(&(req.numwant as i32).to_be_bytes());
     out.extend_from_slice(&req.port.to_be_bytes());
+    for chunk in target.as_bytes().chunks(255) {
+        out.extend_from_slice(&[URL_DATA, chunk.len() as u8]);
+        out.extend_from_slice(chunk);
+    }
     out
 }
 
@@ -143,17 +143,22 @@ mod tests {
         assert_eq!(connect(7).len(), 16);
         let req = AnnounceRequest {
             info_hash: InfoHash::new([1; 20]),
+            peer_id: [2; 20],
+            key: 3,
             downloaded: 5,
             uploaded: 0,
             left: 9,
+            corrupt: 0,
+            redundant: 0,
             event: AnnounceEvent::Started,
             numwant: 200,
             port: 0,
         };
-        let packet = announce(42, 7, &req, &[2; 20], 3);
-        assert_eq!(packet.len(), 98);
+        let packet = announce(42, 7, &req, "/announce");
         assert_eq!(&packet[..8], &42u64.to_be_bytes());
         assert_eq!(&packet[80..84], &2u32.to_be_bytes());
+        // The option libtorrent sends for `/announce`.
+        assert_eq!(&packet[98..], b"\x02\x09/announce");
 
         let mut reply = vec![0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 7, 8, 0, 0, 0, 3, 0, 0, 0, 9];
         reply.extend_from_slice(&[10, 0, 0, 1, 0x1a, 0xe1, 10, 0, 0, 2, 0, 0]);

@@ -146,7 +146,7 @@ impl Engine {
             _ => None,
         };
         let cache_usage = (disk.is_some() && config.disk > 0).then_some((cache_size, config.disk));
-        let http = route.http(config.client.clone(), HTTP_TIMEOUT);
+        let http = route.http(config.identity.agent.clone(), HTTP_TIMEOUT);
         let workers = Workers::start(hashers, 2, http, done_tx, waker.clone());
         config.ipv6 &= route.has_v6();
         let mut sockets = Sockets::new(poll.registry(), route.clone(), waker.clone(), config.ipv6)?;

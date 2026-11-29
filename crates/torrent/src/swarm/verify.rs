@@ -218,8 +218,10 @@ impl Torrent {
             self.announce_holdings(ctx);
         } else {
             let sent = pieces.failed(piece);
+            let size = pieces.meta.piece_size(piece) as u64;
             self.stats.hash_fails += 1;
-            self.stats.wasted += pieces.meta.piece_size(piece) as u64;
+            self.stats.wasted += size;
+            self.stats.corrupt += size;
             let mut senders: Vec<ConnId> = sent.iter().map(|s| s.from).collect();
             senders.sort();
             senders.dedup();

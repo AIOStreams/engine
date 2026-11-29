@@ -19,7 +19,7 @@ pub mod wire;
 
 pub use action::{Action, Candidate, Digest, Event, Failure, Read};
 pub use bitfield::Bitfield;
-pub use config::{Config, DEFAULT_DHT_BOOTSTRAP, DEFAULT_TRACKERS, Profile};
+pub use config::{Config, DEFAULT_DHT_BOOTSTRAP, DEFAULT_TRACKERS, Identity, Profile};
 pub use discovery::lsd::GROUP as LSD_GROUP;
 pub use discovery::tracker::Counts;
 pub use error::Error;

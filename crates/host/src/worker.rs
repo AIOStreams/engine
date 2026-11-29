@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use stream::{Route, Server};
 use torrent_engine::torrent::{
-    Config, Event, FileChoice, InfoHash, Profile, Source, StreamOptions, Verdict,
+    Config, Event, FileChoice, Identity, InfoHash, Profile, Source, StreamOptions, Verdict,
 };
 use torrent_engine::{Engine, Options, Stream};
 use usenet_engine::files::File;
@@ -729,6 +729,9 @@ impl Worker {
         config.disk = share(&settings);
         config.upload_rate = settings.upload.unwrap_or(u64::MAX);
         config.listen = settings.incoming.then_some(0);
+        if let Some(version) = settings.client_version.as_deref() {
+            config.identity = Identity::aiostreams(version);
+        }
         let options = Options {
             state: Some(self.dir.clone()),
             // The router forwards to this device, not to a VPN's address.
@@ -809,6 +812,7 @@ fn defaults(profile: Profile) -> Settings {
         torrent: true,
         usenet: true,
         vpn: None,
+        client_version: None,
     }
 }
 

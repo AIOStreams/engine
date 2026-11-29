@@ -57,7 +57,7 @@ impl Torrent {
         if h.info_hash != self.hash {
             return Err("wrong info hash");
         }
-        if h.peer_id == *ctx.peer_id {
+        if h.peer_id == self.peer_id {
             return Err("connected to ourselves");
         }
         let metadata_size = self.meta.as_ref().map(|m| m.info_bytes().len() as u32);
@@ -69,7 +69,7 @@ impl Torrent {
             let ours = Handshake {
                 reserved: Handshake::OURS,
                 info_hash: self.hash,
-                peer_id: *ctx.peer_id,
+                peer_id: self.peer_id,
             };
             p.send_with(ctx.out, |buf| ours.write(buf));
         }
@@ -82,7 +82,7 @@ impl Torrent {
         };
         if h.extensions() {
             let payload = ExtHandshake::ours(Ours {
-                client: &ctx.config.client,
+                client: &ctx.config.identity.agent,
                 reqq: ctx.config.reqq,
                 metadata_size,
                 listen: ctx.config.listen,

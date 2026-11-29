@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use torrent::{Chunk, Digest, InfoHash};
+use ureq::config::AutoHeaderValue;
 
 const MAX_BODY: u64 = 4 << 20;
 /// Web seed fetches at once, across torrents.
@@ -143,10 +144,12 @@ fn work(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, waker: &Waker, agent: 
 
 /// A server that ignores `range` fails, unless the range was its whole file.
 fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
-    let mut request = agent.get(url);
-    if let Some((first, last)) = range {
-        request = request.header("Range", format!("bytes={first}-{last}"));
-    }
+    let mut request = agent.get(url).config().accept(AutoHeaderValue::None).build();
+    request = match range {
+        Some((first, last)) => request.header("Range", format!("bytes={first}-{last}")),
+        // A tracker's, whose connection isn't used again.
+        None => request.header("Connection", "close"),
+    };
     let mut response = request.call().map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
     let wanted = range.map(|(first, last)| last + 1 - first);

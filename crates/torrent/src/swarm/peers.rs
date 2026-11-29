@@ -62,7 +62,7 @@ impl Torrent {
         let h = Handshake {
             reserved: Handshake::OURS,
             info_hash: self.hash,
-            peer_id: *ctx.peer_id,
+            peer_id: self.peer_id,
         };
         if p.encrypted {
             let mut ia = Vec::new();

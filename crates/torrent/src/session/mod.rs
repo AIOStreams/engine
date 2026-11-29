@@ -37,7 +37,6 @@ pub struct Traffic {
 pub struct Session {
     config: Config,
     rng: Rng,
-    peer_id: [u8; 20],
     out: Outbox,
     torrents: HashMap<InfoHash, Torrent>,
     routes: IdMap<ConnId, InfoHash>,
@@ -74,7 +73,6 @@ macro_rules! ctx {
         $crate::ctx::Ctx {
             now: $now,
             config: &$self.config,
-            peer_id: &$self.peer_id,
             rng: &mut $self.rng,
             out: &mut $self.out,
             routes: &mut $self.routes,
@@ -95,12 +93,9 @@ mod incoming;
 mod utp;
 
 impl Session {
-    /// `seed` should come from a real source of randomness: it makes the peer id.
+    /// `seed` should come from a real source of randomness: it makes the peer ids.
     pub fn new(config: Config, seed: u64, now: Time) -> Session {
         let mut rng = Rng::new(seed);
-        let mut peer_id = [0u8; 20];
-        peer_id[..8].copy_from_slice(&config.peer_id_prefix);
-        rng.fill(&mut peer_id[8..]);
         let mut node_id = [0u8; 20];
         rng.fill(&mut node_id);
         let secret = rng.next_u64();
@@ -108,12 +103,10 @@ impl Session {
             let bootstrap = config.dht_bootstrap.clone();
             Dht::new(node_id, bootstrap, !config.dht_node, secret)
         });
-        let key = rng.next_u32();
         let upload = Bucket::new(config.upload_rate, now);
         Session {
             config,
             rng,
-            peer_id,
             out: Outbox::default(),
             torrents: HashMap::new(),
             routes: IdMap::default(),
@@ -121,7 +114,7 @@ impl Session {
             readers: IdMap::default(),
             incoming: IdMap::default(),
             utp: crate::utp::Utp::default(),
-            trackers: Trackers::new(key),
+            trackers: Trackers::default(),
             scrapes: Scrapes::default(),
             dht,
             jobs: IdMap::default(),
@@ -143,10 +136,6 @@ impl Session {
 
     pub fn config(&self) -> &Config {
         &self.config
-    }
-
-    pub fn peer_id(&self) -> &[u8; 20] {
-        &self.peer_id
     }
 
     /// Splits the disk cache evenly between the torrents not parked, shrinking any
@@ -185,7 +174,7 @@ impl Session {
             }
             None => {
                 self.torrents
-                    .insert(hash, Torrent::new(source, &self.config, now));
+                    .insert(hash, Torrent::new(source, &self.config, &mut self.rng, now));
                 self.admit(hash, now);
                 self.lsd_due = true;
                 false
@@ -240,9 +229,8 @@ impl Session {
         let Some(t) = self.torrents.get_mut(&hash) else {
             return;
         };
-        for (url, req) in t.stop_announces() {
-            self.trackers
-                .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
+        for (url, req) in t.stop_announces(self.config.listen) {
+            self.trackers.announce(&url, req, &mut self.rng, now, &mut self.out);
         }
         if let (Some(dht), Some(lookup)) = (self.dht.as_mut(), t.lookup.take()) {
             dht.cancel(lookup);
@@ -737,8 +725,7 @@ impl Session {
         if data.starts_with(b"BT-SEARCH") {
             self.local_announce(from, data, now);
         } else if self.trackers.is_tracker(&from) {
-            self.trackers
-                .datagram(from, data, &self.peer_id, &mut self.rng, now, &mut self.out);
+            self.trackers.datagram(from, data, &mut self.rng, now, &mut self.out);
             self.route_tracker_results(now);
         } else if crate::utp::is_utp(data) {
             self.utp_datagram(from, data, now);
@@ -829,10 +816,8 @@ impl Session {
             if !self.online || t.holding() {
                 continue;
             }
-            for (url, mut req) in t.due_announces(now) {
-                req.port = self.config.listen.unwrap_or(0);
-                self.trackers
-                    .announce(&url, req, &self.peer_id, &mut self.rng, now, &mut self.out);
+            for (url, req) in t.due_announces(self.config.listen, now) {
+                self.trackers.announce(&url, req, &mut self.rng, now, &mut self.out);
             }
             if let Some(dht) = self.dht.as_mut() {
                 if t.lookup.is_some_and(|l| !dht.is_running(l)) {

@@ -3,7 +3,7 @@
 use super::*;
 use std::thread;
 use torrent_engine::load_blocklist;
-use torrent_engine::torrent::{Blocklist, Event, Profile};
+use torrent_engine::torrent::{Blocklist, Event, Identity, Profile};
 
 /// How long a stopped engine may stay in use by requests still running on it.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -35,6 +35,8 @@ pub(super) struct Config {
     map_port: bool,
     /// A blocklist file or address.
     blocklist: Option<String>,
+    /// AIOStreams' version.
+    client_version: Option<String>,
 }
 
 impl Config {
@@ -67,6 +69,9 @@ impl Config {
         config.seed_cached = self.seed_cached;
         config.listen = self.listen;
         config.blocklist = blocklist;
+        if let Some(version) = &self.client_version {
+            config.identity = Identity::aiostreams(version);
+        }
         Engine::start_with(config, options).map_err(internal)
     }
 }

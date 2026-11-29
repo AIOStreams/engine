@@ -21,9 +21,13 @@ pub(crate) enum AnnounceEvent {
 #[derive(Debug, Clone)]
 pub(crate) struct AnnounceRequest {
     pub info_hash: InfoHash,
+    pub peer_id: [u8; 20],
+    pub key: u32,
     pub downloaded: u64,
     pub uploaded: u64,
     pub left: u64,
+    pub corrupt: u64,
+    pub redundant: u64,
     pub event: AnnounceEvent,
     pub numwant: u32,
     pub port: u16,
@@ -79,6 +83,7 @@ struct Tracker {
     kind: Kind,
     host: String,
     port: u16,
+    target: String,
     addr: Option<SocketAddr>,
     resolving: bool,
     down_until: Time,
@@ -102,31 +107,18 @@ struct Tx {
 }
 
 /// Every tracker any torrent uses, sharing UDP connection ids across torrents.
+#[derive(Default)]
 pub(crate) struct Trackers {
     trackers: HashMap<String, Tracker>,
     resolves: HashMap<u64, String>,
     gets: HashMap<u64, (String, Job)>,
     txs: HashMap<u32, Tx>,
     addrs: HashSet<SocketAddr>,
-    key: u32,
     results: Vec<TrackerResult>,
     scrapes: Vec<ScrapeResult>,
 }
 
 impl Trackers {
-    pub fn new(key: u32) -> Trackers {
-        Trackers {
-            trackers: HashMap::new(),
-            resolves: HashMap::new(),
-            gets: HashMap::new(),
-            txs: HashMap::new(),
-            addrs: HashSet::new(),
-            key,
-            results: Vec::new(),
-            scrapes: Vec::new(),
-        }
-    }
-
     pub fn take_results(&mut self) -> Vec<TrackerResult> {
         std::mem::take(&mut self.results)
     }
@@ -139,16 +131,8 @@ impl Trackers {
         self.addrs.contains(from)
     }
 
-    pub fn announce(
-        &mut self,
-        url: &str,
-        req: AnnounceRequest,
-        peer_id: &[u8; 20],
-        rng: &mut Rng,
-        now: Time,
-        out: &mut Outbox,
-    ) {
-        self.submit(url, Job::Announce(req), peer_id, rng, now, out);
+    pub fn announce(&mut self, url: &str, req: AnnounceRequest, rng: &mut Rng, now: Time, out: &mut Outbox) {
+        self.submit(url, Job::Announce(req), rng, now, out);
     }
 
     /// Asks for the counts of up to `SCRAPE_HASHES` torrents; one `ScrapeResult` with `id` follows.
@@ -161,18 +145,10 @@ impl Trackers {
         now: Time,
         out: &mut Outbox,
     ) {
-        self.submit(url, Job::Scrape { id, hashes }, &[0; 20], rng, now, out);
+        self.submit(url, Job::Scrape { id, hashes }, rng, now, out);
     }
 
-    fn submit(
-        &mut self,
-        url: &str,
-        job: Job,
-        peer_id: &[u8; 20],
-        rng: &mut Rng,
-        now: Time,
-        out: &mut Outbox,
-    ) {
+    fn submit(&mut self, url: &str, job: Job, rng: &mut Rng, now: Time, out: &mut Outbox) {
         if !self.trackers.contains_key(url) {
             match parse(url) {
                 Some(t) => {
@@ -188,7 +164,7 @@ impl Trackers {
         match t.kind {
             Kind::Http => {
                 let target = match &job {
-                    Job::Announce(req) => Some(http::announce_url(url, req, peer_id, self.key)),
+                    Job::Announce(req) => Some(http::announce_url(url, req)),
                     Job::Scrape { hashes, .. } => http::scrape_url(url, hashes),
                 };
                 let Some(target) = target else {
@@ -226,9 +202,7 @@ impl Trackers {
                     Some((connection, until)) if until > now => {
                         let tid = rng.next_u32();
                         let data = match &job {
-                            Job::Announce(req) => {
-                                udp::announce(connection, tid, req, peer_id, self.key)
-                            }
+                            Job::Announce(req) => udp::announce(connection, tid, req, &t.target),
                             Job::Scrape { hashes, .. } => udp::scrape(connection, tid, hashes),
                         };
                         let to = t.addr.unwrap();
@@ -319,15 +293,7 @@ impl Trackers {
     }
 
     /// Returns whether the datagram was a tracker's.
-    pub fn datagram(
-        &mut self,
-        from: SocketAddr,
-        data: &[u8],
-        peer_id: &[u8; 20],
-        rng: &mut Rng,
-        now: Time,
-        out: &mut Outbox,
-    ) -> bool {
+    pub fn datagram(&mut self, from: SocketAddr, data: &[u8], rng: &mut Rng, now: Time, out: &mut Outbox) -> bool {
         let Some(response) = udp::parse(data) else {
             return false;
         };
@@ -346,7 +312,7 @@ impl Trackers {
                 t.connecting = false;
                 t.connection = Some((connection, now + CONNECTION_LIFE));
                 for job in std::mem::take(&mut t.waiting) {
-                    self.submit(&tx.url, job, peer_id, rng, now, out);
+                    self.submit(&tx.url, job, rng, now, out);
                 }
             }
             (udp::Response::Error { message, .. }, TxKind::Connect) => {
@@ -461,6 +427,7 @@ fn parse(url: &str) -> Option<Tracker> {
         _ => return None,
     };
     let authority = rest.split(['/', '?']).next()?;
+    let target = rest[authority.len()..].to_string();
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
@@ -486,6 +453,7 @@ fn parse(url: &str) -> Option<Tracker> {
         kind,
         host: host.to_string(),
         port,
+        target,
         addr: None,
         resolving: false,
         down_until: Time::ZERO,
@@ -502,9 +470,13 @@ mod tests {
     fn request() -> AnnounceRequest {
         AnnounceRequest {
             info_hash: InfoHash::new([9; 20]),
+            peer_id: [3; 20],
+            key: 1,
             downloaded: 0,
             uploaded: 0,
             left: 100,
+            corrupt: 0,
+            redundant: 0,
             event: AnnounceEvent::Started,
             numwant: 200,
             port: 0,
@@ -527,13 +499,12 @@ mod tests {
 
     #[test]
     fn udp_resolve_connect_announce() {
-        let mut t = Trackers::new(1);
+        let mut t = Trackers::default();
         let mut out = Outbox::default();
         let mut rng = Rng::new(1);
         let url = "udp://t.example:80/announce";
-        let peer_id = [3; 20];
         let now = Time::ZERO;
-        t.announce(url, request(), &peer_id, &mut rng, now, &mut out);
+        t.announce(url, request(), &mut rng, now, &mut out);
         let Some(Action::Resolve { id, .. }) = out.actions.pop_front() else {
             panic!("should resolve")
         };
@@ -546,7 +517,7 @@ mod tests {
         let mut answer = vec![0, 0, 0, 0];
         answer.extend_from_slice(tid);
         answer.extend_from_slice(&99u64.to_be_bytes());
-        assert!(t.datagram(addr, &answer, &peer_id, &mut rng, now, &mut out));
+        assert!(t.datagram(addr, &answer, &mut rng, now, &mut out));
         let Some(Action::Send { data, .. }) = out.actions.pop_front() else {
             panic!("should announce")
         };
@@ -555,7 +526,7 @@ mod tests {
         let mut reply = vec![0, 0, 0, 1];
         reply.extend_from_slice(&data[12..16]);
         reply.extend_from_slice(&[0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, 2, 10, 0, 0, 9, 0, 80]);
-        assert!(t.datagram(addr, &reply, &peer_id, &mut rng, now, &mut out));
+        assert!(t.datagram(addr, &reply, &mut rng, now, &mut out));
         let results = t.take_results();
         assert_eq!(results.len(), 1);
         assert_eq!(
@@ -566,11 +537,11 @@ mod tests {
 
     #[test]
     fn retries_then_gives_up() {
-        let mut t = Trackers::new(1);
+        let mut t = Trackers::default();
         let mut out = Outbox::default();
         let mut rng = Rng::new(1);
         let url = "udp://t.example:80/announce";
-        t.announce(url, request(), &[0; 20], &mut rng, Time::ZERO, &mut out);
+        t.announce(url, request(), &mut rng, Time::ZERO, &mut out);
         let Some(Action::Resolve { id, .. }) = out.actions.pop_front() else {
             panic!()
         };
