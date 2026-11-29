@@ -3,7 +3,7 @@
 
 use super::config::Provider;
 use super::*;
-use std::collections::VecDeque;
+use std::sync::mpsc::channel;
 use std::time::Instant;
 use usenet_engine::Options;
 use usenet_engine::usenet::article::Keep;
@@ -11,8 +11,6 @@ use usenet_engine::usenet::fetch::{Ask, Priority, Probed, Request as Fetch};
 use usenet_engine::usenet::filetype;
 
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
-/// Left out of the rate: connections are still opening.
-const WARMUP: Duration = Duration::from_millis(1500);
 const SPEED_TIME: Duration = Duration::from_secs(12);
 const SPEED_BYTES: u64 = 1 << 30;
 
@@ -56,7 +54,9 @@ pub(super) fn test(provider: &Provider) -> Value {
 }
 
 /// Fetches the NZB's data articles out of order, as many at once as the provider's
-/// connections and pipelining take, and gives the rate once the warm-up is over.
+/// connections and pipelining take, each slot refilled as its article arrives. The rate is
+/// taken while every slot is busy: from when each has turned over once, past the
+/// connections opening, to when the work or the budget runs out.
 pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
     let nzb = Nzb::parse(request.nzb.as_bytes()).map_err(|e| Failure::bad(&e.to_string()))?;
     let mut files: Vec<usize> = (0..nzb.files.len())
@@ -73,8 +73,9 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
     let config = request.provider.engine_config(0);
     let width = config.connections.max(1) * config.pipeline.max(1);
     let engine = Engine::start(vec![config], Options::default()).map_err(|e| Failure(500, e.to_string()))?;
+    let (done, results) = channel();
     let fetch = |i: usize| {
-        engine.fetch(Fetch {
+        let request = Fetch {
             id: work[i].id.to_string(),
             part: work[i].number,
             bytes: work[i].bytes,
@@ -82,41 +83,48 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
             release: Some(nzb.hash),
             keep: Keep::head(0),
             cache: false,
-        })
+        };
+        engine.fetch_tagged(request, i as u64, done.clone());
     };
-    let (mut next, mut pending) = (0, VecDeque::new());
-    let (mut bytes, mut articles, mut last_error) = (0u64, 0u32, None);
-    let (mut first, mut window): (Option<Instant>, Option<(Instant, u64)>) = (None, None);
-    let mut last = Instant::now();
-    while next < work.len() || !pending.is_empty() {
-        while next < work.len() && pending.len() < width {
-            pending.push_back((next, fetch(next)));
-            next += 1;
-        }
-        let Some((i, mut fetching)) = pending.pop_front() else { break };
-        match fetching.wait(ANSWER_WAIT) {
+    let mut next = work.len().min(width);
+    (0..next).for_each(&fetch);
+    let (mut bytes, mut articles, mut answers, mut last_error) = (0u64, 0u32, 0usize, None);
+    let (mut first, mut last) = (None, Instant::now());
+    // (when, bytes, answers) at the window's ends.
+    let (mut opened, mut closed) = (None, None);
+    while closed.is_none() {
+        let Ok((i, result)) = results.recv_timeout(ANSWER_WAIT) else { break };
+        let now = Instant::now();
+        answers += 1;
+        match result {
             Ok(_) => {
-                let now = Instant::now();
-                let start = *first.get_or_insert(now);
-                bytes += u64::from(work[i].bytes);
+                first.get_or_insert(now);
+                bytes += u64::from(work[i as usize].bytes);
                 articles += 1;
                 last = now;
-                if window.is_none() && now - start >= WARMUP {
-                    window = Some((now, bytes));
-                }
-                if bytes >= SPEED_BYTES || now - start >= SPEED_TIME {
-                    break;
-                }
             }
             Err(e) => last_error = Some(e.to_string()),
+        }
+        if answers == width {
+            opened = Some((now, bytes, answers));
+        }
+        let spent = bytes >= SPEED_BYTES || first.is_some_and(|f| now - f >= SPEED_TIME);
+        if spent || next == work.len() {
+            closed = Some((now, bytes, answers));
+        } else {
+            fetch(next);
+            next += 1;
         }
     }
     let Some(start) = first else {
         return Ok(refusal(&engine, last_error));
     };
-    // A test over before the warm-up ends counts all of it.
-    let (from, counted) = window.map_or((start, bytes), |(at, before)| (at, bytes - before));
-    let took = (last - from).max(Duration::from_millis(1));
+    // A test too short for a window of its own counts all of it.
+    let (from, counted, to) = match (opened, closed) {
+        (Some((a, before, n)), Some((b, after, m))) if m - n >= width => (a, after - before, b),
+        _ => (start, bytes, last),
+    };
+    let took = (to - from).max(Duration::from_millis(1));
     let counters = engine.status().ok().and_then(|(s, _)| s.into_iter().next()).map(|p| p.counters);
     Ok(json!({
         "ok": true,
