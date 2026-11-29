@@ -768,6 +768,12 @@ impl Session {
         let memory = self.memory_share();
         if let Some(t) = self.torrents.get_mut(&hash) {
             t.hashed(piece, digest, &mut ctx!(self, now, memory));
+            // Now, before the torrent can stop, or trackers never hear it finished.
+            if t.has_all() && self.online && !t.holding() {
+                for (url, req) in t.due_announces(self.config.listen, now) {
+                    self.trackers.announce(&url, req, &mut self.rng, now, &mut self.out);
+                }
+            }
         }
     }
 
@@ -915,7 +921,7 @@ impl Session {
         }
         for result in self.trackers.take_results() {
             if let Some(t) = self.torrents.get_mut(&result.torrent) {
-                t.announced(&result.url, result.reply, &mut ctx!(self, now, memory));
+                t.announced(&result.url, result.left, result.reply, &mut ctx!(self, now, memory));
             }
         }
     }

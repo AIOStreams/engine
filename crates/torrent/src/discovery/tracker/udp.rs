@@ -54,6 +54,7 @@ pub(crate) fn connect(tid: u32) -> Vec<u8> {
 pub(crate) fn announce(connection: u64, tid: u32, req: &AnnounceRequest, target: &str) -> Vec<u8> {
     let event: u32 = match req.event {
         AnnounceEvent::None => 0,
+        AnnounceEvent::Completed => 1,
         AnnounceEvent::Started => 2,
         AnnounceEvent::Stopped => 3,
     };

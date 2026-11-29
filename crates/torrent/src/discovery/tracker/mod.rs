@@ -15,6 +15,7 @@ use std::time::Duration;
 pub(crate) enum AnnounceEvent {
     None,
     Started,
+    Completed,
     Stopped,
 }
 
@@ -51,6 +52,7 @@ pub struct Counts {
 pub(crate) struct TrackerResult {
     pub torrent: InfoHash,
     pub url: String,
+    pub left: u64,
     pub reply: Result<AnnounceReply, String>,
 }
 
@@ -322,6 +324,7 @@ impl Trackers {
                 self.results.push(TrackerResult {
                     torrent: req.info_hash,
                     url: tx.url,
+                    left: req.left,
                     reply: Ok(reply),
                 });
             }
@@ -347,6 +350,7 @@ impl Trackers {
             Job::Announce(req) => self.results.push(TrackerResult {
                 torrent: req.info_hash,
                 url,
+                left: req.left,
                 reply: result.and_then(|body| http::parse_announce(&body)),
             }),
             Job::Scrape { id, .. } => self.scrapes.push(ScrapeResult {
@@ -408,6 +412,7 @@ impl Trackers {
             Job::Announce(req) => self.results.push(TrackerResult {
                 torrent: req.info_hash,
                 url: url.to_string(),
+                left: req.left,
                 reply: Err(why.to_string()),
             }),
             Job::Scrape { id, .. } => self.scrapes.push(ScrapeResult {

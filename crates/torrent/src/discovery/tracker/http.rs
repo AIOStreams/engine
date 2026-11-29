@@ -20,6 +20,7 @@ pub(crate) fn announce_url(base: &str, req: &AnnounceRequest) -> String {
     match req.event {
         AnnounceEvent::None => {}
         AnnounceEvent::Started => url.push_str("&event=started"),
+        AnnounceEvent::Completed => url.push_str("&event=completed"),
         AnnounceEvent::Stopped => url.push_str("&event=stopped"),
     }
     url.push_str(&format!(

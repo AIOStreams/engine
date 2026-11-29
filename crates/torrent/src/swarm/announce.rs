@@ -17,11 +17,30 @@ const NUMWANT: u32 = 200;
 const UNKNOWN_LEFT: u64 = 1 << 34;
 
 impl Torrent {
-    fn announce_request(&self, event: AnnounceEvent, listen: Option<u16>) -> AnnounceRequest {
-        let left = match &self.meta {
-            Some(meta) => meta.length().saturating_sub(self.stats.verified),
-            None => UNKNOWN_LEFT,
-        };
+    /// From the pieces held, so a download resumed from disk still reaches 0.
+    fn left(&self) -> u64 {
+        match (&self.meta, &self.pieces) {
+            (Some(meta), Some(pieces)) => {
+                let held: u64 = pieces.have.ones().map(|p| meta.piece_size(p) as u64).sum();
+                meta.length() - held
+            }
+            (Some(meta), None) => meta.length(),
+            (None, _) => UNKNOWN_LEFT,
+        }
+    }
+
+    pub(super) fn announce_completion(&mut self, now: Time) {
+        if !self.has_all() {
+            return;
+        }
+        for a in &mut self.announces {
+            if a.started && !a.completed && !a.pending {
+                a.next = now;
+            }
+        }
+    }
+
+    fn announce_request(&self, event: AnnounceEvent, left: u64, listen: Option<u16>) -> AnnounceRequest {
         AnnounceRequest {
             info_hash: self.hash,
             peer_id: self.peer_id,
@@ -42,17 +61,18 @@ impl Torrent {
         if self.parked {
             return due;
         }
+        let left = self.left();
         for i in 0..self.announces.len() {
             let a = &self.announces[i];
             if a.pending || a.next > now {
                 continue;
             }
-            let event = if a.started {
-                AnnounceEvent::None
-            } else {
-                AnnounceEvent::Started
+            let event = match (a.started, left == 0 && !a.completed) {
+                (false, _) => AnnounceEvent::Started,
+                (true, true) => AnnounceEvent::Completed,
+                (true, false) => AnnounceEvent::None,
             };
-            due.push((a.url.clone(), self.announce_request(event, listen)));
+            due.push((a.url.clone(), self.announce_request(event, left, listen)));
             self.announces[i].pending = true;
             self.announces[i].last = now;
         }
@@ -61,13 +81,15 @@ impl Torrent {
 
     /// Tells the trackers that heard from us that we have left.
     pub fn stop_announces(&self, listen: Option<u16>) -> Vec<(String, AnnounceRequest)> {
+        let left = self.left();
         let started = self.announces.iter().filter(|a| a.started);
         started
-            .map(|a| (a.url.clone(), self.announce_request(AnnounceEvent::Stopped, listen)))
+            .map(|a| (a.url.clone(), self.announce_request(AnnounceEvent::Stopped, left, listen)))
             .collect()
     }
 
-    pub fn announced(&mut self, url: &str, reply: Result<AnnounceReply, String>, ctx: &mut Ctx) {
+    /// `left` is what the announce told the tracker.
+    pub fn announced(&mut self, url: &str, left: u64, reply: Result<AnnounceReply, String>, ctx: &mut Ctx) {
         let Some(a) = self.announces.iter_mut().find(|a| a.url == url) else {
             return;
         };
@@ -78,6 +100,7 @@ impl Torrent {
         match reply {
             Ok(reply) => {
                 a.started = true;
+                a.completed |= left == 0;
                 a.fails = 0;
                 let interval = reply
                     .interval

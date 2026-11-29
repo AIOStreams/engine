@@ -216,6 +216,7 @@ impl Torrent {
             self.on_verified(piece, ctx);
             self.report_readable(ctx);
             self.announce_holdings(ctx);
+            self.announce_completion(ctx.now);
         } else {
             let sent = pieces.failed(piece);
             let size = pieces.meta.piece_size(piece) as u64;

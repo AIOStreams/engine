@@ -61,6 +61,7 @@ pub(crate) struct Announce {
     fails: u32,
     pending: bool,
     started: bool,
+    completed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -206,6 +207,7 @@ impl Torrent {
                     fails: 0,
                     pending: false,
                     started: false,
+                    completed: false,
                 });
             }
         }
@@ -242,6 +244,10 @@ impl Torrent {
 
     pub fn is_parked(&self) -> bool {
         self.parked
+    }
+
+    pub fn has_all(&self) -> bool {
+        self.pieces.as_ref().is_some_and(|p| p.have.is_full())
     }
 
     pub fn last_used(&self) -> Time {
