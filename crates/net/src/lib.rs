@@ -11,6 +11,6 @@ mod tunnel;
 pub use bind::{Bind, networks};
 pub use portmap::PortMap;
 pub use route::Route;
-pub use sockets::{Handler, Sockets};
+pub use sockets::{Handler, Lookup, Sockets};
 pub use socks::Proxy;
 pub use wireguard::Config as WireGuard;

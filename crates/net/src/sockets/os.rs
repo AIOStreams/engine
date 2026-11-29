@@ -1,4 +1,4 @@
-use super::Handler;
+use super::{Handler, found};
 use crate::bind::local_v4;
 use crate::dns;
 use crate::resolver::Resolver;
@@ -181,8 +181,11 @@ impl OsSockets {
             self.on_socket(token, true, false, h);
         }
         if let Some(resolver) = &self.resolver {
-            for (id, addrs) in resolver.answers() {
-                h.resolved(id, &addrs);
+            for (id, answer) in resolver.answers() {
+                match &answer {
+                    Ok(addrs) => h.resolved(id, found(addrs)),
+                    Err(e) => h.resolved(id, Err(e)),
+                }
             }
         }
     }
@@ -272,7 +275,7 @@ impl OsSockets {
     /// proxy's relay; with no relay there is no datagram to look it up for.
     pub fn resolve(&mut self, id: u64, host: &str, port: u16, h: &mut impl Handler) {
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return h.resolved(id, &[SocketAddr::new(ip, port)]);
+            return h.resolved(id, Ok(&[SocketAddr::new(ip, port)]));
         }
         if let Some(resolver) = &self.resolver {
             return resolver.look_up(id, host.to_string(), port);
@@ -280,15 +283,14 @@ impl OsSockets {
         let query_id = self.next_lookup;
         self.next_lookup = self.next_lookup.wrapping_add(1);
         let relay = self.relay.as_ref().map(|(_, a)| *a);
-        let (Some(relay), Some(udp), Some(query)) = (relay, &self.udp, dns::query(query_id, host))
-        else {
-            return h.resolved(id, &[]);
+        let (Some(relay), Some(udp)) = (relay, &self.udp) else {
+            return h.resolved(id, Err("the proxy relays no UDP to look names up through"));
         };
-        if udp
-            .send_to(&socks::wrap(dns::RESOLVER, &query), relay)
-            .is_err()
-        {
-            return h.resolved(id, &[]);
+        let Some(query) = dns::query(query_id, host) else {
+            return h.resolved(id, Err("not a name that can be looked up"));
+        };
+        if let Err(e) = udp.send_to(&socks::wrap(dns::RESOLVER, &query), relay) {
+            return h.resolved(id, Err(&format!("the lookup couldn't be sent to the proxy: {e}")));
         }
         self.lookups.insert(query_id, (id, port, Instant::now()));
     }
@@ -574,7 +576,7 @@ impl OsSockets {
                                 .into_iter()
                                 .map(|ip| SocketAddr::from((ip, port)))
                                 .collect();
-                            h.resolved(id, &addrs);
+                            h.resolved(id, found(&addrs));
                         } else {
                             h.datagram(from, data);
                         }
@@ -605,7 +607,7 @@ impl OsSockets {
             .collect();
         for q in late {
             if let Some((id, _, _)) = self.lookups.remove(&q) {
-                h.resolved(id, &[]);
+                h.resolved(id, Err("the lookup through the proxy timed out"));
             }
         }
     }

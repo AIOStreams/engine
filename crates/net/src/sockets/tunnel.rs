@@ -1,4 +1,4 @@
-use super::Handler;
+use super::{Handler, found};
 use crate::dns;
 use crate::tunnel::{Inner, Tunnel};
 use mio::Waker;
@@ -155,7 +155,7 @@ impl TunnelSockets {
             .collect();
         for q in late {
             if let Some((id, _, _)) = self.pending.remove(&q) {
-                h.resolved(id, &[]);
+                h.resolved(id, Err("the lookup through the tunnel timed out"));
             }
         }
     }
@@ -261,14 +261,15 @@ impl TunnelSockets {
     /// Through the tunnel's resolver, so lookups don't leave around it.
     pub fn resolve(&mut self, id: u64, host: &str, port: u16, h: &mut impl Handler) {
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return h.resolved(id, &[SocketAddr::new(ip, port)]);
+            return h.resolved(id, Ok(&[SocketAddr::new(ip, port)]));
         }
         let query_id = self.next_lookup;
         self.next_lookup = self.next_lookup.wrapping_add(1);
-        let (Some(handle), Some(resolver), Some(query)) =
-            (self.lookups, self.tunnel.dns, dns::query(query_id, host))
-        else {
-            return h.resolved(id, &[]);
+        let (Some(handle), Some(resolver)) = (self.lookups, self.tunnel.dns) else {
+            return h.resolved(id, Err("the tunnel's config names no DNS server"));
+        };
+        let Some(query) = dns::query(query_id, host) else {
+            return h.resolved(id, Err("not a name that can be looked up"));
         };
         let sent = self
             .tunnel
@@ -277,7 +278,7 @@ impl TunnelSockets {
             .get_mut::<udp::Socket>(handle)
             .send_slice(&query, IpEndpoint::from(resolver));
         if sent.is_err() {
-            return h.resolved(id, &[]);
+            return h.resolved(id, Err("the lookup couldn't be sent through the tunnel"));
         }
         self.pending.insert(query_id, (id, port, Instant::now()));
         self.tunnel.poke();
@@ -375,7 +376,7 @@ impl TunnelSockets {
                     .into_iter()
                     .map(|ip| SocketAddr::from((ip, port)))
                     .collect();
-                h.resolved(id, &addrs);
+                h.resolved(id, found(&addrs));
             }
         }
         socket.register_recv_waker(&waker);

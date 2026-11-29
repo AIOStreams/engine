@@ -9,7 +9,7 @@ const THREADS: usize = 2;
 /// The system's resolver, on threads of its own so a slow lookup holds nothing up.
 pub(crate) struct Resolver {
     jobs: Sender<(u64, String, u16)>,
-    answers: Receiver<(u64, Vec<SocketAddr>)>,
+    answers: Receiver<(u64, Result<Vec<SocketAddr>, String>)>,
 }
 
 impl Resolver {
@@ -26,7 +26,7 @@ impl Resolver {
                         let addrs = (host.as_str(), port)
                             .to_socket_addrs()
                             .map(Iterator::collect)
-                            .unwrap_or_default();
+                            .map_err(|e| e.to_string());
                         if answer.send((id, addrs)).is_err() {
                             return;
                         }
@@ -41,7 +41,7 @@ impl Resolver {
         let _ = self.jobs.send((id, host, port));
     }
 
-    pub fn answers(&self) -> impl Iterator<Item = (u64, Vec<SocketAddr>)> + '_ {
+    pub fn answers(&self) -> impl Iterator<Item = (u64, Result<Vec<SocketAddr>, String>)> + '_ {
         self.answers.try_iter()
     }
 }

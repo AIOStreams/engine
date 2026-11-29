@@ -464,8 +464,8 @@ impl net::Handler for Core<'_> {
         self.session.datagram(from, data, self.now);
     }
 
-    fn resolved(&mut self, id: u64, addrs: &[SocketAddr]) {
-        self.session.resolved(id, addrs, self.now);
+    fn resolved(&mut self, id: u64, addrs: net::Lookup) {
+        self.session.resolved(id, addrs.unwrap_or(&[]), self.now);
     }
 
     fn online(&mut self, online: bool) {

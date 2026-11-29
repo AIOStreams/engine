@@ -499,7 +499,7 @@ impl net::Handler for Core<'_> {
 
     fn datagram(&mut self, _: SocketAddr, _: &[u8]) {}
 
-    fn resolved(&mut self, id: u64, addrs: &[SocketAddr]) {
+    fn resolved(&mut self, id: u64, addrs: net::Lookup) {
         self.session.resolved(id, addrs, self.now);
     }
 

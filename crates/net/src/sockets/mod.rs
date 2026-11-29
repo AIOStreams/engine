@@ -10,6 +10,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tunnel::TunnelSockets;
 
+/// A name's addresses, or why there are none.
+pub type Lookup<'a> = Result<&'a [SocketAddr], &'a str>;
+
+/// An answer that named no address is a failed lookup too.
+fn found(addrs: &[SocketAddr]) -> Lookup<'_> {
+    if addrs.is_empty() { Err("no address found") } else { Ok(addrs) }
+}
+
 /// The engine whose connections these are: it names them, holds their bytes and
 /// hears what happens to them.
 pub trait Handler {
@@ -25,7 +33,7 @@ pub trait Handler {
     /// Someone connected from `addr`: the id to know them by, or `None` to turn them away.
     fn incoming(&mut self, addr: SocketAddr) -> Option<u64>;
     fn datagram(&mut self, from: SocketAddr, data: &[u8]);
-    fn resolved(&mut self, id: u64, addrs: &[SocketAddr]);
+    fn resolved(&mut self, id: u64, addrs: Lookup);
     /// Whether there is a network to send on. While there isn't, connections fail at once.
     fn online(&mut self, online: bool);
 }

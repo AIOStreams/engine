@@ -141,7 +141,7 @@ impl Session {
         }
     }
 
-    pub fn resolved(&mut self, id: u64, addrs: &[SocketAddr], now: Time) {
+    pub fn resolved(&mut self, id: u64, addrs: Result<&[SocketAddr], &str>, now: Time) {
         self.now = now;
         let Some(p) = self.resolving.remove(&id) else {
             return;
@@ -149,13 +149,26 @@ impl Session {
         let provider = &mut self.providers[p];
         provider.resolving = None;
         let waiting = std::mem::take(&mut provider.awaiting_address);
-        if addrs.is_empty() {
-            for conn in waiting {
-                self.drop_link(conn, Some("host not found".into()), false);
+        let addrs: Vec<SocketAddr> = match addrs {
+            Ok(addrs) => {
+                provider.set_addresses(addrs, now);
+                addrs.to_vec()
             }
-            return;
-        }
-        provider.set_addresses(addrs, now);
+            // The last addresses found most likely still work; they stay stale, so the
+            // next dial looks again.
+            Err(error) if !provider.addrs.is_empty() => {
+                log::debug!("{}: looking up {} failed, dialing its last addresses: {error}", provider.config.id, provider.config.host);
+                provider.addrs.clone()
+            }
+            Err(error) => {
+                // One lookup failing is one failure, however many connections waited on it.
+                let mut why = Some(format!("{}: {error}", provider.config.host));
+                for conn in waiting {
+                    self.drop_link(conn, why.take(), false);
+                }
+                return;
+            }
+        };
         for (i, conn) in waiting.into_iter().enumerate() {
             let addr = addrs[i % addrs.len()];
             self.actions.push_back(Action::Connect { conn, addr });
