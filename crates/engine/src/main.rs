@@ -16,23 +16,14 @@ fn state(engine: &str) -> Option<PathBuf> {
     std::env::var_os("ENGINE_STATE").map(|s| PathBuf::from(s).join(engine))
 }
 
+static ROUTES: Mutex<Vec<(String, Weak<Route>)>> = Mutex::new(Vec::new());
+
 /// How an engine's traffic leaves: its own `ENGINE_<ENGINE>_BIND`, `_PROXY` and
 /// `_WIREGUARD` (a WireGuard `.conf` file) when any is set, else the shared `ENGINE_BIND`,
 /// `ENGINE_PROXY` and `ENGINE_WIREGUARD`. Engines set up alike share one route, and so
 /// one tunnel, as a WireGuard key can only be connected once.
 fn route(engine: &str) -> io::Result<Arc<Route>> {
-    static ROUTES: Mutex<Vec<(String, Weak<Route>)>> = Mutex::new(Vec::new());
-    let own = ["BIND", "PROXY", "WIREGUARD"]
-        .iter()
-        .any(|n| std::env::var_os(format!("ENGINE_{engine}_{n}")).is_some());
-    let prefix = if own {
-        format!("ENGINE_{engine}_")
-    } else {
-        "ENGINE_".into()
-    };
-    let var = |name: &str| std::env::var(format!("{prefix}{name}")).ok();
-    let (bind, proxy, wireguard) = (var("BIND"), var("PROXY"), var("WIREGUARD"));
-    let key = format!("{bind:?} {proxy:?} {wireguard:?}");
+    let (prefix, key, [bind, proxy, wireguard]) = route_settings(engine);
     let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
     routes.retain(|(_, route)| route.strong_count() > 0);
     if let Some(route) = routes
@@ -59,6 +50,30 @@ fn route(engine: &str) -> io::Result<Arc<Route>> {
     routes.push((key, Arc::downgrade(&route)));
     Ok(route)
 }
+
+/// The route the engine uses now, without starting one.
+fn running_route(engine: &str) -> Option<Arc<Route>> {
+    let (_, key, _) = route_settings(engine);
+    let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+    routes.iter().find(|(k, _)| *k == key).and_then(|(_, r)| r.upgrade())
+}
+
+/// The variables' prefix, a key alike routes share, and the bind, proxy and WireGuard file.
+fn route_settings(engine: &str) -> (String, String, [Option<String>; 3]) {
+    let own = ["BIND", "PROXY", "WIREGUARD"]
+        .iter()
+        .any(|n| std::env::var_os(format!("ENGINE_{engine}_{n}")).is_some());
+    let prefix = if own {
+        format!("ENGINE_{engine}_")
+    } else {
+        "ENGINE_".into()
+    };
+    let var = |name: &str| std::env::var(format!("{prefix}{name}")).ok();
+    let settings = [var("BIND"), var("PROXY"), var("WIREGUARD")];
+    let key = format!("{settings:?}");
+    (prefix, key, settings)
+}
+
 /// A size such as `512M`, `20G` or `1T`; a bare number is bytes.
 fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();

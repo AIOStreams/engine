@@ -1,11 +1,12 @@
 use crate::bind::{Bind, Opener};
 use crate::http;
 use crate::socks::Proxy;
+use crate::status::{Failure, ProxyStatus, RouteStatus, millis};
 use crate::tunnel::Tunnel;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 /// How an engine's traffic leaves: straight out, out of one network such as a VPN's,
 /// through a SOCKS5 proxy, or through a WireGuard tunnel of our own. Engines may share one.
@@ -14,7 +15,14 @@ pub struct Route {
     opener: Opener,
     /// With its address, looked up once.
     proxy: Option<(Proxy, SocketAddr)>,
+    proxy_seen: Mutex<ProxySeen>,
     tunnel: Option<Arc<Tunnel>>,
+}
+
+#[derive(Debug, Default)]
+struct ProxySeen {
+    last_ok: Option<u64>,
+    last_error: Option<Failure>,
 }
 
 impl Route {
@@ -22,6 +30,7 @@ impl Route {
         Route {
             opener: Opener::new(None),
             proxy: None,
+            proxy_seen: Mutex::default(),
             tunnel: None,
         }
     }
@@ -33,8 +42,36 @@ impl Route {
         Ok(Route {
             opener: Opener::new(bind),
             proxy,
+            proxy_seen: Mutex::default(),
             tunnel: None,
         })
+    }
+
+    pub fn status(&self) -> RouteStatus {
+        RouteStatus {
+            bind: self.opener.status(),
+            proxy: self.proxy.as_ref().map(|(_, address)| {
+                let seen = self.proxy_seen();
+                ProxyStatus {
+                    address: *address,
+                    last_ok: seen.last_ok,
+                    last_error: seen.last_error.clone(),
+                }
+            }),
+            tunnel: self.tunnel.as_ref().map(|t| t.inner().status()),
+        }
+    }
+
+    pub(crate) fn proxy_answered(&self) {
+        self.proxy_seen().last_ok = Some(millis(SystemTime::now()));
+    }
+
+    pub(crate) fn proxy_failed(&self, why: impl std::fmt::Display) {
+        self.proxy_seen().last_error = Some(Failure::now(why.to_string()));
+    }
+
+    fn proxy_seen(&self) -> MutexGuard<'_, ProxySeen> {
+        self.proxy_seen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Through a WireGuard tunnel, whose own datagrams leave as `bind` says. It starts
@@ -45,6 +82,7 @@ impl Route {
         Ok(Route {
             opener,
             proxy: None,
+            proxy_seen: Mutex::default(),
             tunnel: Some(Arc::new(tunnel)),
         })
     }

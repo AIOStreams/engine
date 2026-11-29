@@ -79,9 +79,13 @@ impl OsSockets {
                 .connect_blocking(*addr, socks::SETUP)
                 .and_then(|stream| proxy.associate(stream))
             {
-                Ok(relay) => Some(relay),
+                Ok(relay) => {
+                    route.proxy_answered();
+                    Some(relay)
+                }
                 Err(e) => {
                     log::warn!("the proxy relays no UDP ({e}): no datagrams");
+                    route.proxy_failed(format!("no UDP relay: {e}"));
                     None
                 }
             }
@@ -203,7 +207,12 @@ impl OsSockets {
         };
         let mut stream = match self.route.opener().connect(to) {
             Ok(stream) => stream,
-            Err(_) => return h.closed(id),
+            Err(e) => {
+                if socks.is_some() {
+                    self.route.proxy_failed(e);
+                }
+                return h.closed(id);
+            }
         };
         let token = Token(self.next_token);
         self.next_token += 1;
@@ -429,7 +438,10 @@ impl OsSockets {
         };
         if !c.connected {
             let id = c.id;
-            if !matches!(c.stream.take_error(), Ok(None)) {
+            if let Ok(Some(e)) | Err(e) = c.stream.take_error() {
+                if c.socks.is_some() {
+                    self.route.proxy_failed(e);
+                }
                 return self.drop_conn(id, h);
             }
             match c.stream.peer_addr() {
@@ -473,11 +485,17 @@ impl OsSockets {
             let id = c.id;
             let mut buf = [0u8; 512];
             let n = match c.stream.read(&mut buf) {
-                Ok(0) => return self.drop_conn(id, h),
+                Ok(0) => {
+                    self.route.proxy_failed("the proxy closed the connection");
+                    return self.drop_conn(id, h);
+                }
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return self.drop_conn(id, h),
+                Err(e) => {
+                    self.route.proxy_failed(e);
+                    return self.drop_conn(id, h);
+                }
             };
             let Some(handshake) = c.socks.as_mut() else {
                 return;
@@ -491,11 +509,17 @@ impl OsSockets {
                 }
                 Ok(Some(_)) => {
                     c.socks = None;
+                    self.route.proxy_answered();
                     h.connected(id);
                     return self.again.push(token);
                 }
                 Err(e) => {
                     log::debug!("the proxy did not connect {id}: {e}");
+                    if socks::proxy_at_fault(&e) {
+                        self.route.proxy_failed(e);
+                    } else {
+                        self.route.proxy_answered();
+                    }
                     return self.drop_conn(id, h);
                 }
             }

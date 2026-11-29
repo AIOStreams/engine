@@ -236,13 +236,21 @@ fn reply(b: &[u8]) -> io::Result<Option<(SocketAddr, usize)>> {
     if b.len() < 4 {
         return Ok(None);
     }
-    if b[1] != 0 {
-        return Err(refused(&format!(
-            "the proxy refused the request (code {})",
-            b[1]
-        )));
+    match b[1] {
+        0 => {}
+        3..=6 => {
+            let why = format!("the proxy could not reach the address (code {})", b[1]);
+            return Err(io::Error::new(ErrorKind::ConnectionRefused, why));
+        }
+        code => return Err(refused(&format!("the proxy refused the request (code {code})"))),
     }
     Ok(read_addr(&b[3..]).map(|(addr, len)| (addr, 3 + len)))
+}
+
+/// Whether a failed handshake was the proxy's fault, not the address it was asked for:
+/// codes 3 to 6 say the proxy works but the address doesn't answer.
+pub(crate) fn proxy_at_fault(e: &io::Error) -> bool {
+    e.kind() != ErrorKind::ConnectionRefused
 }
 
 /// Wraps a datagram for the proxy's relay.

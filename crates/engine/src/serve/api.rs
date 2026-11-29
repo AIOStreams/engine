@@ -73,6 +73,8 @@ impl Api {
                 log::set_max_level(level);
                 Ok(json(200, &BTreeMap::from([("level", name)])))
             }
+            ("GET", ["route", "usenet"]) => Ok(json(200, &super::route::status("USENET"))),
+            ("GET", ["route", "torrent"]) => Ok(json(200, &super::route::status("TORRENT"))),
             (_, ["usenet", rest @ ..]) => self.usenet.route(request, rest, query),
             (_, ["torrent", rest @ ..]) => self.torrents.route(request, rest, query),
             _ => Err(Failure(404, "no such endpoint".into())),

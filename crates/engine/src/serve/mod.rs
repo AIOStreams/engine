@@ -1,6 +1,7 @@
 mod api;
 mod channel;
 mod handoff;
+mod route;
 mod streams;
 mod torrent;
 mod usenet;

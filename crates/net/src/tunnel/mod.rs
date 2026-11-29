@@ -6,6 +6,7 @@ mod device;
 pub(crate) mod http;
 
 use crate::bind::Opener;
+use crate::status::{Failure, TunnelStatus, millis, millis_at};
 use device::Packets;
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -15,10 +16,10 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use wireguard::{Config, OVERHEAD, Out};
 
 const DATAGRAMS: Token = Token(0);
@@ -39,6 +40,13 @@ pub(crate) struct Inner {
     poke: Waker,
     up: AtomicBool,
     stop: AtomicBool,
+    endpoint: SocketAddr,
+    addresses: Vec<IpAddr>,
+    since: AtomicU64,
+    handshake: AtomicU64,
+    received: AtomicU64,
+    sent: AtomicU64,
+    last_error: Mutex<Option<Failure>>,
     /// Reactors to wake when the tunnel goes up or down.
     watchers: Mutex<Vec<Arc<Waker>>>,
     /// The resolver to ask through the tunnel.
@@ -97,6 +105,13 @@ impl Tunnel {
             poke,
             up: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            endpoint,
+            addresses: config.addresses.iter().map(|(ip, _)| *ip).collect(),
+            since: AtomicU64::new(millis(SystemTime::now())),
+            handshake: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            last_error: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
             dns: config.dns.first().map(|ip| SocketAddr::new(*ip, 53)),
             has_v6: config.addresses.iter().any(|(ip, _)| ip.is_ipv6()),
@@ -151,6 +166,24 @@ impl Inner {
     /// Whether the tunnel has a session with the peer.
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::Relaxed)
+    }
+
+    pub fn status(&self) -> TunnelStatus {
+        let handshake = self.handshake.load(Ordering::Relaxed);
+        TunnelStatus {
+            up: self.is_up(),
+            since: self.since.load(Ordering::Relaxed),
+            endpoint: self.endpoint,
+            addresses: self.addresses.clone(),
+            handshake: (handshake > 0).then_some(handshake),
+            received: self.received.load(Ordering::Relaxed),
+            sent: self.sent.load(Ordering::Relaxed),
+            last_error: self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+
+    fn failed(&self, why: &io::Error) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failure::now(format!("the endpoint: {why}")));
     }
 
     pub fn watch(&self, waker: Arc<Waker>) {
@@ -236,6 +269,7 @@ fn run(inner: &Inner, mut poll: Poll, socket: UdpSocket, mut peer: wireguard::Tu
     let mut inbound = Vec::new();
     peer.connect(Instant::now());
     let mut wait = Some(Duration::ZERO);
+    let mut handshake = None;
     while !inner.stop.load(Ordering::SeqCst) {
         let timers = peer
             .deadline()
@@ -255,12 +289,14 @@ fn run(inner: &Inner, mut poll: Poll, socket: UdpSocket, mut peer: wireguard::Tu
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     log::debug!("the tunnel's endpoint: {e}");
+                    inner.failed(&e);
                     break;
                 }
             };
+            inner.received.fetch_add(n as u64, Ordering::Relaxed);
             match peer.receive(&datagram[..n], &mut out, now) {
                 Out::Packet(packet) => inbound.push(packet.to_vec()),
-                Out::Network(bytes) => send(&socket, bytes),
+                Out::Network(bytes) => send(inner, &socket, bytes),
                 Out::Nothing => {}
             }
         }
@@ -272,14 +308,19 @@ fn run(inner: &Inner, mut poll: Poll, socket: UdpSocket, mut peer: wireguard::Tu
         };
         for packet in outbound {
             if let Out::Network(bytes) = peer.send(&packet, &mut out, now) {
-                send(&socket, bytes);
+                send(inner, &socket, bytes);
             }
         }
         while let Out::Network(bytes) = peer.poll(&mut out, now) {
-            send(&socket, bytes);
+            send(inner, &socket, bytes);
+        }
+        if peer.handshake_at() != handshake {
+            handshake = peer.handshake_at();
+            inner.handshake.store(handshake.map_or(0, millis_at), Ordering::Relaxed);
         }
         let up = peer.is_up(now);
         if inner.up.swap(up, Ordering::Relaxed) != up {
+            inner.since.store(millis(SystemTime::now()), Ordering::Relaxed);
             log::info!("the tunnel is {}", if up { "up" } else { "down" });
             for waker in inner
                 .watchers
@@ -301,8 +342,14 @@ fn seed() -> u64 {
     h.finish()
 }
 
-fn send(socket: &UdpSocket, bytes: &[u8]) {
-    if let Err(e) = socket.send(bytes) {
-        log::trace!("the tunnel's endpoint: {e}");
+fn send(inner: &Inner, socket: &UdpSocket, bytes: &[u8]) {
+    match socket.send(bytes) {
+        Ok(n) => {
+            inner.sent.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Err(e) => {
+            log::trace!("the tunnel's endpoint: {e}");
+            inner.failed(&e);
+        }
     }
 }

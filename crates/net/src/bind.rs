@@ -1,3 +1,4 @@
+use crate::status::BindStatus;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -34,6 +35,19 @@ impl Opener {
 
     pub fn bind(&self) -> Option<&Bind> {
         self.bind.as_ref()
+    }
+
+    pub fn status(&self) -> Option<BindStatus> {
+        Some(match self.bind.as_ref()? {
+            Bind::Address(ip) => BindStatus {
+                name: ip.to_string(),
+                address: interfaces().iter().any(|i| i.ip() == *ip).then_some(*ip),
+            },
+            Bind::Interface(name) => BindStatus {
+                name: name.clone(),
+                address: interface_v4(name).map(IpAddr::V4),
+            },
+        })
     }
 
     /// Whether traffic can leave as asked right now.

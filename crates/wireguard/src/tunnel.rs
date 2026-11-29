@@ -190,6 +190,10 @@ impl Tunnel {
         self.current.as_ref().is_some_and(|s| s.can_send(now))
     }
 
+    pub fn handshake_at(&self) -> Option<Instant> {
+        self.current.as_ref().map(|s| s.started)
+    }
+
     /// When a keepalive is owed: at once on a new session, a while after data came in
     /// with nothing sent since, or after the persistent interval of quiet.
     fn keepalive_at(&self) -> Option<Instant> {
