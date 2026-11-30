@@ -11,6 +11,8 @@ use torrent::{InfoHash, Totals};
 /// Failures are forgotten after this long, since swarms change.
 const FAILURE_LIFE: Duration = Duration::from_secs(6 * 3600);
 const PLAYED_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Metainfo and peers unused for this long go, unless the torrent still has pieces on disk.
+const UNUSED_LIFE: Duration = Duration::from_secs(30 * 24 * 3600);
 pub(crate) const PEERS_KEPT: usize = 50;
 
 /// How a torrent last went.
@@ -110,8 +112,38 @@ impl State {
         self.dir.join("metainfo").join(format!("{hash}.torrent"))
     }
 
+    /// Its metainfo, marked as used so the sweep leaves it.
     pub fn metainfo(&self, hash: InfoHash) -> Option<Vec<u8>> {
-        fs::read(self.metainfo_path(hash)).ok()
+        let path = self.metainfo_path(hash);
+        let bytes = fs::read(&path).ok()?;
+        if let Ok(file) = fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Some(bytes)
+    }
+
+    pub fn forget(&self, hash: InfoHash) {
+        let _ = fs::remove_file(self.metainfo_path(hash));
+        let _ = fs::remove_file(self.peers_path(hash));
+    }
+
+    /// Forgets torrents unused for a while whose pieces `on_disk` no longer finds.
+    pub fn sweep(&self, on_disk: impl Fn(InfoHash) -> bool) {
+        let now = SystemTime::now();
+        for entry in fs::read_dir(self.dir.join("metainfo")).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(hash) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".torrent"))
+                .and_then(|n| n.parse::<InfoHash>().ok())
+            else {
+                continue;
+            };
+            let used = entry.metadata().and_then(|m| m.modified()).unwrap_or(now);
+            if now.duration_since(used).unwrap_or_default() > UNUSED_LIFE && !on_disk(hash) {
+                self.forget(hash);
+            }
+        }
     }
 
     pub fn peers_path(&self, hash: InfoHash) -> PathBuf {

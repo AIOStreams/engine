@@ -188,6 +188,7 @@ impl Reactor {
                     }
                     if let Some(state) = &self.state {
                         state.forget_totals(torrent);
+                        state.forget(torrent);
                     }
                     self.session.remove(torrent, now);
                     self.answer_dead_reads();
@@ -409,10 +410,13 @@ impl Reactor {
             return;
         };
         match event {
+            // Not a private torrent's: its trackers carry the member's passkey, and the
+            // host keeps its `.torrent` itself.
             Event::Metadata { torrent, .. } | Event::PieceLayers { torrent } => {
                 let path = state.metainfo_path(*torrent);
                 let fuller = matches!(event, Event::PieceLayers { .. });
                 if let Some(meta) = self.session.metainfo(*torrent)
+                    && !meta.is_private()
                     && (fuller || !path.exists())
                 {
                     let bytes = meta.to_torrent();

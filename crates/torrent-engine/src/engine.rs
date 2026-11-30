@@ -128,6 +128,14 @@ impl Engine {
             .map(|s| s.dir().join("kept"))
             .or_else(|| options.downloads.as_ref().map(|d| d.join(".kept")))
             .or_else(|| cache.as_ref().map(|c| c.join("kept")));
+        if let Some(state) = &state {
+            let (cache, records) = (cache.clone(), records.clone());
+            state.sweep(|hash| {
+                let name = hash.to_string();
+                cache.as_ref().is_some_and(|c| c.join(&name).exists())
+                    || records.as_ref().is_some_and(|r| r.join(&name).exists())
+            });
+        }
         let can_keep = options.downloads.is_some();
         let cache_size = Arc::new(CacheSize::default());
         let cache_dir = cache.clone();
