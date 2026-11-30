@@ -2,6 +2,11 @@ use super::{Counts, ScrapeResult};
 use crate::id::IdMap;
 use crate::{InfoHash, Time};
 use std::collections::HashMap;
+use std::time::Duration;
+
+/// How long a scrape waits for the other trackers, some of which never answer, once
+/// every torrent has counts.
+const SETTLE: Duration = Duration::from_millis(200);
 
 /// A finished scrape's id and each torrent's counts.
 type Scraped = (u64, Vec<(InfoHash, Option<Counts>)>);
@@ -52,7 +57,7 @@ impl Scrapes {
     }
 
     /// Takes one tracker's answer; the request's counts once every tracker has answered.
-    pub fn add(&mut self, result: ScrapeResult) -> Option<Scraped> {
+    pub fn add(&mut self, result: ScrapeResult, now: Time) -> Option<Scraped> {
         let r = self.requests.get_mut(&result.id)?;
         for (hash, c) in result.counts.unwrap_or_default() {
             if !r.hashes.contains(&hash) {
@@ -64,6 +69,9 @@ impl Scrapes {
         }
         r.pending -= 1;
         if r.pending > 0 {
+            if r.best.len() == r.hashes.len() {
+                r.until = r.until.min(now + SETTLE);
+            }
             return None;
         }
         let r = self.requests.remove(&result.id)?;
@@ -102,12 +110,12 @@ mod tests {
             id: 7,
             counts: Ok(vec![(a, counts(3, 9))]),
         };
-        assert!(s.add(one).is_none());
+        assert!(s.add(one, Time::ZERO).is_none());
         let two = ScrapeResult {
             id: 7,
             counts: Ok(vec![(a, counts(5, 1))]),
         };
-        let (id, done) = s.add(two).unwrap();
+        let (id, done) = s.add(two, Time::ZERO).unwrap();
         assert_eq!(id, 7);
         assert_eq!(done, [(a, Some(counts(5, 9))), (b, None)]);
     }

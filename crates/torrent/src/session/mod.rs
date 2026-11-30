@@ -362,7 +362,8 @@ impl Session {
 
     /// Asks trackers how many seeders and leechers each torrent has, without joining any
     /// swarm. `Event::Scraped` with the returned id follows once every tracker has
-    /// answered, or after `within` with what had arrived.
+    /// answered, shortly after every torrent has counts, or after `within` with what
+    /// had arrived.
     pub fn scrape(&mut self, sources: Vec<Source>, within: Duration, now: Time) -> u64 {
         self.now = self.now.max(now);
         let id = self.out.id();
@@ -915,7 +916,7 @@ impl Session {
     fn route_tracker_results(&mut self, now: Time) {
         let memory = self.memory_share();
         for result in self.trackers.take_scrapes() {
-            if let Some((id, counts)) = self.scrapes.add(result) {
+            if let Some((id, counts)) = self.scrapes.add(result, now) {
                 self.out.emit(Event::Scraped { id, counts });
             }
         }
