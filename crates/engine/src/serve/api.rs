@@ -1,3 +1,4 @@
+use super::files::Files;
 use super::torrent::Torrents;
 use super::usenet::Usenet;
 use serde::{Deserialize, Serialize};
@@ -7,12 +8,14 @@ use stream::{Handler, Reply, Request};
 use torrent_engine::torrent::url::percent_decode;
 
 /// The control API, for the process that started this one. Each engine starts with
-/// the first configuration pushed to it, under `/usenet` and `/torrent`.
+/// the first configuration pushed to it, under `/usenet` and `/torrent`; `/files` serves
+/// other clients' downloads.
 pub struct Api {
     token: String,
     started: Instant,
     pub usenet: Usenet,
     pub torrents: Torrents,
+    pub files: Files,
 }
 
 /// What this program is, for the host to show.
@@ -35,6 +38,7 @@ impl Api {
             started: Instant::now(),
             usenet: Usenet::default(),
             torrents: Torrents::default(),
+            files: Files::default(),
         }
     }
 
@@ -77,6 +81,7 @@ impl Api {
             ("GET", ["route", "torrent"]) => Ok(json(200, &super::route::status("TORRENT"))),
             (_, ["usenet", rest @ ..]) => self.usenet.route(request, rest, query),
             (_, ["torrent", rest @ ..]) => self.torrents.route(request, rest, query),
+            (_, ["files", rest @ ..]) => self.files.route(request, rest),
             _ => Err(Failure(404, "no such endpoint".into())),
         }
     }

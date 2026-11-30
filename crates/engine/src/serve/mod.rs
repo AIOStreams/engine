@@ -1,5 +1,6 @@
 mod api;
 mod channel;
+mod files;
 mod handoff;
 mod route;
 mod streams;
@@ -65,10 +66,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             swept = Instant::now();
             api.torrents.sweep();
             api.usenet.sweep();
+            api.files.sweep();
         }
     }
     drop(server);
     api.torrents.stop();
     api.usenet.stop();
+    api.files.stop();
     Ok(())
 }
