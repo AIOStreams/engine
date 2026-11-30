@@ -1,36 +1,39 @@
+use crate::cli::{Args, operand};
 use serde_json::{Value, json};
 use std::error::Error;
 use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::import::Discs;
 use usenet_engine::usenet::nzb::Nzb;
-use usenet_engine::{Engine, Options};
 
-/// Imports an NZB and prints what it holds as JSON, with the time to the best playable
-/// file, the articles fetched and the CPU used.
+pub const HELP: &str = "Usage: aiostreams-engine usenet import <file.nzb> --provider NEWS... [options]
+
+Imports an NZB and prints what the release holds as JSON: each posted file, what is
+inside its archives and which files can be played, with the time to the best playable
+file, the articles fetched and the CPU used.
+
+Options:
+  --provider NEWS   A provider, read from NEWS_ variables (below); repeatable, required
+  --password P      Opens encrypted archives with this password
+  --layout          Adds where each file's bytes are
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut path = None;
     let mut providers = Vec::new();
     let mut layouts = false;
     let mut password = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--provider" => {
-                let priority = providers.len() as i32;
-                providers.push(super::provider(value()?, priority)?);
-            }
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--provider" => super::add_provider(&mut args, &mut providers)?,
             "--layout" => layouts = true,
-            "--password" => password = Some(value()?.clone()),
-            other => path = Some(other.to_string()),
+            "--password" => password = Some(args.value(arg)?.to_string()),
+            other => path = Some(operand(other)?),
         }
     }
-    let path = path.ok_or("which NZB?")?;
-    if providers.is_empty() {
-        return Err("no --provider".into());
-    }
+    let path = super::nzb(path, &providers)?;
     let nzb = Nzb::parse(&std::fs::read(&path)?)?;
-    let engine = Engine::start(providers, Options::default())?;
+    let engine = super::start(providers)?;
     let before = crate::usage::now();
     let imported = engine.import(nzb, password.as_deref(), Discs::default())?;
     let after = crate::usage::now();

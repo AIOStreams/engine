@@ -54,20 +54,22 @@ Or, from a clone, `cargo build --release -p engine` builds `target/release/aiost
 
 ## Command line
 
+`aiostreams-engine --help` lists the commands, and `aiostreams-engine <command> --help`, such as `aiostreams-engine torrent fetch --help`, gives a command's options, their defaults and the settings it reads. `--version` prints the version.
+
 ```sh
 aiostreams-engine serve [--listen ADDR]
 
-aiostreams-engine torrent fetch <hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]
-aiostreams-engine torrent stream <hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... [--listen ADDR]
-aiostreams-engine torrent download <hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
-aiostreams-engine torrent scrape <hash | magnet>... [--source S]...
+aiostreams-engine torrent fetch <torrent> [--file N | --name NAME] [--source S]... [--mib N] [--rate MIB] [--status] [--stats] [--again SECS]
+aiostreams-engine torrent stream <torrent> [--file N | --name NAME] [--source S]... [--listen ADDR]
+aiostreams-engine torrent download <torrent> [--file N]... [--to DIR] [--source S]...
+aiostreams-engine torrent scrape <torrent>... [--source S]...
 
-aiostreams-engine usenet fetch <file.nzb> --provider PREFIX... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1] [--zeros]
-aiostreams-engine usenet import <file.nzb> --provider PREFIX... [--password P] [--layout]
-aiostreams-engine usenet stream <file.nzb> --provider PREFIX... [--password P] [--name PART] [--window N] [--listen ADDR]
+aiostreams-engine usenet fetch <file.nzb> --provider NEWS... [--file N] [--window N] [--mib N] [--out PATH] [--no-sha1] [--zeros]
+aiostreams-engine usenet import <file.nzb> --provider NEWS... [--password P] [--layout]
+aiostreams-engine usenet stream <file.nzb> --provider NEWS... [--password P] [--name PART] [--window N] [--listen ADDR]
 ```
 
-`serve` runs the engines for the AIOStreams server ([below](#beside-the-aiostreams-server)). The rest are for trying a source by hand:
+`serve` runs the engines for the AIOStreams server ([below](#beside-the-aiostreams-server)). The rest are for trying a source by hand, where a torrent is an info hash, a magnet or a `.torrent` file:
 
 - `torrent fetch` reads a file from its start as a player would and prints when each step lands. `--rate` paces it like a player at that bitrate, and `--again` reads it again that many seconds after closing the stream.
 - `torrent stream` and `usenet stream` serve the file over HTTP for a player.
@@ -77,6 +79,8 @@ aiostreams-engine usenet stream <file.nzb> --provider PREFIX... [--password P] [
 - `usenet import` prints what a release holds, and with `--layout`, where each file's bytes are.
 
 `--source` adds trackers (`tracker:<url>`) and peers (`peer:<address>`). A usenet command's providers come from the environment, so credentials stay off the command line: `--provider NEWS` reads `NEWS_HOST`, `NEWS_PORT`, `NEWS_TLS`, `NEWS_USER`, `NEWS_PASS`, `NEWS_CONNS`, `NEWS_BACKUP`, `NEWS_SKIP_VERIFY` and `NEWS_PIPELINE`. Give `--provider` more than once for several, in order.
+
+A mistake in how a command is given, such as an unknown option, exits with 2 and points at the command's help; a command that fails while running exits with 1.
 
 ## Settings
 
@@ -94,7 +98,7 @@ aiostreams-engine usenet stream <file.nzb> --provider PREFIX... [--password P] [
 | `ENGINE_TORRENT_SEED_RATIO`, `ENGINE_TORRENT_SEED_TIME` | How long downloaded torrents seed: until they have sent that many times what they received, or for that many seconds. |
 | `ENGINE_TORRENT_SEED_CACHED=1` | Torrents with pieces in the disk cache go on seeding without a stream. |
 | `ENGINE_TORRENT_DOWNLOADS` | Where kept torrents are written. |
-| `ENGINE_USENET_MEMORY` | Bytes for articles in flight and in memory. |
+| `ENGINE_USENET_MEMORY` | Bytes for articles in flight and in memory (256 MiB by default). |
 | `ENGINE_USENET_DISK` | Bytes of articles kept on disk, in `cache` under the state folder or `ENGINE_USENET_CACHE`. |
 
 Under `serve`, the rest of each engine's settings come in the configuration pushed to it ([below](#beside-the-aiostreams-server)); the folders and routes still come from here.

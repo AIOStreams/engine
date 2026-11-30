@@ -1,26 +1,36 @@
+use crate::cli::{Args, operand, usage};
 use std::error::Error;
 use std::time::{Duration, Instant};
 use torrent_engine::torrent::{Profile, Source};
 
 const WITHIN: Duration = Duration::from_secs(5);
 
-/// Prints the seeders and leechers trackers report for each torrent.
+pub const HELP: &str = "Usage: aiostreams-engine torrent scrape <TORRENT>... [options]
+
+Asks trackers how many seeders and leechers each torrent has, without joining the swarms,
+waiting up to 5 seconds for answers. With ENGINE_STATE set, it also prints how playing
+each one went last time. A TORRENT is an info hash, a magnet or a .torrent file.
+
+Options:
+  --source S        Adds a tracker (tracker:<url>) to ask; repeatable
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut targets = Vec::new();
     let mut sources = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--source" => sources.push(it.next().ok_or("--source needs a value")?.clone()),
-            other => targets.push(other.to_string()),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--source" => sources.push(args.value(arg)?.to_string()),
+            other => targets.push(operand(other)?),
         }
     }
     if targets.is_empty() {
-        return Err("which torrents?".into());
+        return Err(usage("give one or more torrents: info hashes, magnets or .torrent files"));
     }
     let list = targets
         .iter()
-        .map(|t| Ok(Source::parse(t)?.sources(&sources)))
+        .map(|t| Ok(super::source(t)?.sources(&sources)))
         .collect::<Result<Vec<Source>, Box<dyn Error>>>()?;
     let engine = super::start(Profile::Desktop, None)?;
     let start = Instant::now();

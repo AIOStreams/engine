@@ -7,6 +7,7 @@ mod streams;
 mod torrent;
 mod usenet;
 
+use crate::cli::{Args, usage};
 use crate::signals;
 use api::Api;
 use std::error::Error;
@@ -20,18 +21,33 @@ use stream::Server;
 
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
 
-/// Runs the engines for the process that started this one. Its token for requests
-/// arrives as the first line on stdin and the address goes to stdout as
-/// `listening <address>`; stdin closing means that process is gone. Started with Node's
-/// IPC channel, it also answers the sockets handed over on it and reports there. Each
-/// engine starts with the first configuration pushed to it.
+pub const HELP: &str = "Usage: aiostreams-engine serve [options]
+
+Runs the engines for the AIOStreams server. It reads a token from the first line of
+stdin, prints `listening <address>` once ready, and answers HTTP requests that carry
+`Authorization: Bearer <token>`. Each engine starts with the first configuration pushed
+to it, and the program stops when stdin closes. Started by Node with an IPC channel, it
+also takes the players' connections handed over on it. The requests are listed at
+https://github.com/AIOStreams/engine#beside-the-aiostreams-server
+
+Options:
+  --listen ADDR     The address to listen on (default: 127.0.0.1 on a free port)
+
+Environment:
+  Each engine's settings come in the configuration pushed to it; these come from here.
+  ENGINE_STATE=DIR               Where each engine keeps what it learns between runs
+  ENGINE_TORRENT_CACHE=DIR       The torrent disk cache's folder (default: under ENGINE_STATE)
+  ENGINE_TORRENT_DOWNLOADS=DIR   Where kept torrents are written
+  ENGINE_USENET_CACHE=DIR        The article cache's folder (default: under ENGINE_STATE)
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut listen: SocketAddr = "127.0.0.1:0".parse()?;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--listen" => listen = it.next().ok_or("--listen needs a value")?.parse()?,
-            other => return Err(format!("unknown option {other}").into()),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--listen" => listen = args.parse(arg)?,
+            other => return Err(usage(format!("no option {other}"))),
         }
     }
     let mut token = String::new();

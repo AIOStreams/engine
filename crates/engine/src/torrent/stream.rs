@@ -1,3 +1,4 @@
+use crate::cli::{Args, operand};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -6,25 +7,36 @@ use std::time::Duration;
 use stream::Server;
 use torrent_engine::torrent::{FileChoice, Profile, StreamFile, StreamOptions};
 
-/// Serves one file of a torrent over HTTP for a player, printing its address
-/// and a status line every few seconds until stopped.
+pub const HELP: &str = "Usage: aiostreams-engine torrent stream <TORRENT> [options]
+
+Serves a file of a torrent over HTTP for a player. It prints the file's address once the
+torrent's details are in, then a status line every few seconds until stopped. TORRENT is
+an info hash, a magnet or a .torrent file.
+
+Options:
+  --file N          The file at index N in the torrent's list, padding files included
+                    (default: the largest)
+  --name NAME       The file with this name or path
+  --source S        Adds a tracker (tracker:<url>) or a peer (peer:<address>); repeatable
+  --listen ADDR     The address to serve on (default: 127.0.0.1 on a free port)
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut target = None;
     let mut choice = FileChoice::Largest;
     let mut listen: SocketAddr = "127.0.0.1:0".parse()?;
     let mut sources = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--file" => choice = FileChoice::Index(value()?.parse()?),
-            "--name" => choice = FileChoice::Name(value()?.clone()),
-            "--listen" => listen = value()?.parse()?,
-            "--source" => sources.push(value()?.clone()),
-            other => target = Some(other.to_string()),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--file" => choice = FileChoice::Index(args.parse(arg)?),
+            "--name" => choice = FileChoice::Name(args.value(arg)?.to_string()),
+            "--listen" => listen = args.parse(arg)?,
+            "--source" => sources.push(args.value(arg)?.to_string()),
+            other => target = Some(operand(other)?),
         }
     }
-    let target = target.ok_or("which torrent?")?;
+    let target = target.ok_or_else(super::no_torrent)?;
     let source = super::source(&target)?;
 
     let engine = super::start(Profile::Desktop, None)?;

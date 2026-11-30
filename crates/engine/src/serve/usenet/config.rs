@@ -8,7 +8,7 @@ pub(super) struct Config {
     pub(super) providers: Vec<Provider>,
     /// Bytes for articles in flight and in memory.
     pub(super) memory: Option<usize>,
-    /// Bytes of articles kept on disk; `ENGINE_USENET_DISK` when not given.
+    /// Bytes of articles kept on disk; none when not given.
     pub(super) disk: Option<u64>,
     /// Articles a stream's read-ahead may keep in flight.
     pub(super) prefetch_segments: Option<u32>,

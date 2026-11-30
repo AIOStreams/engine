@@ -1,3 +1,4 @@
+use crate::cli::{Args, operand};
 use crate::usage;
 use std::error::Error;
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -21,9 +22,25 @@ const MARKS: [u64; 10] = [
     2 << 30,
 ];
 
-/// Reads a file of a torrent from its start the way a player would, and
-/// prints when each step lands. `--status` adds a line a second; `--again` reads
-/// it again after closing the stream and waiting that many seconds.
+pub const HELP: &str = "Usage: aiostreams-engine torrent fetch <TORRENT> [options]
+
+Reads a file of a torrent from its start as a player would, and prints when each step
+lands: the metadata, the first byte, then each mark up to --mib. TORRENT is an info hash,
+a magnet or a .torrent file.
+
+Options:
+  --file N          The file at index N in the torrent's list, padding files included
+                    (default: the largest)
+  --name NAME       The file with this name or path
+  --source S        Adds a tracker (tracker:<url>) or a peer (peer:<address>); repeatable
+  --mib N           How much to read, in MiB (default: 64)
+  --rate MIB        Reads at MIB a second, as a player at that bitrate would, and
+                    reports how far it fell behind
+  --status          Prints the read position, peers, rate and memory every second
+  --stats           Prints the stream's stats as JSON every second
+  --again SECS      Closes the stream, waits SECS seconds and reads it again
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut target = None;
     let mut choice = FileChoice::Largest;
@@ -33,22 +50,21 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut stats = false;
     let mut rate: Option<f64> = None;
     let mut again: Option<u64> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--file" => choice = FileChoice::Index(value()?.parse()?),
-            "--name" => choice = FileChoice::Name(value()?.clone()),
-            "--mib" => mib = value()?.parse()?,
-            "--source" => sources.push(value()?.clone()),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--file" => choice = FileChoice::Index(args.parse(arg)?),
+            "--name" => choice = FileChoice::Name(args.value(arg)?.to_string()),
+            "--mib" => mib = args.parse(arg)?,
+            "--source" => sources.push(args.value(arg)?.to_string()),
             "--status" => status = true,
             "--stats" => stats = true,
-            "--rate" => rate = Some(value()?.parse::<f64>()? * 1048576.0),
-            "--again" => again = Some(value()?.parse()?),
-            other => target = Some(other.to_string()),
+            "--rate" => rate = Some(args.parse::<f64>(arg)? * 1048576.0),
+            "--again" => again = Some(args.parse(arg)?),
+            other => target = Some(operand(other)?),
         }
     }
-    let target = target.ok_or("which torrent?")?;
+    let target = target.ok_or_else(super::no_torrent)?;
     let source = super::source(&target)?.sources(&sources);
 
     let start = Instant::now();

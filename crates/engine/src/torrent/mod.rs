@@ -1,8 +1,9 @@
-mod download;
-mod fetch;
-mod scrape;
-mod stream;
+pub mod download;
+pub mod fetch;
+pub mod scrape;
+pub mod stream;
 
+use crate::cli::usage;
 use crate::parse_size;
 use std::error::Error;
 use std::io;
@@ -12,18 +13,29 @@ use std::time::Duration;
 use torrent_engine::torrent::{Config, Profile, Source};
 use torrent_engine::{Engine, Options, load_blocklist};
 
-pub const USAGE: &str = "       aiostreams-engine torrent fetch|stream <info hash | magnet | file.torrent> [--file N | --name NAME] [--source S]... (fetch: [--mib N] [--rate MIB_PER_S] [--status] [--stats] [--again SECS]; stream: [--listen ADDR])
-       aiostreams-engine torrent download <info hash | magnet | file.torrent> [--file N]... [--to DIR] [--source S]...
-       aiostreams-engine torrent scrape <info hash | magnet>... [--source S]...";
+pub const ENVIRONMENT: &str = "
+Environment:
+  ENGINE_STATE=DIR                 Where the engine keeps what it learns between runs
+  ENGINE_TORRENT_DISK=SIZE         Verified pieces kept on disk
+  ENGINE_TORRENT_CACHE=DIR         Their folder (default: cache under ENGINE_STATE)
+  ENGINE_TORRENT_MEMORY=SIZE       Piece data held in memory
+  ENGINE_TORRENT_UPLOAD=SIZE       Bytes a second sent to peers (default: 2M); 0 sends
+                                   nothing, unlimited has no cap
+  ENGINE_TORRENT_LISTEN=PORT       A port peers can connect to
+  ENGINE_TORRENT_MAP_PORT=1        Asks the router to forward it
+  ENGINE_TORRENT_BLOCKLIST=FROM    A file or URL of address ranges never dialled or
+                                   accepted (P2P, DAT or CIDR, gzipped or not)
+  ENGINE_TORRENT_ENCRYPT=first     Opens every connection encrypted
+  ENGINE_TORRENT_UTP=only          Opens every connection over uTP
+  ENGINE_TORRENT_SEED_RATIO=RATIO  Seeds a download until it has sent RATIO times what
+                                   it received
+  ENGINE_TORRENT_SEED_TIME=SECS    Or for SECS seconds
+  ENGINE_TORRENT_SEED_CACHED=1     Seeds torrents with cached pieces without a stream
+  A SIZE is bytes, or a number followed by K, M, G or T, such as 20G.
+";
 
-pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
-    match args.first().map(String::as_str) {
-        Some("fetch") => fetch::run(&args[1..]),
-        Some("stream") => stream::run(&args[1..]),
-        Some("scrape") => scrape::run(&args[1..]),
-        Some("download") => download::run(&args[1..]),
-        _ => Err(format!("usage:\n{USAGE}").into()),
-    }
+fn no_torrent() -> Box<dyn Error> {
+    usage("give a torrent: an info hash, a magnet or a .torrent file")
 }
 
 /// The torrent engine's options from the environment: `ENGINE_STATE`, the route, and

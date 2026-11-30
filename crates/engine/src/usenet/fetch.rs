@@ -1,3 +1,4 @@
+use crate::cli::{Args, operand};
 use sha1::{Digest, Sha1};
 use std::collections::VecDeque;
 use std::error::Error;
@@ -6,39 +7,45 @@ use std::time::{Duration, Instant};
 use usenet_engine::usenet::article::Keep;
 use usenet_engine::usenet::fetch::{Priority, Request};
 use usenet_engine::usenet::nzb::Nzb;
-use usenet_engine::{Engine, Options};
 
 const WAIT: Duration = Duration::from_secs(120);
 
-/// Reads one posted file of an NZB in order, keeping `--window` articles in flight, and
-/// prints its first-byte time, rate, CPU and the bytes' SHA-1.
+pub const HELP: &str = "Usage: aiostreams-engine usenet fetch <file.nzb> --provider NEWS... [options]
+
+Reads one posted file of an NZB in order, as fast as the providers allow, and prints its
+first-byte time, rate and CPU use, and the SHA-1 of its bytes.
+
+Options:
+  --provider NEWS   A provider, read from NEWS_ variables (below); repeatable, required
+  --file N          The posted file at index N in the NZB (default: the largest)
+  --window N        Articles in flight (default: 32)
+  --mib N           Stops after N MiB (default: the whole file)
+  --out PATH        Writes the bytes to PATH
+  --no-sha1         Skips hashing the bytes
+  --zeros           Writes articles no provider has as zeros, rather than stopping
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut path = None;
     let mut providers = Vec::new();
     let (mut file, mut window, mut mib, mut out) = (None, 32usize, None, None);
     let mut hash = true;
     let mut zeros = false;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--provider" => {
-                let priority = providers.len() as i32;
-                providers.push(super::provider(value()?, priority)?);
-            }
-            "--file" => file = Some(value()?.parse::<usize>()?),
-            "--window" => window = value()?.parse()?,
-            "--mib" => mib = Some(value()?.parse::<u64>()? << 20),
-            "--out" => out = Some(std::fs::File::create(value()?)?),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--provider" => super::add_provider(&mut args, &mut providers)?,
+            "--file" => file = Some(args.parse::<usize>(arg)?),
+            "--window" => window = args.parse(arg)?,
+            "--mib" => mib = Some(args.parse::<u64>(arg)? << 20),
+            "--out" => out = Some(args.value(arg)?.to_string()),
             "--no-sha1" => hash = false,
             "--zeros" => zeros = true,
-            other => path = Some(other.to_string()),
+            other => path = Some(operand(other)?),
         }
     }
-    let path = path.ok_or("which NZB?")?;
-    if providers.is_empty() {
-        return Err("no --provider".into());
-    }
+    let path = super::nzb(path, &providers)?;
+    let mut out = out.map(std::fs::File::create).transpose()?;
     let nzb = Nzb::parse(&std::fs::read(&path)?)?;
     let index = match file {
         Some(i) => i,
@@ -58,7 +65,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let before = crate::usage::now();
     let start = Instant::now();
-    let engine = Engine::start(providers, Options::default())?;
+    let engine = super::start(providers)?;
     let request = |i: usize| Request {
         id: segments[i].id.to_string(),
         part: segments[i].number,

@@ -1,3 +1,4 @@
+use crate::cli::{Args, operand};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -8,10 +9,20 @@ use usenet_engine::usenet::layout::Layout;
 use usenet_engine::usenet::read::Check;
 use usenet_engine::usenet::import::Discs;
 use usenet_engine::usenet::nzb::Nzb;
-use usenet_engine::{Engine, Options};
 
-/// Imports an NZB and serves its largest playable file over HTTP, or the one whose name
-/// contains `--name`, printing the address until stopped.
+pub const HELP: &str = "Usage: aiostreams-engine usenet stream <file.nzb> --provider NEWS... [options]
+
+Imports an NZB and serves its largest playable file over HTTP for a player, printing the
+file's address, then its memory every few seconds until stopped.
+
+Options:
+  --provider NEWS   A provider, read from NEWS_ variables (below); repeatable, required
+  --password P      Opens encrypted archives with this password
+  --name PART       The largest playable file whose name contains PART
+  --window N        Articles a read keeps in flight (default: 32)
+  --listen ADDR     The address to serve on (default: 127.0.0.1 on a free port)
+";
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut path = None;
     let mut providers = Vec::new();
@@ -19,27 +30,20 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut name = None;
     let mut window = None;
     let mut listen: SocketAddr = "127.0.0.1:0".parse()?;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--provider" => {
-                let priority = providers.len() as i32;
-                providers.push(super::provider(value()?, priority)?);
-            }
-            "--password" => password = Some(value()?.clone()),
-            "--name" => name = Some(value()?.clone()),
-            "--window" => window = Some(value()?.parse()?),
-            "--listen" => listen = value()?.parse()?,
-            other => path = Some(other.to_string()),
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--provider" => super::add_provider(&mut args, &mut providers)?,
+            "--password" => password = Some(args.value(arg)?.to_string()),
+            "--name" => name = Some(args.value(arg)?.to_string()),
+            "--window" => window = Some(args.parse(arg)?),
+            "--listen" => listen = args.parse(arg)?,
+            other => path = Some(operand(other)?),
         }
     }
-    let path = path.ok_or("which NZB?")?;
-    if providers.is_empty() {
-        return Err("no --provider".into());
-    }
+    let path = super::nzb(path, &providers)?;
     let nzb = Nzb::parse(&std::fs::read(&path)?)?;
-    let engine = Engine::start(providers, Options::default())?;
+    let engine = super::start(providers)?;
     let (imported, release) = engine.import_release(nzb, password.as_deref(), Discs::default())?;
     eprintln!("imported in {} ms", imported.took.as_millis());
 
