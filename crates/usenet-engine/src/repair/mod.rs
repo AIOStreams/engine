@@ -29,8 +29,8 @@ use usenet::fetch::{DiskKey, Priority, Request};
 use usenet::holes::{Run, Runs};
 use usenet::import::Listing;
 use usenet::memory::Buffer;
-use usenet::par2::Set;
 use usenet::par2::repair::{Repair, row_len};
+use usenet::par2::{self, Set};
 use usenet::read::{Part, Release};
 use usenet::yenc::{self, Begin};
 
@@ -278,7 +278,14 @@ impl Engine {
                 }
             }
         }
-        let mut volumes: Vec<(u32, u32)> = par2s.iter().filter_map(|&i| Some((i, blocks_of(name(i))?))).collect();
+        let declared: Vec<(u32, u32)> = par2s.iter().filter_map(|&i| Some((i, blocks_of(name(i))?))).collect();
+        // A set whose names declare no counts holds what its volumes' sizes have room for;
+        // posted sizes are encoded, so never fewer than a volume holds.
+        let room = |i: u32| (nzb.files[i as usize].encoded_size / par2::recovery_len(set.slice)) as u32;
+        let mut volumes = match declared.is_empty() {
+            false => declared,
+            true => par2s.iter().map(|&i| (i, room(i))).filter(|&(_, blocks)| blocks > 0).collect(),
+        };
         volumes.sort_by_key(|&(_, blocks)| blocks);
         let available: usize = volumes.iter().map(|&(_, blocks)| blocks as usize).sum();
         if lost.count() > available {
