@@ -130,6 +130,8 @@ impl Engine {
         let (done_tx, done) = channel();
         let (local, kept) = match &options.state {
             Some(dir) => {
+                // What repairs stopped part way had staged.
+                let _ = std::fs::remove_dir_all(dir.join(crate::repair::STAGING));
                 let (local, kept) = Disk::kept(dir.join("repairs"), memory.clone(), done_tx.clone(), waker.clone())?;
                 (Some(Arc::new(local)), kept)
             }

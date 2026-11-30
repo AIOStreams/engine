@@ -208,6 +208,16 @@ pub fn prepare<'a>(kernel: Kernel, src: &'a [u8], scratch: &'a mut Vec<u8>) -> &
     scratch
 }
 
+/// A split row as [`mul_add`] takes its input.
+pub fn source<'a>(kernel: Kernel, split_row: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    if kernel != Kernel::Neon {
+        return split_row;
+    }
+    scratch.resize(split_row.len(), 0);
+    join(kernel, split_row, scratch);
+    scratch
+}
+
 /// `rows[r] ^= coefs[r] * src`: rows split, `src` as [`prepare`] gives it, whole blocks,
 /// every row as long as `src`.
 pub fn mul_add(kernel: Kernel, rows: &mut [&mut [u8]], coefs: &[Coef], src: &[u8]) {

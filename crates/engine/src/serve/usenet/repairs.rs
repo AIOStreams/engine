@@ -6,6 +6,8 @@ use super::*;
 use std::io;
 use std::sync::mpsc::{Sender, channel};
 
+const COUNT_POLL: Duration = Duration::from_millis(250);
+
 #[derive(Clone)]
 pub(super) struct Repairs {
     queue: Sender<ContentHash>,
@@ -63,34 +65,67 @@ impl Worker {
         for hash in queued {
             let Some(engine) = self.engine.upgrade() else { return };
             let started = self.health.lock().unwrap().get_mut(&hash).and_then(|h| {
-                let known = h.census.is_none() && h.checked.as_ref().is_some_and(|c| c.complete);
-                let holes = h.missing.runs().to_vec();
+                let counted = h.census.is_none() && h.checked.as_ref().is_some_and(|c| c.complete);
                 let r = h.repair.as_mut().filter(|r| r.result.is_none())?;
                 r.queued = false;
-                Some((r.stop.clone(), known, holes))
+                Some((r.stop.clone(), counted))
             });
             // Removed while it waited.
-            let Some((stop, known, holes)) = started else { continue };
+            let Some((stop, counted)) = started else { continue };
             self.tell(hash);
-            let Some(mut added) = engine.kept_release(hash) else {
-                self.finish(hash, Err("the release isn't kept".into()), &[]);
-                continue;
-            };
-            log::debug!("release {hash}: repairing {} missing articles", holes.iter().map(|r| r.count as u64).sum::<u64>());
-            // What was just found may not be kept with the release yet.
-            added.release.holes = holes;
             let report = |progress: Progress| {
                 if let Some(r) = self.health.lock().unwrap().get_mut(&hash).and_then(|h| h.repair.as_mut()) {
                     r.progress = progress;
                 }
             };
-            let result = engine.repair(&added.release, &added.listing, known, &report, &stop);
+            if !counted && let Err(e) = self.count(&engine, hash, &report, &stop) {
+                self.finish(hash, Err(e), &[]);
+                continue;
+            }
+            let Some(mut added) = engine.kept_release(hash) else {
+                self.finish(hash, Err("the release isn't kept".into()), &[]);
+                continue;
+            };
+            let holes = self.health.lock().unwrap().get(&hash).map(|h| h.missing.runs().to_vec()).unwrap_or_default();
+            log::debug!("release {hash}: repairing {} missing articles", holes.iter().map(|r| r.count as u64).sum::<u64>());
+            // What was just found may not be kept with the release yet.
+            added.release.holes = holes;
+            let result = engine.repair(&added.release, &added.listing, &report, &stop);
             match &result {
                 Ok(r) => log::debug!("release {hash}: {} articles rebuilt from {} bytes in {:?}", r.articles, r.read, r.took),
                 Err(e) => log::debug!("release {hash} not repaired: {e}"),
             }
             self.finish(hash, result.map_err(|e| e.to_string()), &added.listing.targets());
         }
+    }
+
+    /// Checks every data article of the release, so the repair plans from all it has lost.
+    /// The census's findings reach its health as any check's do.
+    fn count(&self, engine: &Engine, hash: ContentHash, report: &dyn Fn(Progress), stop: &AtomicBool) -> Result<(), String> {
+        let added = engine.kept_release(hash).ok_or("the release isn't kept")?;
+        let targets = added.listing.targets();
+        let opened = engine.open(added.release);
+        let id = engine.census(&opened, targets, None);
+        let ours = |h: &Health| h.census.is_some_and(|(running, _)| running == id);
+        if let Some(h) = self.health.lock().unwrap().get_mut(&hash)
+            && let Some((running, _)) = h.census.replace((id, false))
+        {
+            engine.cancel_census(running);
+        }
+        while self.health.lock().unwrap().get(&hash).is_some_and(ours) {
+            if stop.load(Ordering::Relaxed) {
+                engine.cancel_census(id);
+                if let Some(h) = self.health.lock().unwrap().get_mut(&hash).filter(|h| ours(h)) {
+                    h.census = None;
+                }
+                return Err("stopped".into());
+            }
+            if let Some((snapshot, _)) = engine.census_snapshot(id) {
+                report(Progress { stage: Stage::Checking, done: snapshot.sampled as u64, total: snapshot.total as u64 });
+            }
+            thread::sleep(COUNT_POLL);
+        }
+        Ok(())
     }
 
     fn finish(&self, hash: ContentHash, result: Result<Repaired, String>, targets: &[(String, Vec<u32>)]) {

@@ -6,7 +6,6 @@ pub mod repair;
 
 use md5::{Digest, Md5};
 use std::collections::HashMap;
-use std::ops::Range;
 
 const MAGIC: &[u8] = b"PAR2\0PKT";
 const MAIN: &[u8] = b"PAR 2.0\0Main\0\0\0\0";
@@ -187,10 +186,84 @@ impl Set {
     }
 }
 
-/// The recovery blocks in a PAR2 volume's bytes: each one's exponent and where its data is.
-pub fn recovery(b: &[u8], slice: u64) -> Vec<(u32, Range<usize>)> {
-    packets(b, true)
-        .filter(|(kind, _, body)| *kind == RECOVERY && body.len() as u64 == 4 + slice)
-        .map(|(_, at, body)| (u32::from_le_bytes(body[..4].try_into().expect("4 bytes")), at + 68..at + 68 + slice as usize))
-        .collect()
+pub fn is_recovery(kind: &[u8]) -> bool {
+    kind == RECOVERY
+}
+
+pub fn recovery_len(slice: u64) -> u64 {
+    68 + slice
+}
+
+pub fn recovery_block(packet: &[u8]) -> (u32, &[u8]) {
+    (u32::from_le_bytes(packet[64..68].try_into().expect("4 bytes")), &packet[68..])
+}
+
+/// PAR2 packets out of a file's bytes as they arrive, holding no more than the packet being
+/// taken: each whose body checks, by kind, offset in the file and bytes. Bytes between
+/// packets, and the zeros standing in for lost articles, are passed over.
+pub struct Scanner {
+    buf: Vec<u8>,
+    /// The file offset of `buf[0]`.
+    at: u64,
+    /// Bytes still to come of a packet passed over.
+    skip: u64,
+    /// Longer packets are taken for damage, and the next magic sought.
+    limit: u64,
+}
+
+impl Scanner {
+    pub fn new(limit: u64) -> Scanner {
+        Scanner {
+            buf: Vec::new(),
+            at: 0,
+            skip: 0,
+            limit,
+        }
+    }
+
+    /// The file's next bytes. `take` says, by kind and length, which packets to hold whole.
+    pub fn push(&mut self, bytes: &[u8], take: impl Fn(&[u8], u64) -> bool, mut each: impl FnMut(&[u8], u64, &[u8])) {
+        let passed = self.skip.min(bytes.len() as u64);
+        self.skip -= passed;
+        self.at += passed;
+        self.buf.extend_from_slice(&bytes[passed as usize..]);
+        let mut start = 0;
+        loop {
+            let Some(i) = memchr::memmem::find(&self.buf[start..], MAGIC) else {
+                // A magic may begin in the last bytes.
+                start = start.max(self.buf.len().saturating_sub(MAGIC.len() - 1));
+                break;
+            };
+            start += i;
+            let rest = &self.buf[start..];
+            if rest.len() < 64 {
+                break;
+            }
+            let len = u64::from_le_bytes(rest[8..16].try_into().expect("8 bytes"));
+            if len < 64 || len > self.limit {
+                start += MAGIC.len();
+                continue;
+            }
+            let kind = &rest[48..64];
+            if !take(kind, len) {
+                if rest.len() as u64 >= len {
+                    start += len as usize;
+                    continue;
+                }
+                self.skip = len - rest.len() as u64;
+                start = self.buf.len();
+                break;
+            }
+            if (rest.len() as u64) < len {
+                break;
+            }
+            let packet = &rest[..len as usize];
+            if Md5::digest(&packet[32..])[..] == packet[16..32] {
+                each(kind, self.at + start as u64, packet);
+            }
+            start += len as usize;
+        }
+        self.buf.drain(..start);
+        self.at += start as u64;
+    }
 }
