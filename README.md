@@ -24,6 +24,7 @@ Every [release](https://github.com/AIOStreams/engine/releases) has the program b
 | Linux, x86_64 | `aiostreams-engine-linux-amd64.tar.gz` |
 | Linux, arm64 | `aiostreams-engine-linux-arm64.tar.gz` |
 | Windows, x86_64 | `aiostreams-engine-windows-amd64.zip` |
+| Windows, arm64 | `aiostreams-engine-windows-arm64.zip` |
 | macOS, Apple silicon | `aiostreams-engine-macos-arm64.tar.gz` |
 | macOS, Intel | `aiostreams-engine-macos-amd64.tar.gz` |
 
