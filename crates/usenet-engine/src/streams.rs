@@ -3,18 +3,20 @@
 
 use crate::engine::{Engine, Shared};
 use crate::reactor::{Answer, Command};
+use crate::stats::{Meter, StreamStatus};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use stream::FileInfo;
+use stream::{FileInfo, Stats};
 use usenet::ebml::{Fill, Plan};
 use usenet::layout::Layout;
 use usenet::read::{Check, Read, Release};
 
 /// How long a read may wait for its bytes.
 const DEADLINE: Duration = Duration::from_secs(60);
+const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Articles a request's read-ahead may keep in flight.
 pub const WINDOW: u32 = 32;
 
@@ -34,6 +36,8 @@ pub struct Stream {
     window: u32,
     /// Matroska Voids placed over lost bytes, when they are rewritten.
     voids: Option<Arc<Plan>>,
+    bitrate: Option<u64>,
+    meter: Mutex<Meter>,
 }
 
 impl Engine {
@@ -63,6 +67,8 @@ impl Opened {
             checks,
             window: WINDOW,
             voids: None,
+            bitrate: None,
+            meter: Mutex::default(),
         }
     }
 
@@ -110,6 +116,23 @@ impl Stream {
         self.layout.size()
     }
 
+    /// Bytes a second the file plays at, for the seconds its read-ahead holds.
+    pub fn set_bitrate(&mut self, bitrate: Option<u64>) {
+        self.bitrate = bitrate;
+    }
+
+    pub fn status(&self) -> Result<StreamStatus, crate::Error> {
+        let (reply, answer) = sync_channel(1);
+        if !self.release.shared.send(Command::Stats { target: self.id, reply }) {
+            return Err(crate::Error::Stopped);
+        }
+        match answer.recv_timeout(STATUS_WAIT) {
+            Ok(status) => Ok(status),
+            Err(RecvTimeoutError::Timeout) => Err(crate::Error::TimedOut),
+            Err(RecvTimeoutError::Disconnected) => Err(crate::Error::Stopped),
+        }
+    }
+
     fn reader(&self, background: bool) -> io::Result<Box<dyn stream::Reader>> {
         let shared = &self.release.shared;
         let id = shared.tickets.fetch_add(1, Ordering::Relaxed);
@@ -153,6 +176,11 @@ impl stream::Source for Stream {
 
     fn open_background(&self) -> io::Result<Box<dyn stream::Reader>> {
         self.reader(true)
+    }
+
+    fn stats(&self) -> Option<Stats> {
+        let status = self.status().ok()?;
+        Some(self.meter.lock().unwrap_or_else(|e| e.into_inner()).stats(&status, self.bitrate))
     }
 }
 

@@ -6,6 +6,7 @@ pub(crate) use reading::Sized;
 
 use crate::disk::{Disk, Loaded};
 use crate::repair::blocks_of;
+use crate::stats::{ReaderStatus, StreamStatus};
 use audit::Auditing;
 use reading::{Open, Sizing, Waiting, request};
 use mio::{Events, Poll, Token};
@@ -67,6 +68,7 @@ pub(crate) enum Command {
     Bound { reader: u64, end: u64 },
     Read { reader: u64, offset: u64, max: u64, reply: SyncSender<Answer> },
     DropReader(u64),
+    Stats { target: u64, reply: SyncSender<StreamStatus> },
     Size { release: u64, file: u32, reply: SyncSender<Sized> },
     Warm { release: u64, layout: Layout },
     /// A census of an NZB, `width` checks at a time; `dead` hears if the post looks dead.
@@ -115,6 +117,16 @@ pub(crate) struct Answer {
     pub padded: Vec<(u64, u64)>,
 }
 
+/// What one file's readers took, for its stats.
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    /// Bytes handed to them.
+    delivered: u64,
+    /// Articles that came for them, and their decoded bytes.
+    articles: u64,
+    received: u64,
+}
+
 /// Where articles that aren't fetched are read from, and their reads report.
 pub(crate) struct Disks {
     pub cache: Option<Disk>,
@@ -142,6 +154,7 @@ pub(crate) struct Reactor {
     parts: IdMap<(u64, Part), FetchId>,
     sizings: IdMap<FetchId, Sizing>,
     targets: IdMap<u64, Damage>,
+    flows: IdMap<u64, Flow>,
     events: Sender<Event>,
     trust: Trust,
     censuses: IdMap<u64, Auditing>,
@@ -181,6 +194,7 @@ impl Reactor {
             parts: IdMap::default(),
             sizings: IdMap::default(),
             targets: IdMap::default(),
+            flows: IdMap::default(),
             events,
             trust: Trust::default(),
             censuses: IdMap::default(),
@@ -287,6 +301,7 @@ impl Reactor {
                 Ok(Command::OpenReader { id, release, target, layout, checks, window, background }) => {
                     if let Some(r) = self.releases.get(&release) {
                         self.targets.entry(target).or_insert_with(|| Damage::new(layout.size(), &r.holes));
+                        self.flows.entry(target).or_default();
                         let window = if background { 1 } else { window };
                         let open = Open {
                             release,
@@ -301,6 +316,7 @@ impl Reactor {
                 }
                 Ok(Command::DropTarget(id)) => {
                     self.targets.remove(&id);
+                    self.flows.remove(&id);
                 }
                 Ok(Command::Bound { reader, end }) => {
                     if let Some(open) = self.readers.get_mut(&reader) {
@@ -309,7 +325,7 @@ impl Reactor {
                 }
                 Ok(Command::Read { reader, offset, max, reply }) => match self.readers.get_mut(&reader) {
                     Some(open) => {
-                        open.waiting = Some(Waiting { offset, max, reply });
+                        open.waiting = Some(Waiting { offset, max, reply, since: now });
                         self.pump(reader, now);
                     }
                     None => {
@@ -318,6 +334,9 @@ impl Reactor {
                     }
                 },
                 Ok(Command::DropReader(id)) => self.drop_reader(id),
+                Ok(Command::Stats { target, reply }) => {
+                    let _ = reply.try_send(self.stream_status(target, now));
+                }
                 Ok(Command::Size { release, file, reply }) => match self.releases.get(&release) {
                     Some(r) if r.known_size(file).is_some() => {
                         let _ = reply.try_send(Ok(r.known_size(file)));
@@ -437,6 +456,10 @@ impl Reactor {
                     } else if let Some((reader, part)) = self.reads.remove(&fetch) {
                         self.parts.remove(&(reader, part));
                         if let Some(open) = self.readers.get_mut(&reader) {
+                            if let (Ok(article), Some(flow)) = (&result, self.flows.get_mut(&open.target)) {
+                                flow.articles += 1;
+                                flow.received += article.data.len() as u64;
+                            }
                             if let Ok(article) = &result
                                 && article.is_zeroed()
                                 && let Some(release) = self.releases.get(&open.release)

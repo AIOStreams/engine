@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use stream::{Route, Server};
+use stream::{Route, Server, State, Stats, Waiting};
 use torrent_engine::torrent::{
     Config, Event, FileChoice, Identity, InfoHash, Profile, Source, StreamOptions, Verdict,
 };
@@ -113,6 +113,8 @@ struct Open {
     readable: bool,
     ready: bool,
     stats: bool,
+    /// Bytes a second the page plays the stream at, when it knows.
+    bitrate: Option<u64>,
     /// Where the app waits for the address.
     answer: Option<Answer>,
     /// Where the app's stream asks which file to serve.
@@ -121,8 +123,12 @@ struct Open {
 
 enum What {
     Torrent { hash: InfoHash, stream: Arc<Stream> },
-    /// Importing until `release` is set, then waiting for the page to choose a file.
-    Usenet { release: Option<(Arc<usenet_engine::Opened>, Listing)> },
+    /// Importing until `release` is set, then waiting for the page to choose a file until
+    /// `stream` serves it.
+    Usenet {
+        release: Option<(Arc<usenet_engine::Opened>, Listing)>,
+        stream: Option<Arc<usenet_engine::Stream>>,
+    },
 }
 
 impl Open {
@@ -155,7 +161,7 @@ impl Worker {
     fn run(mut self, inputs: Receiver<Input>) {
         let mut stats_due = Instant::now();
         loop {
-            let wait = if self.running.is_some() {
+            let wait = if self.running.is_some() || self.usenet.is_some() {
                 STATS_EVERY
             } else {
                 Duration::MAX
@@ -205,7 +211,7 @@ impl Worker {
                 let owner = Owner::Page(id.clone());
                 let opened = match (torrent, usenet) {
                     (Some(torrent), _) => self.open(owner, torrent, options),
-                    (None, Some(usenet)) => self.open_usenet(owner, usenet),
+                    (None, Some(usenet)) => self.open_usenet(owner, usenet, bitrate),
                     (None, None) => Err("the stream names no torrent or usenet release".into()),
                 };
                 if let Err(reason) = opened {
@@ -329,7 +335,7 @@ impl Worker {
         };
         let opened = match (held.torrent, held.usenet) {
             (Some(torrent), _) => self.open(owner.clone(), torrent, options),
-            (None, Some(usenet)) => self.open_usenet(owner.clone(), usenet),
+            (None, Some(usenet)) => self.open_usenet(owner.clone(), usenet, None),
             (None, None) => Err("nothing to hold: no torrent or usenet release".into()),
         };
         match opened {
@@ -390,6 +396,8 @@ impl Worker {
                 readable: false,
                 ready: false,
                 stats: false,
+                // The torrent's stream has it.
+                bitrate: None,
                 answer: None,
                 choose: None,
             },
@@ -398,18 +406,19 @@ impl Worker {
     }
 
     /// Imports the release on a thread of its own; `imported` takes it from there.
-    fn open_usenet(&mut self, owner: Owner, source: UsenetSource) -> Result<(), String> {
+    fn open_usenet(&mut self, owner: Owner, source: UsenetSource, bitrate: Option<u64>) -> Result<(), String> {
         self.close(&owner);
         let engine = self.usenet_engine(&source.servers)?;
         let route = self.way_out()?;
         self.streams.insert(
             owner.clone(),
             Open {
-                what: What::Usenet { release: None },
+                what: What::Usenet { release: None, stream: None },
                 route: None,
                 readable: true,
                 ready: false,
                 stats: false,
+                bitrate,
                 answer: None,
                 choose: None,
             },
@@ -444,6 +453,7 @@ impl Worker {
             if let Some(open) = self.streams.get_mut(&owner) {
                 open.what = What::Usenet {
                     release: Some((imported.release, imported.listing)),
+                    stream: None,
                 };
             }
             return self.serve_usenet(owner, file);
@@ -458,6 +468,7 @@ impl Worker {
         if let Some(open) = self.streams.get_mut(&owner) {
             open.what = What::Usenet {
                 release: Some((imported.release, imported.listing)),
+                stream: None,
             };
         }
         match owner.page() {
@@ -480,7 +491,7 @@ impl Worker {
             return;
         }
         let release = match self.streams.get(&owner).map(|o| &o.what) {
-            Some(What::Usenet { release: Some((release, listing)) }) => (release.clone(), listing.clone()),
+            Some(What::Usenet { release: Some((release, listing)), .. }) => (release.clone(), listing.clone()),
             _ => return,
         };
         let to = self.inputs.clone();
@@ -499,12 +510,15 @@ impl Worker {
             return self.fail(&owner, reason);
         }
         let (Some(server), Some(open)) = (self.server.as_ref(), self.streams.get_mut(&owner)) else { return };
-        let What::Usenet { release: Some((release, _)) } = &open.what else { return };
+        let What::Usenet { release: Some((release, _)), stream: served } = &mut open.what else { return };
         let mut stream = release.stream(file.name.clone(), file.layout, file.checks);
         if file.matroska {
             stream.fill_matroska();
         }
-        let route = server.publish(Arc::new(stream), &file.name);
+        stream.set_bitrate(open.bitrate);
+        let stream = Arc::new(stream);
+        *served = Some(stream.clone());
+        let route = server.publish(stream, &file.name);
         let url = route.url().to_string();
         open.route = Some(route);
         open.ready = true;
@@ -670,14 +684,18 @@ impl Worker {
 
     fn send_stats(&self) {
         for (owner, open) in self.streams.iter().filter(|(_, o)| o.stats) {
-            let Some((_, stream)) = open.torrent() else { continue };
-            let (Owner::Page(id), Ok(Some(stats))) = (owner, stream.stats()) else {
-                continue;
+            let Owner::Page(id) = owner else { continue };
+            let stats = match &open.what {
+                What::Torrent { stream: s, .. } => stream::Source::stats(&**s),
+                What::Usenet { stream: Some(s), .. } => stream::Source::stats(&**s),
+                What::Usenet { stream: None, .. } => Some(importing(open.bitrate)),
             };
-            (self.emit)(Message::StreamStats {
-                id: id.clone(),
-                stats,
-            });
+            if let Some(stats) = stats {
+                (self.emit)(Message::StreamStats {
+                    id: id.clone(),
+                    stats,
+                });
+            }
         }
     }
 
@@ -821,6 +839,21 @@ fn share(settings: &Settings) -> u64 {
     match settings.torrent && settings.usenet {
         true => settings.cache / 2,
         false => settings.cache,
+    }
+}
+
+/// A usenet stream before its file is served.
+fn importing(bitrate: Option<u64>) -> Stats {
+    Stats {
+        kind: "usenet",
+        state: State::Starting,
+        waiting: Some(Waiting::Details),
+        problem: None,
+        bitrate,
+        buffered: Default::default(),
+        rate: Default::default(),
+        sources: Default::default(),
+        detail: Default::default(),
     }
 }
 

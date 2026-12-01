@@ -6,6 +6,7 @@ mod import;
 mod reactor;
 mod releases;
 pub mod repair;
+mod stats;
 mod streams;
 
 pub use ::usenet;
@@ -13,6 +14,7 @@ pub use engine::{CensusOptions, Engine, Fetching, Options};
 pub use import::Imported;
 pub use reactor::Event;
 pub use releases::Added;
+pub use stats::{ReaderStatus, StreamStatus};
 pub use streams::{Opened, Reader, Stream, WINDOW};
 
 use std::fmt;

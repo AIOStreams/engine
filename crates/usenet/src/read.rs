@@ -322,6 +322,42 @@ impl Reader {
         self.in_flight.is_empty() || self.held >= (self.window * self.article).min(self.share / 2)
     }
 
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+
+    /// Bytes handed out since the last seek.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Articles on their way, and the most that may be.
+    pub fn in_flight(&self) -> (usize, u64) {
+        (self.in_flight.len(), self.window)
+    }
+
+    /// Bytes in hand in order from the position; a decrypted file's in its cipher bytes.
+    pub fn buffered(&self) -> u64 {
+        let mut runs = Vec::new();
+        posted_runs(&self.layout, self.pos, self.horizon(), &mut runs);
+        let mut total = 0;
+        for (file, start, len) in runs {
+            let posted = &self.store.files[file as usize];
+            let end = start + len;
+            let mut at = start;
+            while at < end {
+                let segment = posted.segment_at(at);
+                let held = posted.articles.contains_key(&segment) || posted.padded.contains_key(&segment);
+                let Some((_, to)) = posted.range_of(segment).filter(|&(from, to)| held && from <= at && at < to) else {
+                    return total;
+                };
+                total += to.min(end) - at;
+                at = to;
+            }
+        }
+        total
+    }
+
     /// An article no longer wanted after a seek.
     pub fn poll_cancel(&mut self) -> Option<Part> {
         self.cancelled.pop()

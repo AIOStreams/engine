@@ -101,6 +101,7 @@ impl Usenet {
                             "state": p.state,
                             "open": p.open,
                             "ready": p.ready,
+                            "working": p.working,
                             "allowed": p.allowed,
                             "busy": p.busy,
                             "queued": p.queued,

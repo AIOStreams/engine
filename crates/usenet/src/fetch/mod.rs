@@ -40,9 +40,10 @@ pub struct ProviderStatus {
     pub id: String,
     /// `online`, `connecting`, `offline` or `auth_failed`.
     pub state: &'static str,
-    /// Connections open or opening, and those signed in.
+    /// Connections open or opening, those signed in, and those with commands on them.
     pub open: usize,
     pub ready: usize,
+    pub working: usize,
     /// Connections it may have now; less than configured once the server said it was full.
     pub allowed: usize,
     /// Commands on its connections.
@@ -717,11 +718,9 @@ impl Session {
         self.providers
             .iter()
             .map(|p| {
-                let ready = p
-                    .conns
-                    .iter()
-                    .filter(|c| self.links.get(c).is_some_and(|l| l.state == State::Ready))
-                    .count();
+                let links = || p.conns.iter().filter_map(|c| self.links.get(c)).filter(|l| l.state == State::Ready);
+                let ready = links().count();
+                let working = links().filter(|l| !l.sent.is_empty()).count();
                 let state = match () {
                     _ if p.refused() => "auth_failed",
                     _ if ready > 0 => "online",
@@ -733,6 +732,7 @@ impl Session {
                     state,
                     open: p.conns.len(),
                     ready,
+                    working,
                     allowed: p.allowed,
                     busy: p.in_flight,
                     queued: p.queued(),

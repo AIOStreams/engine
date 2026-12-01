@@ -26,6 +26,7 @@ pub(super) struct Waiting {
     pub(super) offset: u64,
     pub(super) max: u64,
     pub(super) reply: SyncSender<Answer>,
+    pub(super) since: Time,
 }
 
 impl Reactor {
@@ -46,6 +47,9 @@ impl Reactor {
                 match open.reader.read(waiting.offset, waiting.max, release.keys()) {
                     Read::Pending => open.waiting = Some(waiting),
                     read => {
+                        if let (Read::Data(chunks), Some(flow)) = (&read, self.flows.get_mut(&open.target)) {
+                            flow.delivered += chunks.iter().map(|c| c.bytes().len() as u64).sum::<u64>();
+                        }
                         if waiting.offset == 0
                             && let Read::Data(chunks) = &read
                             && let Some(first) = chunks.first()
@@ -133,6 +137,39 @@ impl Reactor {
         let share = self.session.memory().budget() as u64 / (self.readers.len() as u64 + 1);
         for open in self.readers.values_mut() {
             open.reader.share(share);
+        }
+    }
+
+    /// The read-ahead is the reader's furthest past its last seek: the player's, not a
+    /// look at the file's index.
+    pub(super) fn stream_status(&self, target: u64, now: Time) -> StreamStatus {
+        let flow = self.flows.get(&target).copied().unwrap_or_default();
+        let damage = self.targets.get(&target);
+        let reader = self
+            .readers
+            .values()
+            .filter(|r| r.target == target && !r.background)
+            .max_by_key(|r| r.reader.consumed())
+            .map(|r| {
+                let (in_flight, window) = r.reader.in_flight();
+                ReaderStatus {
+                    position: r.reader.position(),
+                    buffered: r.reader.buffered(),
+                    in_flight,
+                    window,
+                    waiting: r.waiting.as_ref().map(|w| now.since(w.since)),
+                    ahead: r.reader.ahead(),
+                }
+            });
+        StreamStatus {
+            delivered: flow.delivered,
+            articles: flow.articles,
+            received: flow.received,
+            padded: damage.map_or(0, |d| d.padded().iter().map(|(from, to)| to - from).sum()),
+            failed: damage.and_then(Damage::failed),
+            reader,
+            providers: self.session.status(),
+            caching: self.session.caching(),
         }
     }
 
