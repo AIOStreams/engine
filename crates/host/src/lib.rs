@@ -21,6 +21,9 @@ use std::time::Duration;
 
 use worker::Input;
 
+/// The engine's release.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub struct Host {
     worker: Sender<Input>,
 }
