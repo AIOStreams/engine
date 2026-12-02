@@ -53,6 +53,8 @@ pub struct ProviderStatus {
     /// Bytes a second one transfer gets.
     pub rate: u64,
     pub last_dial_error: Option<String>,
+    pub dial_failed_ago: Option<Duration>,
+    pub signed_in_ago: Option<Duration>,
     pub counters: Counters,
 }
 
@@ -739,6 +741,8 @@ impl Session {
                     tripped: p.tripped(now),
                     rate: (p.measures().1 * 1000.0) as u64,
                     last_dial_error: p.last_dial_error.clone(),
+                    dial_failed_ago: p.last_dial_error.as_ref().map(|_| now.since(p.dial_failed_at)),
+                    signed_in_ago: p.signed_in_at.map(|at| now.since(at)),
                     counters: p.counters_at(now),
                 }
             })

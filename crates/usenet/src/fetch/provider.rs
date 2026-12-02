@@ -84,7 +84,7 @@ pub struct Provider {
     /// many don't trip the provider.
     slots: Vec<u32>,
     auth: Auth,
-    signed_in_before: bool,
+    pub signed_in_at: Option<Time>,
     /// Rested after failures in a row; the next transfer says it works again.
     rested: bool,
     dial_after: Time,
@@ -98,6 +98,7 @@ pub struct Provider {
     busy_since: Time,
     pub counters: Counters,
     pub last_dial_error: Option<String>,
+    pub dial_failed_at: Time,
 }
 
 impl Provider {
@@ -118,7 +119,7 @@ impl Provider {
             throttle_step_at: None,
             tripped_until: Time::ZERO,
             auth: Auth::Fine,
-            signed_in_before: false,
+            signed_in_at: None,
             rested: false,
             dial_after: Time::ZERO,
             service_ms: 0.0,
@@ -129,6 +130,7 @@ impl Provider {
             busy_since: Time::ZERO,
             counters: Counters::default(),
             last_dial_error: None,
+            dial_failed_at: Time::ZERO,
         }
     }
 
@@ -305,11 +307,11 @@ impl Provider {
         (self.allowed * self.depth()).saturating_sub(self.in_flight)
     }
 
-    pub fn signed_in(&mut self, slot: usize) {
+    pub fn signed_in(&mut self, slot: usize, now: Time) {
         if self.auth != Auth::Fine {
             log::info!("{}: signed in again", self.config.name);
         }
-        self.signed_in_before = true;
+        self.signed_in_at = Some(now);
         self.auth = Auth::Fine;
         self.slots[slot] = 0;
         self.last_dial_error = None;
@@ -317,9 +319,9 @@ impl Provider {
 
     /// Sign-in was refused: wrong credentials if it never worked, else a cool-down.
     pub fn sign_in_refused(&mut self, why: &str, now: Time) {
-        self.last_dial_error = Some(why.to_string());
+        self.dial_failed(why, now);
         self.auth = match self.auth {
-            _ if !self.signed_in_before => {
+            _ if self.signed_in_at.is_none() => {
                 if self.auth != Auth::Refused {
                     log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.name);
                 }
@@ -374,8 +376,9 @@ impl Provider {
         (0..self.slots.len()).find(|s| !taken.contains(s)).unwrap_or(0)
     }
 
-    pub fn dial_failed(&mut self, why: &str) {
+    pub fn dial_failed(&mut self, why: &str, now: Time) {
         self.last_dial_error = Some(why.to_string());
+        self.dial_failed_at = now;
     }
 
     pub fn transfer_ok(&mut self, slot: usize, bytes: u64, took: Duration) {

@@ -117,7 +117,7 @@ impl Session {
             Some(Ok(client)) => Some(client),
             Some(Err(why)) => {
                 let provider = &mut self.providers[p];
-                provider.dial_failed(&why);
+                provider.dial_failed(&why, now);
                 provider.failed(slot, &why, self.options.breaker_threshold, self.options.breaker_cooldown, now);
                 return;
             }
@@ -243,7 +243,7 @@ impl Session {
                     link.state = State::Ready;
                     link.last_work = self.now;
                     let slot = link.slot;
-                    self.providers[p].signed_in(slot);
+                    self.providers[p].signed_in(slot, self.now);
                     self.dirty[p] = true;
                 }
                 Wire::Refused(refusal) => {
@@ -265,7 +265,7 @@ impl Session {
         let open = self.providers[p].conns.len() - 1;
         let slot = self.links[&conn].slot;
         let why = refusal.to_string();
-        self.providers[p].dial_failed(&why);
+        self.providers[p].dial_failed(&why, now);
         match refusal {
             Refusal::Limit(_) => self.providers[p].limit_reached(open, now),
             Refusal::Credentials(_) => self.providers[p].sign_in_refused(&why, now),
@@ -427,7 +427,7 @@ impl Session {
             && !quiet
         {
             if link.state == State::Dialing {
-                provider.dial_failed(why);
+                provider.dial_failed(why, now);
             }
             let options = &self.options;
             if provider.failed(link.slot, why, options.breaker_threshold, options.breaker_cooldown, now) {

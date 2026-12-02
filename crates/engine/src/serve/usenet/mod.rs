@@ -108,6 +108,8 @@ impl Usenet {
                             "tripped": p.tripped,
                             "rate": p.rate,
                             "lastDialError": p.last_dial_error,
+                            "dialFailedMsAgo": p.dial_failed_ago.map(|d| d.as_millis() as u64),
+                            "signedInMsAgo": p.signed_in_ago.map(|d| d.as_millis() as u64),
                             "articles": c.articles,
                             "bytes": c.bytes,
                             "missing": c.missing,
