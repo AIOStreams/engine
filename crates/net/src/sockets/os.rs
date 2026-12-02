@@ -28,6 +28,14 @@ const SHORT_READ_DRAINS: bool = !cfg!(windows);
 const NET_CHECK: Duration = Duration::from_secs(2);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Without IPv6 here a name's IPv6 addresses fail at once, so they go when it has IPv4 ones.
+fn usable(addrs: Vec<SocketAddr>, ipv6: bool) -> Vec<SocketAddr> {
+    if ipv6 || !addrs.iter().any(SocketAddr::is_ipv4) {
+        return addrs;
+    }
+    addrs.into_iter().filter(SocketAddr::is_ipv4).collect()
+}
+
 struct Conn {
     id: u64,
     stream: TcpStream,
@@ -186,9 +194,9 @@ impl OsSockets {
         }
         if let Some(resolver) = &self.resolver {
             for (id, answer) in resolver.answers() {
-                match &answer {
-                    Ok(addrs) => h.resolved(id, found(addrs)),
-                    Err(e) => h.resolved(id, Err(e)),
+                match answer {
+                    Ok(addrs) => h.resolved(id, found(&usable(addrs, self.ipv6))),
+                    Err(e) => h.resolved(id, Err(&e)),
                 }
             }
         }
