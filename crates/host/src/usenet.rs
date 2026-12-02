@@ -113,6 +113,7 @@ fn provider(text: &str, place: usize) -> Result<ProviderConfig, String> {
     }
     Ok(ProviderConfig {
         id: format!("{host}:{port}"),
+        name: host.to_string(),
         host: host.to_string(),
         port,
         tls,

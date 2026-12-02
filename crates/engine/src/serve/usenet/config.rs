@@ -112,6 +112,7 @@ impl Config {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Provider {
     pub(super) id: String,
+    pub(super) name: Option<String>,
     pub(super) host: String,
     pub(super) port: u16,
     #[serde(default)]
@@ -134,6 +135,7 @@ impl Provider {
     pub(super) fn engine_config(&self, place: usize) -> ProviderConfig {
         ProviderConfig {
             id: self.id.clone(),
+            name: self.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| self.host.clone()),
             host: self.host.clone(),
             port: self.port,
             tls: self.tls,

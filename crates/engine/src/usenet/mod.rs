@@ -91,6 +91,7 @@ fn provider(prefix: &str, priority: i32) -> Result<ProviderConfig, Box<dyn Error
     };
     Ok(ProviderConfig {
         id: prefix.to_lowercase(),
+        name: host.clone(),
         port,
         host,
         tls,

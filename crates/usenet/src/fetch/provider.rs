@@ -21,6 +21,7 @@ const ADDRESS_TTL: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderConfig {
     pub id: String,
+    pub name: String,
     pub host: String,
     pub port: u16,
     pub tls: bool,
@@ -304,7 +305,7 @@ impl Provider {
 
     pub fn signed_in(&mut self) {
         if self.auth != Auth::Fine {
-            log::info!("{}: signed in again", self.config.id);
+            log::info!("{}: signed in again", self.config.name);
         }
         self.signed_in_before = true;
         self.auth = Auth::Fine;
@@ -318,7 +319,7 @@ impl Provider {
         self.auth = match self.auth {
             _ if !self.signed_in_before => {
                 if self.auth != Auth::Refused {
-                    log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.id);
+                    log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.name);
                 }
                 Auth::Refused
             }
@@ -327,7 +328,7 @@ impl Provider {
                 Auth::Cooling { until: now + wait, wait }
             }
             _ => {
-                log::warn!("{}: sign-in refused after working; retrying in a minute: {why}", self.config.id);
+                log::warn!("{}: sign-in refused after working; retrying in a minute: {why}", self.config.name);
                 Auth::Cooling { until: now + AUTH_RETRY, wait: AUTH_RETRY }
             }
         };
@@ -337,7 +338,7 @@ impl Provider {
     /// open, then raise it a step at a time.
     pub fn limit_reached(&mut self, open: usize, now: Time) {
         if !self.throttled() {
-            log::info!("{}: connection limit reached at {open}; holding there", self.config.id);
+            log::info!("{}: connection limit reached at {open}; holding there", self.config.name);
         }
         self.allowed = self.allowed.min(open.max(1));
         self.throttle_step_at.get_or_insert(now + THROTTLE_STEP);
@@ -359,7 +360,7 @@ impl Provider {
             return false;
         }
         if now >= self.tripped_until {
-            log::warn!("{}: {} failures in a row, resting {cooldown:?}: {why}", self.config.id, self.failures);
+            log::warn!("{}: {} failures in a row, resting {cooldown:?}: {why}", self.config.name, self.failures);
             self.rested = true;
         }
         self.tripped_until = now + cooldown;
@@ -373,7 +374,7 @@ impl Provider {
     pub fn transfer_ok(&mut self, bytes: u64, took: Duration) {
         if self.rested {
             self.rested = false;
-            log::info!("{}: working again", self.config.id);
+            log::info!("{}: working again", self.config.name);
         }
         self.failures = 0;
         let ms = took.as_secs_f64() * 1000.0;

@@ -589,7 +589,7 @@ impl Session {
             };
             let provider = &self.providers[p];
             if provider.auth_blocked(now) {
-                flight.unanswered(p, format!("{}: sign-in refused", provider.config.id));
+                flight.unanswered(p, format!("{}: sign-in refused", provider.config.name));
                 flight.next += 1;
                 flight.retried = false;
                 continue;

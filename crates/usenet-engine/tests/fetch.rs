@@ -67,6 +67,7 @@ fn serve(dir: &Path, flags: &[&str]) -> SocketAddr {
 fn provider(id: &str, addr: SocketAddr, connections: usize) -> ProviderConfig {
     ProviderConfig {
         id: id.into(),
+        name: id.into(),
         host: addr.ip().to_string(),
         port: addr.port(),
         tls: false,

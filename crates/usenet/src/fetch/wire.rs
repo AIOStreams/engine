@@ -157,7 +157,7 @@ impl Session {
             // The last addresses found most likely still work; they stay stale, so the
             // next dial looks again.
             Err(error) if !provider.addrs.is_empty() => {
-                log::debug!("{}: looking up {} failed, dialing its last addresses: {error}", provider.config.id, provider.config.host);
+                log::debug!("{}: looking up {} failed, dialing its last addresses: {error}", provider.config.name, provider.config.host);
                 provider.addrs.clone()
             }
             Err(error) => {
@@ -332,7 +332,7 @@ impl Session {
                 }
             }
             Reply::Article(Err(error)) => {
-                log::debug!("{}: article {tag} undecodable: {error}", self.providers[p].config.id);
+                log::debug!("{}: article {tag} undecodable: {error}", self.providers[p].config.name);
                 self.providers[p].counters.undecodable += 1;
                 if let Some(release) = release {
                     self.affinity.record(release, p, Outcome::Missed, now);
@@ -367,9 +367,9 @@ impl Session {
                             let options = &self.options;
                             self.providers[p].failed(&line, options.breaker_threshold, options.breaker_cooldown, now);
                         }
-                        format!("{}: {line}", self.providers[p].config.id)
+                        format!("{}: {line}", self.providers[p].config.name)
                     }
-                    _ => format!("{}: unexpected reply", self.providers[p].config.id),
+                    _ => format!("{}: unexpected reply", self.providers[p].config.name),
                 };
                 if let Some(f) = self.flights.get_mut(&flight_id) {
                     f.unanswered(p, why);
@@ -397,7 +397,7 @@ impl Session {
                 self.fail_over(flight_id, false);
             }
             Reply::Status(_, line) => {
-                let why = format!("{}: {line}", self.providers[p].config.id);
+                let why = format!("{}: {line}", self.providers[p].config.name);
                 if let Some(f) = self.flights.get_mut(&flight_id) {
                     f.unanswered(p, why);
                 }
@@ -451,7 +451,7 @@ impl Session {
                 continue;
             };
             if let Some(f) = self.flights.get_mut(&flight_id) {
-                f.unanswered(p, format!("{}: {why}", self.providers[p].config.id));
+                f.unanswered(p, format!("{}: {why}", self.providers[p].config.name));
             }
             self.fail_over(flight_id, again);
         }
@@ -522,9 +522,9 @@ impl Session {
             for flight in self.providers[p].waited_since(before) {
                 self.providers[p].unqueue(flight);
                 if let Some(f) = self.flights.get_mut(&flight) {
-                    let id = &self.providers[p].config.id;
+                    let name = &self.providers[p].config.name;
                     let why = self.providers[p].last_dial_error.clone().unwrap_or_else(|| "no connection".into());
-                    f.unanswered(p, format!("{id}: {why}"));
+                    f.unanswered(p, format!("{name}: {why}"));
                 }
                 self.fail_over(flight, false);
             }
@@ -541,7 +541,7 @@ impl Session {
         };
         let front = link.sent.front().copied();
         let p = link.provider;
-        log::debug!("{}: no reply in time; closing the connection", self.providers[p].config.id);
+        log::debug!("{}: no reply in time; closing the connection", self.providers[p].config.name);
         if let Some(Sent { flight: Some(flight), .. }) = front
             && let Some(f) = self.flights.get_mut(&flight)
         {
