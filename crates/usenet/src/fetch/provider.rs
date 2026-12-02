@@ -80,7 +80,9 @@ pub struct Provider {
     pub allowed: usize,
     throttle_step_at: Option<Time>,
     tripped_until: Time,
-    failures: u32,
+    /// Failures in a row of each connection slot, so a few failed dials in a burst of
+    /// many don't trip the provider.
+    slots: Vec<u32>,
     auth: Auth,
     signed_in_before: bool,
     /// Rested after failures in a row; the next transfer says it works again.
@@ -102,6 +104,7 @@ impl Provider {
     pub fn new(config: ProviderConfig, streaming_priority: f64) -> Provider {
         let allowed = config.connections.max(1);
         Provider {
+            slots: vec![0; allowed],
             config,
             conns: Vec::new(),
             addrs: Vec::new(),
@@ -114,7 +117,6 @@ impl Provider {
             allowed,
             throttle_step_at: None,
             tripped_until: Time::ZERO,
-            failures: 0,
             auth: Auth::Fine,
             signed_in_before: false,
             rested: false,
@@ -303,13 +305,13 @@ impl Provider {
         (self.allowed * self.depth()).saturating_sub(self.in_flight)
     }
 
-    pub fn signed_in(&mut self) {
+    pub fn signed_in(&mut self, slot: usize) {
         if self.auth != Auth::Fine {
             log::info!("{}: signed in again", self.config.name);
         }
         self.signed_in_before = true;
         self.auth = Auth::Fine;
-        self.failures = 0;
+        self.slots[slot] = 0;
         self.last_dial_error = None;
     }
 
@@ -345,38 +347,43 @@ impl Provider {
         self.dial_after = now + DIAL_BACKOFF;
     }
 
-    /// A dial or transfer failed for a reason other than the article; true when that
-    /// trips the provider.
-    pub fn failed(&mut self, why: &str, threshold: u32, cooldown: Duration, now: Time) -> bool {
+    /// A dial or transfer on connection `slot` failed for a reason other than the
+    /// article; true when that trips the provider.
+    pub fn failed(&mut self, slot: usize, why: &str, threshold: u32, cooldown: Duration, now: Time) -> bool {
         self.counters.errors += 1;
-        self.failures += 1;
+        self.slots[slot] += 1;
         self.dial_after = self.dial_after.max(now + DIAL_BACKOFF);
         // A sign-in retry that failed some other way waits longer too.
         if let Auth::Cooling { wait, .. } = self.auth {
             let wait = (wait * 5).min(AUTH_RETRY_CAP);
             self.auth = Auth::Cooling { until: now + wait, wait };
         }
-        if self.failures < threshold.max(1) {
+        let failures = self.slots[slot];
+        if failures < threshold.max(1) {
             return false;
         }
         if now >= self.tripped_until {
-            log::warn!("{}: {} failures in a row, resting {cooldown:?}: {why}", self.config.name, self.failures);
+            log::warn!("{}: a connection failed {failures} times in a row, resting {cooldown:?}: {why}", self.config.name);
             self.rested = true;
         }
         self.tripped_until = now + cooldown;
         true
     }
 
+    pub fn free_slot(&self, taken: &[usize]) -> usize {
+        (0..self.slots.len()).find(|s| !taken.contains(s)).unwrap_or(0)
+    }
+
     pub fn dial_failed(&mut self, why: &str) {
         self.last_dial_error = Some(why.to_string());
     }
 
-    pub fn transfer_ok(&mut self, bytes: u64, took: Duration) {
+    pub fn transfer_ok(&mut self, slot: usize, bytes: u64, took: Duration) {
         if self.rested {
             self.rested = false;
             log::info!("{}: working again", self.config.name);
         }
-        self.failures = 0;
+        self.slots[slot] = 0;
         let ms = took.as_secs_f64() * 1000.0;
         self.service_ms = if self.service_ms == 0.0 { ms } else { self.service_ms * 0.8 + ms * 0.2 };
         if bytes > 0 && ms > 0.0 {

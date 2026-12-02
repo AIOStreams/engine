@@ -108,6 +108,8 @@ impl Session {
 
     pub(super) fn dial(&mut self, p: usize) {
         let now = self.now;
+        let taken: Vec<usize> = self.providers[p].conns.iter().map(|c| self.links[c].slot).collect();
+        let slot = self.providers[p].free_slot(&taken);
         let config = &self.providers[p].config;
         let credentials = config.user.clone().map(|u| (u, config.pass.clone().unwrap_or_default()));
         let tls = match config.tls.then(|| tls_client(config)) {
@@ -116,12 +118,12 @@ impl Session {
             Some(Err(why)) => {
                 let provider = &mut self.providers[p];
                 provider.dial_failed(&why);
-                provider.failed(&why, self.options.breaker_threshold, self.options.breaker_cooldown, now);
+                provider.failed(slot, &why, self.options.breaker_threshold, self.options.breaker_cooldown, now);
                 return;
             }
         };
         let conn = self.id();
-        self.links.insert(conn, Link::new(p, Connection::new(tls, credentials), now));
+        self.links.insert(conn, Link::new(p, slot, Connection::new(tls, credentials), now));
         let provider = &mut self.providers[p];
         provider.conns.push(conn);
         if provider.addresses_fresh(now) {
@@ -240,7 +242,8 @@ impl Session {
                     let link = self.links.get_mut(&conn).expect("ready link");
                     link.state = State::Ready;
                     link.last_work = self.now;
-                    self.providers[p].signed_in();
+                    let slot = link.slot;
+                    self.providers[p].signed_in(slot);
                     self.dirty[p] = true;
                 }
                 Wire::Refused(refusal) => {
@@ -260,6 +263,7 @@ impl Session {
     pub(super) fn refused(&mut self, conn: u64, p: usize, refusal: Refusal) {
         let now = self.now;
         let open = self.providers[p].conns.len() - 1;
+        let slot = self.links[&conn].slot;
         let why = refusal.to_string();
         self.providers[p].dial_failed(&why);
         match refusal {
@@ -267,7 +271,7 @@ impl Session {
             Refusal::Credentials(_) => self.providers[p].sign_in_refused(&why, now),
             Refusal::Other(_) => {
                 let options = &self.options;
-                self.providers[p].failed(&why, options.breaker_threshold, options.breaker_cooldown, now);
+                self.providers[p].failed(slot, &why, options.breaker_threshold, options.breaker_cooldown, now);
             }
         }
         self.drop_link(conn, None, true);
@@ -285,6 +289,7 @@ impl Session {
     pub(super) fn on_reply(&mut self, conn: u64, p: usize, tag: u64, reply: Reply) {
         let now = self.now;
         let link = self.links.get_mut(&conn).expect("replying link");
+        let slot = link.slot;
         let Some(sent) = link.sent.pop_front() else {
             return;
         };
@@ -317,7 +322,7 @@ impl Session {
         match reply {
             Reply::Article(Ok(article)) => {
                 let provider = &mut self.providers[p];
-                provider.transfer_ok(article.size, took);
+                provider.transfer_ok(slot, article.size, took);
                 provider.counters.articles += 1;
                 provider.counters.bytes += article.size;
                 provider.counters.fetch_ms += took.as_millis() as u64;
@@ -365,7 +370,7 @@ impl Session {
                             self.providers[p].limit_reached(open, now);
                         } else {
                             let options = &self.options;
-                            self.providers[p].failed(&line, options.breaker_threshold, options.breaker_cooldown, now);
+                            self.providers[p].failed(slot, &line, options.breaker_threshold, options.breaker_cooldown, now);
                         }
                         format!("{}: {line}", self.providers[p].config.name)
                     }
@@ -425,7 +430,7 @@ impl Session {
                 provider.dial_failed(why);
             }
             let options = &self.options;
-            if provider.failed(why, options.breaker_threshold, options.breaker_cooldown, now) {
+            if provider.failed(link.slot, why, options.breaker_threshold, options.breaker_cooldown, now) {
                 // Tripped: queued work goes elsewhere.
                 for flight in self.providers[p].drain() {
                     if let Some(f) = self.flights.get_mut(&flight) {

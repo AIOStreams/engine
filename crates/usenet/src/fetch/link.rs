@@ -27,6 +27,7 @@ pub struct Sent {
 
 pub struct Link {
     pub provider: usize,
+    pub slot: usize,
     pub conn: Connection,
     pub state: State,
     pub opened: Time,
@@ -50,9 +51,10 @@ pub enum Expiry {
 }
 
 impl Link {
-    pub fn new(provider: usize, conn: Connection, now: Time) -> Link {
+    pub fn new(provider: usize, slot: usize, conn: Connection, now: Time) -> Link {
         Link {
             provider,
+            slot,
             conn,
             state: State::Dialing,
             opened: now,
