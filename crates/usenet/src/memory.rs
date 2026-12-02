@@ -157,6 +157,15 @@ impl Pool {
     }
 }
 
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        for region in std::mem::take(&mut state.spare).into_values().flatten() {
+            region.unmap();
+        }
+    }
+}
+
 fn round_up(len: usize) -> usize {
     len.max(1).div_ceil(GRAIN) * GRAIN
 }
