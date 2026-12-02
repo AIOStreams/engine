@@ -512,8 +512,8 @@ impl net::Handler for Core<'_> {
         self.session.connected(id, self.now);
     }
 
-    fn closed(&mut self, id: u64) {
-        self.session.closed(id, self.now);
+    fn closed(&mut self, id: u64, why: Option<&str>) {
+        self.session.closed(id, why, self.now);
     }
 
     fn incoming(&mut self, _: SocketAddr) -> Option<u64> {

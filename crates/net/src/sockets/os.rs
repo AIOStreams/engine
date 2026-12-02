@@ -196,7 +196,7 @@ impl OsSockets {
 
     pub fn connect(&mut self, id: u64, addr: SocketAddr, h: &mut impl Handler) {
         if self.udp.is_none() {
-            return h.closed(id);
+            return h.closed(id, Some("no network"));
         }
         let (to, socks) = match self.route.proxy() {
             Some((proxy, at)) => {
@@ -208,20 +208,20 @@ impl OsSockets {
         let mut stream = match self.route.opener().connect(to) {
             Ok(stream) => stream,
             Err(e) => {
+                let why = e.to_string();
                 if socks.is_some() {
                     self.route.proxy_failed(e);
                 }
-                return h.closed(id);
+                return h.closed(id, Some(&why));
             }
         };
         let token = Token(self.next_token);
         self.next_token += 1;
-        if self
+        if let Err(e) = self
             .registry
             .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
-            .is_err()
         {
-            return h.closed(id);
+            return h.closed(id, Some(&e.to_string()));
         }
         let _ = stream.set_nodelay(true);
         self.conns.insert(
@@ -339,7 +339,7 @@ impl OsSockets {
                 for (_, mut conn) in self.conns.drain() {
                     let _ = self.registry.deregister(&mut conn.stream);
                     self.tokens.remove(&conn.id);
-                    h.closed(conn.id);
+                    h.closed(conn.id, Some("the network is gone"));
                 }
             }
             _ => {}
@@ -405,12 +405,11 @@ impl OsSockets {
             };
             let token = Token(self.next_token);
             self.next_token += 1;
-            if self
+            if let Err(e) = self
                 .registry
                 .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
-                .is_err()
             {
-                h.closed(id);
+                h.closed(id, Some(&e.to_string()));
                 continue;
             }
             let _ = stream.set_nodelay(true);
@@ -427,9 +426,9 @@ impl OsSockets {
         }
     }
 
-    fn drop_conn(&mut self, id: u64, h: &mut impl Handler) {
+    fn drop_conn(&mut self, id: u64, why: Option<&str>, h: &mut impl Handler) {
         self.close(id);
-        h.closed(id);
+        h.closed(id, why);
     }
 
     fn on_socket(&mut self, token: Token, readable: bool, writable: bool, h: &mut impl Handler) {
@@ -439,10 +438,11 @@ impl OsSockets {
         if !c.connected {
             let id = c.id;
             if let Ok(Some(e)) | Err(e) = c.stream.take_error() {
+                let why = e.to_string();
                 if c.socks.is_some() {
                     self.route.proxy_failed(e);
                 }
-                return self.drop_conn(id, h);
+                return self.drop_conn(id, Some(&why), h);
             }
             match c.stream.peer_addr() {
                 Ok(_) => {
@@ -450,15 +450,15 @@ impl OsSockets {
                     match c.socks.as_mut() {
                         Some(handshake) => {
                             let greeting = handshake.take_output();
-                            if c.stream.write_all(&greeting).is_err() {
-                                return self.drop_conn(id, h);
+                            if let Err(e) = c.stream.write_all(&greeting) {
+                                return self.drop_conn(id, Some(&e.to_string()), h);
                             }
                         }
                         None => h.connected(id),
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotConnected => return,
-                Err(_) => return self.drop_conn(id, h),
+                Err(e) => return self.drop_conn(id, Some(&e.to_string()), h),
             }
         }
         if self.conns.get(&token).is_some_and(|c| c.socks.is_some()) {
@@ -486,15 +486,17 @@ impl OsSockets {
             let mut buf = [0u8; 512];
             let n = match c.stream.read(&mut buf) {
                 Ok(0) => {
-                    self.route.proxy_failed("the proxy closed the connection");
-                    return self.drop_conn(id, h);
+                    let why = "the proxy closed the connection";
+                    self.route.proxy_failed(why);
+                    return self.drop_conn(id, Some(why), h);
                 }
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
+                    let why = e.to_string();
                     self.route.proxy_failed(e);
-                    return self.drop_conn(id, h);
+                    return self.drop_conn(id, Some(&why), h);
                 }
             };
             let Some(handshake) = c.socks.as_mut() else {
@@ -503,8 +505,10 @@ impl OsSockets {
             match handshake.received(&buf[..n]) {
                 Ok(None) => {
                     let out = handshake.take_output();
-                    if !out.is_empty() && c.stream.write_all(&out).is_err() {
-                        return self.drop_conn(id, h);
+                    if !out.is_empty()
+                        && let Err(e) = c.stream.write_all(&out)
+                    {
+                        return self.drop_conn(id, Some(&e.to_string()), h);
                     }
                 }
                 Ok(Some(_)) => {
@@ -515,12 +519,13 @@ impl OsSockets {
                 }
                 Err(e) => {
                     log::debug!("the proxy did not connect {id}: {e}");
+                    let why = e.to_string();
                     if socks::proxy_at_fault(&e) {
                         self.route.proxy_failed(e);
                     } else {
                         self.route.proxy_answered();
                     }
-                    return self.drop_conn(id, h);
+                    return self.drop_conn(id, Some(&why), h);
                 }
             }
         }
@@ -533,19 +538,19 @@ impl OsSockets {
             };
             let id = c.id;
             let Some([first, then]) = h.recv_bufs(id).filter(|[first, _]| !first.is_empty()) else {
-                return self.drop_conn(id, h);
+                return self.drop_conn(id, None, h);
             };
             let room = first.len() + then.len();
             match c
                 .stream
                 .read_vectored(&mut [IoSliceMut::new(first), IoSliceMut::new(then)])
             {
-                Ok(0) => return self.drop_conn(id, h),
+                Ok(0) => return self.drop_conn(id, None, h),
                 Ok(n) if SHORT_READ_DRAINS && n < room => return h.received(id, n),
                 Ok(n) => h.received(id, n),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return self.drop_conn(id, h),
+                Err(e) => return self.drop_conn(id, Some(&e.to_string()), h),
             }
         }
         self.again.push(token);
@@ -565,11 +570,11 @@ impl OsSockets {
                 return;
             }
             match c.stream.write(buf) {
-                Ok(0) => return self.drop_conn(id, h),
+                Ok(0) => return self.drop_conn(id, None, h),
                 Ok(n) => h.sent(id, n),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return self.drop_conn(id, h),
+                Err(e) => return self.drop_conn(id, Some(&e.to_string()), h),
             }
         }
     }

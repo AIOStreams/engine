@@ -185,15 +185,17 @@ impl Session {
         self.after_io(conn);
     }
 
-    /// The connection closed, or never opened.
-    pub fn closed(&mut self, conn: u64, now: Time) {
+    /// The connection closed, or never opened; `error` when its socket failed.
+    pub fn closed(&mut self, conn: u64, error: Option<&str>, now: Time) {
         self.now = now;
-        let why = match self.links.get(&conn).map(|l| l.state) {
-            Some(State::Dialing) => "could not connect",
-            Some(State::Ready) => "connection closed",
-            None => return,
+        let why = match (self.links.get(&conn).map(|l| l.state), error) {
+            (Some(State::Dialing), Some(error)) => format!("could not connect: {error}"),
+            (Some(State::Dialing), None) => "the server closed the connection before sign-in".into(),
+            (Some(State::Ready), Some(error)) => format!("connection lost: {error}"),
+            (Some(State::Ready), None) => "connection closed".into(),
+            (None, _) => return,
         };
-        self.drop_link(conn, Some(why.into()), false);
+        self.drop_link(conn, Some(why), false);
     }
 
     pub fn receive_buf(&mut self, conn: u64) -> Option<&mut [u8]> {

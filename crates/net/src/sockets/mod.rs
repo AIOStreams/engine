@@ -28,8 +28,8 @@ pub trait Handler {
     fn send_buf(&mut self, id: u64) -> &[u8];
     fn sent(&mut self, id: u64, n: usize);
     fn connected(&mut self, id: u64);
-    /// It closed, or never connected; the id is not used again.
-    fn closed(&mut self, id: u64);
+    /// It closed, or never connected; `why` when it failed. The id is not used again.
+    fn closed(&mut self, id: u64, why: Option<&str>);
     /// Someone connected from `addr`: the id to know them by, or `None` to turn them away.
     fn incoming(&mut self, addr: SocketAddr) -> Option<u64>;
     fn datagram(&mut self, from: SocketAddr, data: &[u8]);

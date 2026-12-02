@@ -143,7 +143,7 @@ impl TunnelSockets {
             h.online(up);
             if !up {
                 for id in self.conns.keys().copied().collect::<Vec<_>>() {
-                    self.drop_conn(id, h);
+                    self.drop_conn(id, Some("the tunnel is down"), h);
                 }
             }
         }
@@ -180,14 +180,14 @@ impl TunnelSockets {
 
     pub fn connect(&mut self, id: u64, addr: SocketAddr, h: &mut impl Handler) {
         if self.online != Some(true) {
-            return h.closed(id);
+            return h.closed(id, Some("the tunnel is down"));
         }
         let mut shared = self.tunnel.lock();
         let handle = shared.tcp();
-        if shared.connect(handle, addr).is_err() {
+        if let Err(e) = shared.connect(handle, addr) {
             shared.sockets.remove(handle);
             drop(shared);
-            return h.closed(id);
+            return h.closed(id, Some(&e.to_string()));
         }
         let conn = Conn {
             handle,
@@ -233,7 +233,7 @@ impl TunnelSockets {
                 }
                 Err(_) => {
                     drop(shared);
-                    return self.drop_conn(id, h);
+                    return self.drop_conn(id, None, h);
                 }
             }
         }
@@ -306,7 +306,7 @@ impl TunnelSockets {
             }
             tcp::State::SynSent | tcp::State::SynReceived => false,
             _ => {
-                self.drop_conn(id, h);
+                self.drop_conn(id, Some("connection refused"), h);
                 false
             }
         }
@@ -344,7 +344,7 @@ impl TunnelSockets {
             self.tunnel.poke();
         }
         if ended {
-            self.drop_conn(id, h);
+            self.drop_conn(id, None, h);
         }
     }
 
@@ -425,9 +425,9 @@ impl TunnelSockets {
         }
     }
 
-    fn drop_conn(&mut self, id: u64, h: &mut impl Handler) {
+    fn drop_conn(&mut self, id: u64, why: Option<&str>, h: &mut impl Handler) {
         self.close(id);
-        h.closed(id);
+        h.closed(id, why);
     }
 
     fn open_udp(&mut self, port: u16, what: Woken) -> Option<SocketHandle> {

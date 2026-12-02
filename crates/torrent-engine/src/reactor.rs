@@ -455,7 +455,7 @@ impl net::Handler for Core<'_> {
         self.session.connected(ConnId(id), self.now);
     }
 
-    fn closed(&mut self, id: u64) {
+    fn closed(&mut self, id: u64, _: Option<&str>) {
         self.session.closed(ConnId(id), self.now);
     }
 
