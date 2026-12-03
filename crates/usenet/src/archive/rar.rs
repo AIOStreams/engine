@@ -472,7 +472,7 @@ fn rar5_header(b: &[u8], p: usize) -> Option<Header> {
             let mut e = body_end;
             while e < end {
                 let (len, r) = vint(b, e)?;
-                let record_end = r + len as usize;
+                let record_end = r.checked_add(len as usize)?;
                 let (kind, r) = vint(b, r)?;
                 if kind == 1 {
                     let (located, r) = vint(b, r)?;
@@ -547,7 +547,7 @@ fn rar5_file(b: &[u8], q: usize, body_end: usize, end: usize, flags: u64, data: 
         if len == 0 {
             break;
         }
-        let record_end = r + len as usize;
+        let record_end = r.checked_add(len as usize)?;
         let (kind, r) = vint(b, r)?;
         if kind == 1 {
             encrypted = true;

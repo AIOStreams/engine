@@ -60,28 +60,29 @@ fn matroska(head: &[u8]) -> Option<Vec<(u64, u64)>> {
 fn mp4(head: &[u8], size: u64) -> Option<Vec<(u64, u64)>> {
     let mut at = 0u64;
     let mut out = Vec::new();
-    while let Some(h) = head.get(at as usize..at as usize + 8) {
+    while let Some(h) = usize::try_from(at).ok().and_then(|i| head.get(i..)).filter(|h| h.len() >= 8) {
         let len = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
             0 => size.checked_sub(at)?,
-            1 => u64::from_be_bytes(head.get(at as usize + 8..at as usize + 16)?.try_into().ok()?),
+            1 => u64::from_be_bytes(h.get(8..16)?.try_into().ok()?),
             n => n as u64,
         };
         if len < 8 {
             return None;
         }
+        let end = at.checked_add(len)?;
         match &h[4..8] {
-            b"ftyp" => out.push((at, at + len)),
+            b"ftyp" => out.push((at, end)),
             b"moov" => {
-                out.push((at, at + len));
+                out.push((at, end));
                 return Some(out);
             }
             b"mdat" => {
-                out.push((at + len, size));
+                out.push((end, size));
                 return Some(out);
             }
             _ => {}
         }
-        at += len;
+        at = end;
     }
     None
 }
@@ -93,8 +94,8 @@ fn avi(head: &[u8]) -> Option<Vec<(u64, u64)>> {
         if &h[0..4] == b"LIST" && &h[8..12] == b"movi" {
             return Some(vec![(0, at as u64 + 12)]);
         }
-        let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
-        at += 8 + len + (len & 1);
+        let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
+        at = usize::try_from(at as u64 + 8 + len + (len & 1)).ok()?;
     }
     None
 }

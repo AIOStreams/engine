@@ -10,7 +10,7 @@ pub(super) enum Cluster {
 }
 
 /// Whether a Cluster starts at `pos`: its id, a sane known size, then a Timestamp, or
-/// a CRC-32 and then a Timestamp, as some muxers write.
+/// a 4-byte CRC-32 and then a Timestamp, as some muxers write.
 pub(super) fn cluster_at(buf: &[u8], pos: usize) -> Cluster {
     let (id, id_len) = match read_id(buf, pos) {
         Vint::Ok(id, len) => (id, len),
@@ -29,13 +29,13 @@ pub(super) fn cluster_at(buf: &[u8], pos: usize) -> Cluster {
     match read_id(buf, child) {
         Vint::Ok(TIMESTAMP, _) => Cluster::At,
         Vint::Ok(CRC32, len) => match read_size(buf, child + len) {
-            Vint::Ok((crc, _), crc_len) => match read_id(buf, child + len + crc_len + crc as usize) {
+            Vint::Ok((4, false), crc_len) => match read_id(buf, child + len + crc_len + 4) {
                 Vint::Ok(TIMESTAMP, _) => Cluster::At,
                 Vint::Short => Cluster::NeedMore,
                 _ => Cluster::Not,
             },
             Vint::Short => Cluster::NeedMore,
-            Vint::Bad => Cluster::Not,
+            Vint::Ok(..) | Vint::Bad => Cluster::Not,
         },
         Vint::Short => Cluster::NeedMore,
         _ => Cluster::Not,

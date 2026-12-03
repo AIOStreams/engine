@@ -14,6 +14,8 @@ const IFSC: &[u8] = b"PAR 2.0\0IFSC\0\0\0\0";
 const RECOVERY: &[u8] = b"PAR 2.0\0RecvSlic";
 /// PAR2 hashes this much of each file's start.
 pub const HASH_BLOCK: usize = 16 << 10;
+/// Slice sizes larger than this are taken for misreads.
+const MAX_SLICE: u64 = 1 << 32;
 
 /// Packets in a PAR2 file's bytes: kind, where the packet starts, and its body; tolerant of
 /// cut-short files and of bytes between packets. Bodies are checked when `checked`.
@@ -154,7 +156,7 @@ impl Set {
             }
         }
         let (slice, ids) = main?;
-        if slice == 0 || !slice.is_multiple_of(4) {
+        if slice == 0 || slice > MAX_SLICE || !slice.is_multiple_of(4) {
             return None;
         }
         let mut first = 0;
