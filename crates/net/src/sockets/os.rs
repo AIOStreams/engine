@@ -42,6 +42,8 @@ struct Conn {
     connected: bool,
     /// The handshake with the proxy, while the proxy is connecting it.
     socks: Option<Box<Handshake>>,
+    /// The peer closed its side, which isn't signalled again: reads go on past a short one.
+    peer_closed: bool,
 }
 
 /// The system's sockets, straight out, bound or through a proxy.
@@ -181,6 +183,11 @@ impl OsSockets {
             LOCAL => self.receive_local(h),
             Token(0) => {}
             token => {
+                if event.is_read_closed()
+                    && let Some(c) = self.conns.get_mut(&token)
+                {
+                    c.peer_closed = true;
+                }
                 let readable = event.is_readable() || event.is_read_closed() || event.is_error();
                 self.on_socket(token, readable, event.is_writable(), h);
             }
@@ -239,6 +246,7 @@ impl OsSockets {
                 stream,
                 connected: false,
                 socks,
+                peer_closed: false,
             },
         );
         self.tokens.insert(id, token);
@@ -428,6 +436,7 @@ impl OsSockets {
                     stream,
                     connected: true,
                     socks: None,
+                    peer_closed: false,
                 },
             );
             self.tokens.insert(id, token);
@@ -545,6 +554,7 @@ impl OsSockets {
                 return;
             };
             let id = c.id;
+            let drains = SHORT_READ_DRAINS && !c.peer_closed;
             let Some([first, then]) = h.recv_bufs(id).filter(|[first, _]| !first.is_empty()) else {
                 return self.drop_conn(id, None, h);
             };
@@ -554,7 +564,7 @@ impl OsSockets {
                 .read_vectored(&mut [IoSliceMut::new(first), IoSliceMut::new(then)])
             {
                 Ok(0) => return self.drop_conn(id, None, h),
-                Ok(n) if SHORT_READ_DRAINS && n < room => return h.received(id, n),
+                Ok(n) if drains && n < room => return h.received(id, n),
                 Ok(n) => h.received(id, n),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
