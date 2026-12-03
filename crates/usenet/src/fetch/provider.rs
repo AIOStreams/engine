@@ -81,7 +81,8 @@ pub struct Provider {
     throttle_step_at: Option<Time>,
     tripped_until: Time,
     /// Failures in a row of each connection slot, so a few failed dials in a burst of
-    /// many don't trip the provider.
+    /// many don't trip the provider. Only an answer ends a row: a provider can sign in
+    /// and still not deliver.
     slots: Vec<u32>,
     auth: Auth,
     pub signed_in_at: Option<Time>,
@@ -307,14 +308,17 @@ impl Provider {
         (self.allowed * self.depth()).saturating_sub(self.in_flight)
     }
 
-    pub fn signed_in(&mut self, slot: usize, now: Time) {
+    pub fn signed_in(&mut self, now: Time) {
         if self.auth != Auth::Fine {
             log::info!("{}: signed in again", self.config.name);
         }
         self.signed_in_at = Some(now);
         self.auth = Auth::Fine;
-        self.slots[slot] = 0;
         self.last_dial_error = None;
+    }
+
+    pub fn answered(&mut self, slot: usize) {
+        self.slots[slot] = 0;
     }
 
     /// Sign-in was refused: wrong credentials if it never worked, else a cool-down.
@@ -381,12 +385,11 @@ impl Provider {
         self.dial_failed_at = now;
     }
 
-    pub fn transfer_ok(&mut self, slot: usize, bytes: u64, took: Duration) {
+    pub fn transfer_ok(&mut self, bytes: u64, took: Duration) {
         if self.rested {
             self.rested = false;
             log::info!("{}: working again", self.config.name);
         }
-        self.slots[slot] = 0;
         let ms = took.as_secs_f64() * 1000.0;
         self.service_ms = if self.service_ms == 0.0 { ms } else { self.service_ms * 0.8 + ms * 0.2 };
         if bytes > 0 && ms > 0.0 {

@@ -225,7 +225,7 @@ Each article goes to its providers in order. Primaries go first, then backups, a
 Things that can't succeed stop early, and things that will recover aren't given up on:
 
 - An article every provider answered missing is remembered for a minute, so readers and the census don't ask again.
-- Five failures in a row rest a provider for 30 seconds, and its queued work goes elsewhere.
+- A connection that fails five times with no answer in between rests its provider for 30 seconds, and the provider's queued work goes elsewhere.
 - A sign-in refused with credentials that never worked stays refused until the settings change. One refused after working is retried after a minute, then five times longer each time, up to five minutes.
 - A server that says the account is full holds the connection count at what's open, then raises it one step every 5 seconds.
 - Work waiting 20 seconds for a provider with no usable connection moves on to the next.

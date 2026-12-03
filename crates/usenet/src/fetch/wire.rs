@@ -242,8 +242,7 @@ impl Session {
                     let link = self.links.get_mut(&conn).expect("ready link");
                     link.state = State::Ready;
                     link.last_work = self.now;
-                    let slot = link.slot;
-                    self.providers[p].signed_in(slot, self.now);
+                    self.providers[p].signed_in(self.now);
                     self.dirty[p] = true;
                 }
                 Wire::Refused(refusal) => {
@@ -300,6 +299,9 @@ impl Session {
             link.last_work = now;
         }
         let provider = &mut self.providers[p];
+        if !matches!(reply, Reply::Status(..)) {
+            provider.answered(slot);
+        }
         if sent.flight.is_some() {
             provider.finished(sent.idle, now);
         }
@@ -322,7 +324,7 @@ impl Session {
         match reply {
             Reply::Article(Ok(article)) => {
                 let provider = &mut self.providers[p];
-                provider.transfer_ok(slot, article.size, took);
+                provider.transfer_ok(article.size, took);
                 provider.counters.articles += 1;
                 provider.counters.bytes += article.size;
                 provider.counters.fetch_ms += took.as_millis() as u64;
