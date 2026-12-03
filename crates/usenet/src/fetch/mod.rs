@@ -126,7 +126,8 @@ pub enum Priority {
     High = 0,
     /// Imports and other work someone waits for.
     Low = 1,
-    /// Background checks: only on otherwise idle connections, never dialing for itself.
+    /// Background checks: in the room other work leaves, on at most three quarters of
+    /// the connections.
     Idle = 2,
 }
 

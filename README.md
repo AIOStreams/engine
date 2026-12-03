@@ -216,7 +216,7 @@ With a state folder, the engine keeps each torrent's metadata, the peers that se
 
 A single reactor thread drives every connection with nonblocking sockets and an unbuffered TLS client, so a connection costs a socket and its buffers rather than a thread. Each provider has its own connection count, priority, backup flag and pipeline depth (commands in flight per connection, replies matched in order). Connections open as work needs them, send a keepalive after 30 seconds idle and close after 60.
 
-Work is queued per provider by class: playback first, then imports and other work someone waits for, then background checks, which never dial for themselves and use at most three quarters of the connections. When playback and other work both wait, the other work still gets a share of turns, so it isn't starved.
+Work is queued per provider by class: playback first, then imports and other work someone waits for, then background checks, which use at most three quarters of the connections. When playback and other work both wait, the other work still gets a share of turns, so it isn't starved.
 
 Each article goes to its providers in order. Primaries go first, then backups, and within each, healthy providers before tripped ones, ranked by priority, how much of the content each has been missing, and measured speed. A provider that answers "no such article" for much of one release moves behind the others for that release only, and comes back once it serves nearly everything again. The thresholds differ on the way down and the way back up, so it doesn't flap as playback crosses runs of missing and present articles.
 
@@ -268,7 +268,7 @@ An import starts its census at once, 40 checks at a time. When the import ends, 
 
 ### Damage
 
-An article no provider can give is served as zeros if its file can take it: runs of at most 4 articles, at most 64 articles and 2% of the file in all, and nothing in the file's first 4 MiB, where a container keeps what a player needs to start. Past that, the file fails rather than plays broken. Articles that decode to all zeros are counted too, since runs of them are what a torrent's missing pieces look like when posted.
+An article no provider can give is served as zeros if its file can take it: runs of at most 4 articles, at most 64 articles, 48 MiB and 2% of the file in all, and nothing where its container keeps what a player needs to start: Matroska's headers up to its Tracks, MP4's `ftyp` and `moov` boxes, AVI's headers, and the first article of any other file. MPEG transport and program streams repeat theirs, so they have none. Past that, the file fails rather than plays broken. Articles that decode to all zeros are counted too, since runs of them are what a torrent's missing pieces look like when posted.
 
 Zeros make most Matroska demuxers stop, so for `.mkv` files the padded bytes are rewritten as they're served:
 

@@ -70,7 +70,6 @@ impl Reactor {
             }
             for part in open.reader.poll_fetch() {
                 let mut request = request(release, part);
-                // Not Idle, which never dials: the connections may have closed by then.
                 if open.background {
                     request.priority = Priority::Low;
                 }
