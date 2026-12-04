@@ -134,8 +134,15 @@ impl Reactor {
     /// articles at their positions and other work.
     pub(super) fn share(&mut self) {
         let share = self.session.memory().budget() as u64 / (self.readers.len() as u64 + 1);
-        for open in self.readers.values_mut() {
+        for (&id, open) in self.readers.iter_mut() {
             open.reader.share(share);
+            // Cancelled now, as a reader no one reads from may not be pumped again.
+            while let Some(part) = open.reader.poll_cancel() {
+                if let Some(fetch) = self.parts.remove(&(id, part)) {
+                    self.reads.remove(&fetch);
+                    self.session.cancel(fetch);
+                }
+            }
         }
     }
 

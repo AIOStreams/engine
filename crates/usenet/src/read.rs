@@ -182,7 +182,7 @@ pub struct Reader {
     /// Bytes handed out since the last seek.
     consumed: u64,
     share: u64,
-    /// Decoded bytes of the articles in hand.
+    /// Memory the articles in hand take, as the pool counts it.
     held: u64,
     in_flight: BTreeSet<Part>,
     cancelled: Vec<Part>,
@@ -242,9 +242,26 @@ impl Reader {
         self.end = end.min(self.size);
     }
 
-    /// Bounds the read-ahead to `bytes` of memory, its share among the open reads.
+    /// Bounds the read-ahead to `bytes` of memory, its share among the open reads. What
+    /// lies past it goes now, as a reader no one reads from would keep it.
     pub fn share(&mut self, bytes: u64) {
         self.share = bytes;
+        let mut used = 0;
+        for part in self.plan(self.horizon()) {
+            let posted = &mut self.store.files[part.file as usize];
+            let size = match posted.articles.get(&part.segment) {
+                Some(article) => article.data.capacity() as u64,
+                None if self.in_flight.contains(&part) => self.article,
+                None => continue,
+            };
+            if used < bytes {
+                used += size;
+            } else if let Some(article) = posted.articles.remove(&part.segment) {
+                self.held -= article.data.capacity() as u64;
+            } else if self.in_flight.remove(&part) {
+                self.cancelled.push(part);
+            }
+        }
     }
 
     /// Up to `max` bytes from `offset`, as far as they are in hand.
@@ -369,12 +386,12 @@ impl Reader {
         let (kind, error) = match result {
             Ok(article) => {
                 // Its range teaches the grid even when the article is no longer wanted.
-                let len = article.data.len() as u64;
+                let cost = article.data.capacity() as u64;
                 if let Some(old) = posted.articles.get(&part.segment) {
-                    self.held -= old.data.len() as u64;
+                    self.held -= old.data.capacity() as u64;
                 }
                 posted.learn(part.segment, article);
-                self.held += len;
+                self.held += cost;
                 self.received += 1;
                 return;
             }
@@ -465,7 +482,7 @@ impl Reader {
             posted.articles.retain(|&segment, a| {
                 let stay = keep.contains(&Part { file: file as u32, segment });
                 if !stay {
-                    dropped += a.data.len() as u64;
+                    dropped += a.data.capacity() as u64;
                 }
                 stay
             });
