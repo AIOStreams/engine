@@ -111,6 +111,9 @@ impl Engine {
             let (tag, result) = match rx.recv_timeout(STALL) {
                 Ok(got) => got,
                 Err(e) => {
+                    for (ticket, ..) in tags.values() {
+                        self.cancel(*ticket);
+                    }
                     if let Some(id) = census {
                         self.cancel_census(id);
                     }
