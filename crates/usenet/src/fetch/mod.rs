@@ -70,6 +70,9 @@ pub struct Caching {
 
 /// Memory set aside for an article whose NZB entry declares no size.
 const UNDECLARED: usize = 1 << 20;
+/// The most set aside for one article, whatever its NZB entry declares, so it fits the
+/// budget's free share.
+const MOST_RESERVED: usize = 8 << 20;
 /// The message-id a keepalive asks about; any answer shows the connection works.
 const KEEPALIVE_ID: &str = "keepalive@engine.invalid";
 /// Bytes of articles no reader holds that stay in memory, for a reader going back a little;
@@ -757,6 +760,14 @@ impl Session {
     /// Drops the articles in memory no reader holds.
     pub fn drop_cached(&mut self) {
         self.ram.clear();
+    }
+}
+
+/// Memory a fetch sets aside for a whole article its NZB entry declares `bytes` of.
+fn reserved(bytes: u32) -> usize {
+    match bytes as usize {
+        0 => UNDECLARED,
+        n => n.min(MOST_RESERVED),
     }
 }
 

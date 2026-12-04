@@ -61,11 +61,7 @@ impl Session {
         if self.downloads >= self.max_downloads {
             return false;
         }
-        let size = match flight.keep.bytes() {
-            Some(kept) => kept,
-            None if flight.bytes > 0 => flight.bytes as usize,
-            None => UNDECLARED,
-        };
+        let size = flight.keep.bytes().unwrap_or_else(|| reserved(flight.bytes));
         let out = loop {
             if let Some(out) = self.memory.try_take(size) {
                 break out;

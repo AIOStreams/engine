@@ -202,6 +202,8 @@ pub struct Reader {
     share: u64,
     /// Memory the articles in hand take, as the pool counts it.
     held: u64,
+    /// Articles the last answer handed out, which its writer holds until it asks again.
+    lent: Vec<Part>,
     in_flight: BTreeSet<Part>,
     cancelled: Vec<Part>,
     checks: Vec<Check>,
@@ -247,6 +249,7 @@ impl Reader {
             consumed: 0,
             share: u64::MAX,
             held: 0,
+            lent: Vec::new(),
             in_flight: BTreeSet::new(),
             cancelled: Vec::new(),
             lost: Vec::new(),
@@ -261,29 +264,29 @@ impl Reader {
     }
 
     /// Bounds the read-ahead to `bytes` of memory, its share among the open reads. What
-    /// lies past it goes now, as a reader no one reads from would keep it.
+    /// lies past it goes now, farthest first, as a reader no one reads from would keep
+    /// it; the nearest article and those lent stay whatever the share.
     pub fn share(&mut self, bytes: u64) {
         self.share = bytes;
-        let mut used = 0;
-        for part in self.plan(self.horizon()) {
-            let posted = &mut self.store.files[part.file as usize];
-            let size = match posted.articles.get(&part.segment) {
-                Some(article) => article.data.capacity() as u64,
-                None if self.in_flight.contains(&part) => self.article,
-                None => continue,
-            };
-            if used < bytes {
-                used += size;
-            } else if let Some(article) = posted.articles.remove(&part.segment) {
-                self.held -= article.data.capacity() as u64;
+        let mut used = self.held + self.in_flight.len() as u64 * self.article;
+        for part in self.plan(self.horizon()).into_iter().skip(1).rev().filter(|p| !self.lent.contains(p)) {
+            if used <= bytes {
+                break;
+            }
+            if let Some(article) = self.store.files[part.file as usize].articles.remove(&part.segment) {
+                let size = article.data.capacity() as u64;
+                self.held -= size;
+                used -= size;
             } else if self.in_flight.remove(&part) {
                 self.cancelled.push(part);
+                used -= self.article;
             }
         }
     }
 
     /// Up to `max` bytes from `offset`, as far as they are in hand.
     pub fn read(&mut self, offset: u64, max: u64, keys: &Keys) -> Read {
+        self.lent.clear();
         if offset != self.pos {
             self.seek(offset);
         }
@@ -311,6 +314,7 @@ impl Reader {
         match self.store.view(&self.layout, self.pos, max.min(limit - self.pos), keys) {
             Ok(chunks) => {
                 let n: u64 = chunks.iter().map(|c| c.bytes().len() as u64).sum();
+                self.lent = self.plan(n);
                 self.pos += n;
                 self.consumed += n;
                 Read::Data(chunks)
@@ -330,18 +334,18 @@ impl Reader {
         self.keep(&plan);
         let budget = (2 * self.window * self.article).min((FLOOR * self.article).max(RAMP * self.consumed)).min(self.share);
         let mut used = self.held + self.in_flight.len() as u64 * self.article;
+        let needed = self.needed();
         let mut out = Vec::new();
-        let mut head = true;
         for part in plan {
             let posted = &self.store.files[part.file as usize];
-            if posted.articles.contains_key(&part.segment) {
+            if posted.articles.contains_key(&part.segment)
+                || self.in_flight.contains(&part)
+                || posted.failed.contains_key(&part.segment)
+                || posted.padded.contains_key(&part.segment)
+            {
                 continue;
             }
-            let first = std::mem::replace(&mut head, false);
-            if self.in_flight.contains(&part) || posted.failed.contains_key(&part.segment) || posted.padded.contains_key(&part.segment) {
-                continue;
-            }
-            if !first && (self.in_flight.len() as u64 >= self.window || used >= budget) {
+            if Some(part) != needed && (self.in_flight.len() as u64 >= self.window || used >= budget) {
                 break;
             }
             self.in_flight.insert(part);
@@ -492,9 +496,9 @@ impl Reader {
         (2 * self.window + 1) * self.article
     }
 
-    /// Drops the articles in hand that `plan` doesn't cover.
+    /// Drops the articles in hand that neither `plan` covers nor the last answer lent.
     fn keep(&mut self, plan: &[Part]) {
-        let keep: IdSet<&Part> = plan.iter().collect();
+        let keep: IdSet<&Part> = plan.iter().chain(&self.lent).collect();
         let mut dropped = 0;
         for (file, posted) in self.store.files.iter_mut().enumerate() {
             posted.articles.retain(|&segment, a| {
