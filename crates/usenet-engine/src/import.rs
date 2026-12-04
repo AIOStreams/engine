@@ -70,6 +70,7 @@ impl Engine {
                 let request = Request {
                     id: segment.id.to_string(),
                     part: segment.number,
+                    begin: None,
                     bytes: segment.bytes,
                     priority: Priority::Low,
                     release: Some(release),

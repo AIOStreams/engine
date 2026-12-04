@@ -79,7 +79,10 @@ impl Session {
             id: flight.id.clone(),
             out,
             keep: flight.keep,
-            expected: Expected { part: flight.part },
+            expected: Expected {
+                part: flight.part,
+                begin: flight.begin,
+            },
         };
         let idle = class == Priority::Idle;
         let link = self.links.get_mut(&conn).expect("ready link");

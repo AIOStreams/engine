@@ -87,6 +87,7 @@ fn read_all(engine: &Engine, nzb: &Nzb) -> Result<Vec<u8>, Error> {
     let request = |i: usize| Request {
         id: segments[i].id.to_string(),
         part: segments[i].number,
+        begin: None,
         bytes: segments[i].bytes,
         priority: Priority::High,
         release: Some(nzb.hash),
@@ -208,6 +209,7 @@ fn missing_is_definitive_only_when_every_provider_said_so() {
     let request = Request {
         id: nzb.segments.get(0).id.to_string(),
         part: 1,
+        begin: None,
         bytes: nzb.segments.get(0).bytes,
         priority: Priority::High,
         release: None,

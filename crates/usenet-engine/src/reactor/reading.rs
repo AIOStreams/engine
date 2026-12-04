@@ -69,7 +69,7 @@ impl Reactor {
                 }
             }
             for part in open.reader.poll_fetch() {
-                let mut request = request(release, part);
+                let mut request = release.request(part);
                 if open.background {
                     request.priority = Priority::Low;
                 }
@@ -104,7 +104,7 @@ impl Reactor {
     /// yEnc header states it, then the last, which ends there.
     pub(super) fn size_from(&mut self, release: u64, part: Part, reply: SyncSender<Sized>, now: Time) {
         let Some(r) = self.releases.get(&release) else { return };
-        let fetch = self.session.fetch(request(r, part), now);
+        let fetch = self.session.fetch(r.request(part), now);
         self.sizings.insert(fetch, Sizing { release, part, reply });
     }
 
@@ -211,18 +211,4 @@ pub(super) fn judge(damage: &mut Damage, reader: &mut Reader, release: &mut Rele
         failed: decided.err(),
     });
     decided.is_ok()
-}
-
-pub(super) fn request(release: &Release, part: Part) -> Request {
-    let file = &release.nzb.files[part.file as usize];
-    let segment = release.nzb.segments.get(file.segments.start + part.segment as usize);
-    Request {
-        id: segment.id.to_string(),
-        part: segment.number,
-        bytes: segment.bytes,
-        priority: Priority::High,
-        release: Some(release.nzb.hash),
-        keep: Keep::All,
-        cache: true,
-    }
 }

@@ -69,6 +69,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let request = |i: usize| Request {
         id: segments[i].id.to_string(),
         part: segments[i].number,
+        begin: None,
         bytes: segments[i].bytes,
         priority: Priority::High,
         release: Some(nzb.hash),

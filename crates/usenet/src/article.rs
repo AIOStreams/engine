@@ -48,6 +48,8 @@ pub struct Expected {
     /// The segment number. A reused message-id can serve another post's article, whose
     /// `part=` gives it away.
     pub part: u32,
+    /// Where its bytes start in the posted file, when known.
+    pub begin: Option<u64>,
 }
 
 /// A decoded article that passed its checks.
@@ -135,6 +137,8 @@ pub enum DecodeError {
     NoStart,
     NoEnd,
     WrongPart { found: u32, expected: u32 },
+    /// Bytes from elsewhere in the file.
+    WrongBegin { found: u64, expected: u64 },
     SizeMismatch { claimed: u64, decoded: u64 },
     CrcMismatch { claimed: u32, computed: u32 },
     /// A `=y` line other than `=yend` inside the data.
@@ -148,6 +152,9 @@ impl fmt::Display for DecodeError {
             DecodeError::NoEnd => f.write_str("no_end_found"),
             DecodeError::WrongPart { found, expected } => {
                 write!(f, "wrong_part (=ybegin part={found}, NZB segment {expected})")
+            }
+            DecodeError::WrongBegin { found, expected } => {
+                write!(f, "wrong_begin (=ypart begin={}, expected {})", found + 1, expected + 1)
             }
             DecodeError::SizeMismatch { claimed, decoded } => {
                 write!(f, "size_mismatch (claimed {claimed}, decoded {decoded})")
@@ -360,6 +367,11 @@ impl Body {
                 expected: expected.part,
             });
         }
+        if let (Some(expected), Some((found, _))) = (expected.begin, self.range)
+            && found != expected
+        {
+            return Err(DecodeError::WrongBegin { found, expected });
+        }
         if let Some((from, to)) = self.range
             && to.saturating_sub(from) != self.size
         {
@@ -464,7 +476,7 @@ mod tests {
             }
         }
         assert_eq!(used, wire.len(), "framing: every byte up to the `.` line read");
-        body.finish(Expected { part: expected })
+        body.finish(Expected { part: expected, begin: None })
     }
 
     #[test]

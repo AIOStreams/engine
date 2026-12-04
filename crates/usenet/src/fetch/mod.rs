@@ -135,6 +135,7 @@ pub enum Priority {
 pub struct Request {
     pub id: String,
     pub part: u32,
+    pub begin: Option<u64>,
     /// The NZB's declared size, which sizes the memory set aside.
     pub bytes: u32,
     pub priority: Priority,
@@ -240,6 +241,7 @@ enum Place {
 struct Flight {
     id: String,
     part: u32,
+    begin: Option<u64>,
     bytes: u32,
     keep: Keep,
     priority: Priority,
@@ -395,6 +397,7 @@ impl Session {
             Flight {
                 id: request.id.clone(),
                 part: request.part,
+                begin: request.begin,
                 bytes: request.bytes,
                 // An article on disk is read whole.
                 keep: if stored.is_some() { Keep::All } else { request.keep },
@@ -445,6 +448,7 @@ impl Session {
             Flight {
                 id,
                 part,
+                begin: None,
                 bytes: 0,
                 keep: Keep::head(1),
                 priority,

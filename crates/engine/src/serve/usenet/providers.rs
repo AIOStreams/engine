@@ -78,6 +78,7 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
         let request = Fetch {
             id: work[i].id.to_string(),
             part: work[i].number,
+            begin: None,
             bytes: work[i].bytes,
             priority: Priority::High,
             release: Some(nzb.hash),

@@ -6,8 +6,8 @@
 use crate::archive::crypto::Keys;
 use crate::archive::rar::{self, Walk};
 use crate::archive::{Crypt, Stop};
-use crate::article::Article;
-use crate::fetch::FetchError;
+use crate::article::{Article, Keep};
+use crate::fetch::{FetchError, Priority, Request};
 use crate::layout::Layout;
 use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
@@ -90,6 +90,24 @@ impl Release {
 
     pub fn segments(&self, file: u32) -> u32 {
         self.files[file as usize].segments
+    }
+
+    /// The fetch of article `part` whole, for a read of its file.
+    pub fn request(&self, part: Part) -> Request {
+        let file = &self.nzb.files[part.file as usize];
+        let segment = self.nzb.segments.get(file.segments.start + part.segment as usize);
+        // From the segment number rather than its place, as NZBs may list a part twice.
+        let begin = self.files[part.file as usize].part.zip(segment.number.checked_sub(1)).map(|(len, n)| u64::from(n) * len);
+        Request {
+            id: segment.id.to_string(),
+            part: segment.number,
+            begin,
+            bytes: segment.bytes,
+            priority: Priority::High,
+            release: Some(self.nzb.hash),
+            keep: Keep::All,
+            cache: true,
+        }
     }
 
     /// The article holding a file's first byte, which a player asks for first.

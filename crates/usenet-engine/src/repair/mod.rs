@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use usenet::article::{Article, Keep};
+use usenet::article::Article;
 use usenet::fetch::{DiskKey, Priority, Request};
 use usenet::holes::{Run, Runs};
 use usenet::import::Listing;
@@ -169,8 +169,12 @@ impl Iterator for Articles<'_> {
         while self.pending.len() < WINDOW
             && let Some(segment) = self.segments.next()
         {
-            let part = Part { file: self.file, segment };
-            self.pending.push_back((segment, self.job.engine.fetch(request(self.job.release, part))));
+            let request = Request {
+                priority: Priority::Low,
+                cache: false,
+                ..self.job.release.request(Part { file: self.file, segment })
+            };
+            self.pending.push_back((segment, self.job.engine.fetch(request)));
         }
         let (segment, mut fetching) = self.pending.pop_front()?;
         if self.job.stop.load(Ordering::Relaxed) {
@@ -472,20 +476,6 @@ fn longest_article(release: &Release, covered: &[Covered]) -> Option<u64> {
         }
     }
     Some(longest)
-}
-
-fn request(release: &Release, part: Part) -> Request {
-    let nzb = &release.nzb;
-    let segment = nzb.segments.get(nzb.files[part.file as usize].segments.start + part.segment as usize);
-    Request {
-        id: segment.id.to_string(),
-        part: segment.number,
-        bytes: segment.bytes,
-        priority: Priority::Low,
-        release: Some(nzb.hash),
-        keep: Keep::All,
-        cache: false,
-    }
 }
 
 /// `volNN+MM`: the blocks a recovery volume's name says it holds.

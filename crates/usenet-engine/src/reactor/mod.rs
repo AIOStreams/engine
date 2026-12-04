@@ -8,7 +8,7 @@ use crate::disk::{Disk, Loaded};
 use crate::repair::blocks_of;
 use crate::stats::{ReaderStatus, StreamStatus};
 use audit::Auditing;
-use reading::{Open, Sizing, Waiting, request};
+use reading::{Open, Sizing, Waiting};
 use mio::{Events, Poll, Token};
 use net::Sockets;
 use usenet::ids::IdMap;
@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 use usenet::Time;
 use usenet::archive::Stop;
-use usenet::article::{Article, Keep};
+use usenet::article::Article;
 use usenet::census::{self, Census, Judgement, Snapshot, Trust};
 use usenet::fetch::{self, Action, Ask, FetchError, FetchId, Priority, Probed, Request, Session, Stored};
 use usenet::filetype::{self, Category};
@@ -353,7 +353,7 @@ impl Reactor {
                     {
                         let request = Request {
                             priority: Priority::Low,
-                            ..request(r, part)
+                            ..r.request(part)
                         };
                         self.session.fetch(request, now);
                     }
