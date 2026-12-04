@@ -10,6 +10,7 @@ use crate::read::Chunk;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 /// The most a view of a slice or a decrypted file assembles at once.
@@ -32,6 +33,26 @@ pub(crate) struct Posted {
     pub yenc_name: Option<String>,
     /// Lost articles served as zeros, with the bytes each covers.
     pub padded: BTreeMap<u32, (u64, u64)>,
+    /// By where they start.
+    pub gaps: BTreeMap<u64, Gap>,
+}
+
+/// Bytes between two articles that don't meet, which no article holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gap {
+    pub to: u64,
+    pub padded: bool,
+}
+
+/// What a byte of a posted file is, as far as is known.
+pub(crate) enum Byte<'a> {
+    /// In an article in hand, which holds the bytes from `from` to `to`.
+    Held { article: &'a Arc<Article>, from: u64, to: u64 },
+    /// Padded with zeros up to `to`.
+    Zeros(u64),
+    Lost,
+    /// Not in hand yet.
+    Wanted,
 }
 
 /// What padded bytes are served from.
@@ -181,6 +202,57 @@ impl Posted {
         s
     }
 
+    pub fn byte(&self, at: u64) -> Byte<'_> {
+        let segment = self.segment_at(at);
+        if let Some(&(from, to)) = self.padded.get(&segment)
+            && at >= from
+            && at < to
+        {
+            return Byte::Zeros(to);
+        }
+        if let Some(article) = self.articles.get(&segment) {
+            let from = article.range.map_or(0, |r| r.0) + article.skip;
+            let to = from + article.data.len() as u64;
+            if at >= from && at < to {
+                return Byte::Held { article, from, to };
+            }
+        }
+        if let Some((_, gap)) = self.gaps.range(..=at).next_back().filter(|(_, g)| at < g.to) {
+            return if gap.padded { Byte::Zeros(gap.to) } else { Byte::Lost };
+        }
+        match self.failed.contains_key(&segment) {
+            true => Byte::Lost,
+            false => Byte::Wanted,
+        }
+    }
+
+    /// Records the gaps between article `segment` and those beside it in hand; the new
+    /// ones, each with the segment that follows it.
+    pub fn find_gaps(&mut self, segment: u32) -> Vec<(u32, u64, u64)> {
+        let range = |s: u32| self.articles.get(&s).and_then(|a| a.range);
+        let mut found = Vec::new();
+        if let Some((from, to)) = range(segment) {
+            if let Some((_, end)) = segment.checked_sub(1).and_then(range)
+                && end < from
+            {
+                found.push((segment, end, from));
+            }
+            if let Some((start, _)) = range(segment + 1)
+                && to < start
+            {
+                found.push((segment + 1, to, start));
+            }
+        }
+        found.retain(|&(_, from, to)| match self.gaps.entry(from) {
+            Entry::Vacant(gap) => {
+                gap.insert(Gap { to, padded: false });
+                true
+            }
+            Entry::Occupied(_) => false,
+        });
+        found
+    }
+
     fn read(&self, file: u32, start: u64, len: u64) -> Result<Cow<'_, [u8]>, Stop> {
         let end = match self.size() {
             Some(size) => start.saturating_add(len).min(size),
@@ -192,38 +264,28 @@ impl Posted {
         let mut parts: Vec<&[u8]> = Vec::new();
         let mut at = start;
         while at < end {
-            let segment = self.segment_at(at);
             let need = Need {
                 file,
                 start: at,
                 len: end - at,
             };
-            if let Some(&(from, to)) = self.padded.get(&segment)
-                && at >= from
-                && at < to
-            {
-                let to = end.min(to);
-                while at < to {
-                    let n = (to - at).min(ZEROS.len() as u64);
-                    parts.push(&ZEROS[..n as usize]);
-                    at += n;
+            match self.byte(at) {
+                Byte::Held { article, from, to } => {
+                    let to = end.min(to);
+                    parts.push(&article.data[(at - from) as usize..(to - from) as usize]);
+                    at = to;
                 }
-                continue;
+                Byte::Zeros(to) => {
+                    let to = end.min(to);
+                    while at < to {
+                        let n = (to - at).min(ZEROS.len() as u64);
+                        parts.push(&ZEROS[..n as usize]);
+                        at += n;
+                    }
+                }
+                Byte::Lost => return Err(Stop::Missing(need)),
+                Byte::Wanted => return Err(Stop::Need(need)),
             }
-            let Some(a) = self.articles.get(&segment) else {
-                return Err(match self.failed.get(&segment) {
-                    Some(_) => Stop::Missing(need),
-                    None => Stop::Need(need),
-                });
-            };
-            let from = a.range.map_or(0, |r| r.0) + a.skip;
-            let held = from + a.data.len() as u64;
-            if at < from || at >= held {
-                return Err(Stop::Need(need));
-            }
-            let to = end.min(held);
-            parts.push(&a.data[(at - from) as usize..(to - from) as usize]);
-            at = to;
         }
         Ok(match parts.as_slice() {
             [one] => Cow::Borrowed(one),
@@ -309,30 +371,24 @@ impl Store {
                 let mut q = p.offset + (at - base);
                 let q_end = p.offset + (end.min(p_end) - base);
                 while q < q_end {
-                    let segment = posted.segment_at(q);
-                    if let Some(&(from, to)) = posted.padded.get(&segment)
-                        && q >= from
-                        && q < to
-                    {
-                        let to = q_end.min(to);
-                        while q < to {
-                            let n = (to - q).min(ZEROS.len() as u64);
-                            out.push(Chunk::Zeros(n as usize));
-                            at += n;
-                            q += n;
+                    match posted.byte(q) {
+                        Byte::Held { article, from, to } => {
+                            let to = q_end.min(to);
+                            out.push(Chunk::Article(article.clone(), (q - from) as usize..(to - from) as usize));
+                            at += to - q;
+                            q = to;
                         }
-                        continue;
+                        Byte::Zeros(to) => {
+                            let to = q_end.min(to);
+                            while q < to {
+                                let n = (to - q).min(ZEROS.len() as u64);
+                                out.push(Chunk::Zeros(n as usize));
+                                at += n;
+                                q += n;
+                            }
+                        }
+                        Byte::Lost | Byte::Wanted => break 'pieces,
                     }
-                    let Some(a) = posted.articles.get(&segment) else { break 'pieces };
-                    let from = a.range.map_or(0, |r| r.0) + a.skip;
-                    let held = from + a.data.len() as u64;
-                    if q < from || q >= held {
-                        break 'pieces;
-                    }
-                    let to = q_end.min(held);
-                    out.push(Chunk::Article(a.clone(), (q - from) as usize..(to - from) as usize));
-                    at += to - q;
-                    q = to;
                 }
             }
             base = p_end;

@@ -11,7 +11,7 @@ use crate::fetch::{FetchError, Priority, Request};
 use crate::layout::Layout;
 use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
-use crate::store::{Grid, Posted, Store, View, ZEROS};
+use crate::store::{Byte, Grid, Posted, Store, View, ZEROS};
 use serde::{Deserialize, Serialize};
 use crate::ids::{IdMap, IdSet};
 use std::collections::BTreeSet;
@@ -385,9 +385,7 @@ impl Reader {
             let end = start + len;
             let mut at = start;
             while at < end {
-                let segment = posted.segment_at(at);
-                let held = posted.articles.contains_key(&segment) || posted.padded.contains_key(&segment);
-                let Some((_, to)) = posted.range_of(segment).filter(|&(from, to)| held && from <= at && at < to) else {
+                let (Byte::Held { to, .. } | Byte::Zeros(to)) = posted.byte(at) else {
                     return total;
                 };
                 total += to.min(end) - at;
@@ -413,8 +411,14 @@ impl Reader {
                     self.held -= old.data.capacity() as u64;
                 }
                 posted.learn(part.segment, article);
+                let gaps = posted.find_gaps(part.segment);
                 self.held += cost;
                 self.received += 1;
+                for (segment, from, to) in gaps {
+                    if let Some(lost) = self.lost(part.file, segment, Kind::Absent, (from, to)) {
+                        self.lost.push(lost);
+                    }
+                }
                 return;
             }
             Err(_) if !wanted => return,
@@ -454,26 +458,36 @@ impl Reader {
     /// Where an article sits, in its posted file and in the file read, to pad it.
     pub fn lost_at(&self, part: Part, kind: Kind) -> Option<Lost> {
         let posted = self.store.files[part.file as usize].range_of(part.segment)?;
-        let target = target_range(&self.layout, part.file, posted.0, posted.1)?;
+        self.lost(part.file, part.segment, kind, posted)
+    }
+
+    /// Bytes `posted` of posted file `file` as lost, when the file read has them.
+    fn lost(&self, file: u32, segment: u32, kind: Kind, posted: (u64, u64)) -> Option<Lost> {
+        let target = target_range(&self.layout, file, posted.0, posted.1)?;
         Some(Lost {
-            file: part.file,
-            segment: part.segment,
+            file,
+            segment,
             kind,
             posted,
             target,
         })
     }
 
-    /// Serves a lost article's bytes as zeros.
+    /// Serves lost bytes as zeros.
     pub fn pad(&mut self, lost: &Lost) {
-        let part = Part {
-            file: lost.file,
-            segment: lost.segment,
-        };
-        self.in_flight.remove(&part);
         let posted = &mut self.store.files[lost.file as usize];
+        if lost.kind == Kind::Absent {
+            if let Some(gap) = posted.gaps.get_mut(&lost.posted.0) {
+                gap.padded = true;
+            }
+            return;
+        }
         posted.failed.remove(&lost.segment);
         posted.padded.insert(lost.segment, lost.posted);
+        self.in_flight.remove(&Part {
+            file: lost.file,
+            segment: lost.segment,
+        });
     }
 
     fn seek(&mut self, offset: u64) {

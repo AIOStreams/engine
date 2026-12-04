@@ -34,6 +34,8 @@ pub enum Kind {
     Undecodable,
     /// Timed out everywhere while the same providers served other articles.
     Unreachable,
+    /// Bytes no article of the post holds.
+    Absent,
 }
 
 /// Worst last, so the worse of two is their `max`.
