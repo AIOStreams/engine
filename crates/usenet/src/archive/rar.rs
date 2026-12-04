@@ -310,11 +310,18 @@ fn find_quick_open(b: &[u8], base: u64, end: u64) -> Result<Option<(u64, Vec<Blo
 fn quick_open_at(src: &dyn Source, at: u64) -> Result<Vec<Block>, Stop> {
     let window = src.read(at, WINDOW)?;
     let (size, fields) = vint(&window, 4).ok_or(Stop::Bad("short quick-open header"))?;
+    if size == 0 || size > MAX_HEADER {
+        return Err(Stop::Bad("quick-open header size"));
+    }
     let len = fields as u64 + size;
     let window = if len > window.len() as u64 { src.read(at, len)? } else { window };
     let header = rar5_header(&window, 0).ok_or(Stop::Bad("quick-open header"))?;
     if !matches!(&header.kind, Kind::Service(name) if name == "QO") {
         return Err(Stop::Bad("no quick-open block where the head says"));
+    }
+    // Copies of file headers, a few hundred bytes a file.
+    if header.data > MAX_HEADER {
+        return Err(Stop::Bad("quick-open data size"));
     }
     let whole = src.read(at, header.len + header.data)?;
     quick_open_records(&whole, 0, header, at)
