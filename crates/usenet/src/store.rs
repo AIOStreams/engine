@@ -159,20 +159,24 @@ impl Posted {
             (_, Some(size)) if size > 0 => ((at as u128 * self.segments as u128 / size as u128) as u64).min(last) as u32,
             _ => 0,
         };
-        // A post whose parts aren't one length: step from the guess toward the byte.
+        // A post whose parts aren't one length: step from the guess toward the byte. Turning
+        // back means no article holds it; reading resumes at the later of the two.
         let mut s = guess;
+        let mut up = None;
         while let Some(a) = self.articles.get(&s) {
             let (from, to) = a.range.unwrap_or((0, a.size));
-            if at < from && s > 0 {
-                s -= 1;
+            let step = if at < from && s > 0 {
+                false
             } else if at >= to && s + 1 < self.segments {
-                s += 1;
+                true
             } else {
                 break;
+            };
+            if up.is_some_and(|was| was != step) {
+                return s + u32::from(step);
             }
-            if self.articles.get(&s).is_some_and(|b| b.range == a.range) {
-                break;
-            }
+            up = Some(step);
+            s = if step { s + 1 } else { s - 1 };
         }
         s
     }
