@@ -463,23 +463,15 @@ impl Session {
         }
     }
 
-    pub fn deadline(&self) -> Time {
-        let mut next = Time::NEVER;
-        for link in self.links.values() {
-            next = next.min(link.deadline(&self.options).0);
-        }
-        for provider in &self.providers {
-            next = next.min(provider.next_timer(self.now));
-            if let Some(oldest) = provider.oldest_queued()
-                && !self.has_ready(provider)
-            {
-                next = next.min(oldest + self.options.queue_timeout);
-            }
-        }
-        if !self.trimmed {
-            next = next.min(self.last_asked + self.options.idle_trim);
-        }
-        next
+    /// When the next timer is due; `None` while none is set.
+    pub fn deadline(&self) -> Option<Time> {
+        let links = self.links.values().map(|l| l.deadline(&self.options).0);
+        let providers = self.providers.iter().flat_map(|p| {
+            let waiting = p.oldest_queued().filter(|_| !self.has_ready(p)).map(|oldest| oldest + self.options.queue_timeout);
+            p.next_timer(self.now).into_iter().chain(waiting)
+        });
+        let trim = (!self.trimmed).then(|| self.last_asked + self.options.idle_trim);
+        links.chain(providers).chain(trim).min()
     }
 
     pub(super) fn has_ready(&self, provider: &Provider) -> bool {

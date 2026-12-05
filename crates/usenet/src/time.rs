@@ -8,7 +8,6 @@ pub struct Time(u64);
 
 impl Time {
     pub const ZERO: Time = Time(0);
-    pub const NEVER: Time = Time(u64::MAX);
 
     pub const fn from_micros(us: u64) -> Time {
         Time(us)

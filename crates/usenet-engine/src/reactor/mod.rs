@@ -217,13 +217,12 @@ impl Reactor {
             let now = self.now();
             // Timers are only ever set ahead, so this stays the next one through the turn.
             let deadline = self.session.deadline();
-            let timeout = if self.sockets.busy() {
-                Duration::ZERO
-            } else {
-                deadline.since(now)
+            let timeout = match self.sockets.busy() {
+                true => Some(Duration::ZERO),
+                false => deadline.map(|at| at.since(now)),
             };
             let polled = Instant::now();
-            if let Err(e) = self.poll.poll(&mut events, Some(timeout))
+            if let Err(e) = self.poll.poll(&mut events, timeout)
                 && e.kind() != ErrorKind::Interrupted
             {
                 log::error!("poll failed: {e}");
@@ -247,7 +246,7 @@ impl Reactor {
             while let Ok(Loaded { load, article }) = self.done.try_recv() {
                 self.session.loaded(load, article, now);
             }
-            if now >= deadline {
+            if deadline.is_some_and(|at| now >= at) {
                 self.session.tick(now);
             }
             // An article a reader takes can start its next fetches, and a cached one

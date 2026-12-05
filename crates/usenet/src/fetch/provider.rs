@@ -415,20 +415,14 @@ impl Provider {
 
     /// When something changes without a reply: a throttle step, a sign-in retry, the
     /// breaker resetting, or a dial waiting out its backoff.
-    pub fn next_timer(&self, now: Time) -> Time {
-        let mut next = self.throttle_step_at.unwrap_or(Time::NEVER);
-        if let Auth::Cooling { until, .. } = self.auth
-            && until > now
-        {
-            next = next.min(until);
-        }
-        if self.tripped_until > now {
-            next = next.min(self.tripped_until);
-        }
-        if self.dial_after > now && self.queued() > 0 {
-            next = next.min(self.dial_after);
-        }
-        next
+    pub fn next_timer(&self, now: Time) -> Option<Time> {
+        let cooling = match self.auth {
+            Auth::Cooling { until, .. } => Some(until),
+            _ => None,
+        };
+        let dial = (self.queued() > 0).then_some(self.dial_after);
+        let ahead = [cooling, Some(self.tripped_until), dial].into_iter().flatten().filter(|&at| at > now);
+        ahead.chain(self.throttle_step_at).min()
     }
 
     /// Miss rate, bytes a millisecond, and milliseconds an article takes.
