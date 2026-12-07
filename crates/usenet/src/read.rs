@@ -96,12 +96,10 @@ impl Release {
     pub fn request(&self, part: Part) -> Request {
         let file = &self.nzb.files[part.file as usize];
         let segment = self.nzb.segments.get(file.segments.start + part.segment as usize);
-        // From the segment number rather than its place, as NZBs may list a part twice.
-        let begin = self.files[part.file as usize].part.zip(segment.number.checked_sub(1)).map(|(len, n)| u64::from(n) * len);
         Request {
             id: segment.id.to_string(),
             part: segment.number,
-            begin,
+            begin: self.files[part.file as usize].begin(part.segment),
             bytes: segment.bytes,
             priority: Priority::High,
             release: Some(self.nzb.hash),
@@ -141,9 +139,10 @@ impl Release {
         if !fits {
             return Err(nzb);
         }
+        let files = saved.grids.into_iter().zip(&nzb.files).map(|(grid, file)| Posted::restored(grid, &nzb, file)).collect();
         Ok(Release {
             keys: Keys::new(saved.password.as_deref()),
-            files: saved.grids.into_iter().map(Posted::restored).collect(),
+            files,
             holes: saved.holes,
             nzb,
         })
@@ -443,6 +442,9 @@ impl Reader {
             }
         };
         posted.failed.insert(part.segment, error);
+        if posted.copy_left(part.segment) {
+            return;
+        }
         match self.lost_at(part, kind) {
             Some(lost) => self.lost.push(lost),
             None => log::debug!("lost article {}:{} can't be placed to pad", part.file, part.segment),
@@ -551,6 +553,9 @@ impl Reader {
             }
             let last = posted.segment_at(start + len.max(1) - 1).max(first);
             for segment in first..=last {
+                if segment > first && posted.is_spare(segment) {
+                    continue;
+                }
                 let part = Part { file, segment };
                 // Runs in order can meet inside one article.
                 if out.last() != Some(&part) {

@@ -100,7 +100,7 @@ impl Import {
     pub fn new(nzb: Nzb, password: Option<&str>, discs: Discs) -> Import {
         let n = nzb.files.len();
         let store = Store {
-            files: nzb.files.iter().map(|f| Posted::new(f.segments.len() as u32)).collect(),
+            files: nzb.files.iter().map(|f| Posted::new(&nzb, f)).collect(),
         };
         let password = password.or(nzb.meta("password")).map(str::to_string);
         let mut import = Import {
@@ -179,7 +179,7 @@ impl Import {
             .map(|i| (self.nzb.files[i].segments.len(), self.nzb.files[i].encoded_size))
             .collect();
         for (i, f) in files.iter_mut().enumerate().filter(|(_, f)| f.part.is_none()) {
-            let n = f.segments as u64;
+            let n = u64::from(f.parts());
             let nzb = &self.nzb.files[i];
             let alike = || gridded.iter().any(|&(s, e)| s == nzb.segments.len() && e.abs_diff(nzb.encoded_size) * 100 <= e);
             f.hint = common.filter(|&part| match f.size() {

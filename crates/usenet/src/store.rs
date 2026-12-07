@@ -6,6 +6,7 @@ use crate::archive::{Crypt, Need, Source, Stop};
 use crate::article::Article;
 use crate::fetch::FetchError;
 use crate::layout::{Decrypt, Layout};
+use crate::nzb::{File, Nzb};
 use crate::read::Chunk;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -20,6 +21,9 @@ const ASSEMBLED: u64 = 256 << 10;
 #[derive(Debug, Default)]
 pub(crate) struct Posted {
     pub segments: u32,
+    /// Each article's part number, when the NZB's aren't 1 to `segments`: a part listed
+    /// twice, or missing.
+    numbers: Option<Arc<[u32]>>,
     pub articles: BTreeMap<u32, Arc<Article>>,
     pub failed: BTreeMap<u32, FetchError>,
     /// Exact, from the last article or a PAR2 index.
@@ -69,15 +73,59 @@ pub(crate) struct Grid {
 }
 
 impl Posted {
-    pub fn new(segments: u32) -> Posted {
+    pub fn new(nzb: &Nzb, file: &File) -> Posted {
         Posted {
-            segments,
+            segments: file.segments.len() as u32,
+            numbers: numbering(nzb, file),
             ..Posted::default()
         }
     }
 
     pub fn size(&self) -> Option<u64> {
         self.size.or(self.claim)
+    }
+
+    fn number(&self, segment: u32) -> u32 {
+        self.numbers.as_ref().map_or(segment + 1, |n| n[segment as usize])
+    }
+
+    /// The parts the file spans, by its last article's number.
+    pub fn parts(&self) -> u32 {
+        self.numbers.as_ref().and_then(|n| n.last().copied()).unwrap_or(self.segments)
+    }
+
+    fn is_last(&self, segment: u32) -> bool {
+        self.number(segment) == self.parts()
+    }
+
+    /// Where article `segment` starts, once an article showed the part length.
+    pub fn begin(&self, segment: u32) -> Option<u64> {
+        self.part.map(|len| u64::from(self.number(segment) - 1) * len)
+    }
+
+    /// The article for part `number`: its first copy not known to be lost, else its last.
+    fn copy_of(&self, number: u32) -> u32 {
+        let first = match &self.numbers {
+            Some(n) => n.partition_point(|&x| x < number) as u32,
+            None => number.saturating_sub(1),
+        };
+        let mut s = first.min(self.segments - 1);
+        while self.failed.contains_key(&s) && s + 1 < self.segments && self.number(s + 1) == self.number(s) {
+            s += 1;
+        }
+        s
+    }
+
+    pub fn copy_left(&self, segment: u32) -> bool {
+        let n = self.number(segment);
+        let before = (0..segment).rev().take_while(|&s| self.number(s) == n);
+        let after = (segment + 1..self.segments).take_while(|&s| self.number(s) == n);
+        before.chain(after).any(|s| !self.failed.contains_key(&s) && !self.padded.contains_key(&s))
+    }
+
+    /// A later copy of a part whose earlier copy may still serve.
+    pub fn is_spare(&self, segment: u32) -> bool {
+        segment > 0 && self.number(segment) == self.number(segment - 1) && !self.failed.contains_key(&(segment - 1))
     }
 
     /// The file's first bytes, when its first article is in hand from its start.
@@ -87,7 +135,10 @@ impl Posted {
 
     /// The grid and size learned, without the articles.
     pub fn grid(&self) -> Posted {
-        Posted::restored(self.saved())
+        Posted {
+            numbers: self.numbers.clone(),
+            ..Posted::from_saved(self.saved())
+        }
     }
 
     pub fn saved(&self) -> Grid {
@@ -100,7 +151,14 @@ impl Posted {
         }
     }
 
-    pub fn restored(grid: Grid) -> Posted {
+    pub fn restored(grid: Grid, nzb: &Nzb, file: &File) -> Posted {
+        Posted {
+            numbers: numbering(nzb, file),
+            ..Posted::from_saved(grid)
+        }
+    }
+
+    fn from_saved(grid: Grid) -> Posted {
         Posted {
             segments: grid.segments,
             size: grid.size,
@@ -112,13 +170,14 @@ impl Posted {
     }
 
     pub fn learn(&mut self, segment: u32, article: Arc<Article>) {
-        let last = segment + 1 == self.segments;
+        let last = self.is_last(segment);
         match article.range {
             Some((from, to)) => {
+                let before = u64::from(self.number(segment) - 1);
                 if !last && self.part.is_none() {
                     self.part = Some(to - from);
-                } else if last && segment > 0 && self.part.is_none() && from % segment as u64 == 0 {
-                    self.part = Some(from / segment as u64);
+                } else if last && before > 0 && self.part.is_none() && from % before == 0 {
+                    self.part = Some(from / before);
                 }
                 if last {
                     self.size = Some(to);
@@ -142,7 +201,7 @@ impl Posted {
 
     /// A claimed size fits when every article but the last is one part long.
     fn plausible(&self, claim: u64, article: &Article) -> bool {
-        let n = self.segments as u64;
+        let n = u64::from(self.parts());
         match self.part {
             _ if n == 1 => article.range.is_none_or(|(from, to)| from == 0 && to == claim) && article.size == claim,
             Some(part) => claim > (n - 1) * part && claim <= n * part,
@@ -156,8 +215,8 @@ impl Posted {
             return Some(a.range.unwrap_or((0, a.size)));
         }
         let part = self.part.or(self.hint).filter(|&p| p > 0)?;
-        let from = segment as u64 * part;
-        let to = match segment + 1 == self.segments {
+        let from = u64::from(self.number(segment) - 1) * part;
+        let to = match self.is_last(segment) {
             true => self.size()?,
             false => from + part,
         };
@@ -173,13 +232,13 @@ impl Posted {
                 return segment;
             }
         }
-        let last = self.segments as u64 - 1;
-        let guess = match (self.part.or(self.hint), self.size()) {
-            (Some(part), _) if part > 0 => (at / part).min(last) as u32,
-            // No grid yet: the file spread evenly over its articles.
-            (_, Some(size)) if size > 0 => ((at as u128 * self.segments as u128 / size as u128) as u64).min(last) as u32,
+        let before = match (self.part.or(self.hint), self.size()) {
+            (Some(part), _) if part > 0 => at / part,
+            // No grid yet: the file spread evenly over its parts.
+            (_, Some(size)) if size > 0 => (at as u128 * u128::from(self.parts()) / size as u128) as u64,
             _ => 0,
         };
+        let guess = self.copy_of(u32::try_from(before).unwrap_or(u32::MAX).saturating_add(1));
         // A post whose parts aren't one length: step from the guess toward the byte. Turning
         // back means no article holds it; reading resumes at the later of the two.
         let mut s = guess;
@@ -438,6 +497,12 @@ impl Store {
         decrypt_cbc(&key, &iv, &mut bytes);
         Ok(bytes[(p0 - c0) as usize..(p1 - c0) as usize].to_vec())
     }
+}
+
+fn numbering(nzb: &Nzb, file: &File) -> Option<Arc<[u32]>> {
+    let numbers: Vec<u32> = nzb.segments_of(file).map(|s| s.number).collect();
+    let plain = numbers.iter().zip(1..).all(|(&n, i)| n == i);
+    (!plain).then(|| numbers.into())
 }
 
 fn join(parts: Vec<Cow<'_, [u8]>>) -> Cow<'_, [u8]> {
