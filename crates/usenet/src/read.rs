@@ -11,7 +11,7 @@ use crate::fetch::{FetchError, Priority, Request};
 use crate::layout::Layout;
 use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
-use crate::store::{Byte, Grid, Posted, Store, View, ZEROS};
+use crate::store::{Byte, Grid, Posted, Store, View, ZEROS, view_span};
 use serde::{Deserialize, Serialize};
 use crate::ids::{IdMap, IdSet};
 use std::collections::BTreeSet;
@@ -326,8 +326,8 @@ impl Reader {
     /// The articles to fetch now, in order from the position: at most a window of them
     /// in flight, and what is in flight and in hand together bounded by what the request
     /// has taken since its last seek, between a few articles and two windows, and by its
-    /// share of memory. The article at the position is always fetched, so what is held
-    /// ahead of it can't stall the read. Drops what the read-ahead no longer covers.
+    /// share of memory. The article a read waits for is always fetched, so what is held
+    /// can't stall the read. Drops what the read-ahead no longer covers.
     pub fn poll_fetch(&mut self) -> Vec<Part> {
         let plan = self.plan(self.horizon());
         self.keep(&plan);
@@ -345,7 +345,7 @@ impl Reader {
                 continue;
             }
             if Some(part) != needed && (self.in_flight.len() as u64 >= self.window || used >= budget) {
-                break;
+                continue;
             }
             self.in_flight.insert(part);
             used += self.article;
@@ -503,9 +503,11 @@ impl Reader {
         }
     }
 
-    /// The article a read at the position waits for: the first there not in hand.
+    /// The article a read at the position waits for: the first not in hand of those its
+    /// view needs.
     pub fn needed(&self) -> Option<Part> {
-        self.plan(1).into_iter().find(|p| !self.store.files[p.file as usize].articles.contains_key(&p.segment))
+        let plan = self.plan(view_span(&self.layout));
+        plan.into_iter().find(|p| !self.store.files[p.file as usize].articles.contains_key(&p.segment))
     }
 
     fn horizon(&self) -> u64 {

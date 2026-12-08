@@ -17,6 +17,15 @@ use std::sync::Arc;
 /// The most a view of a slice or a decrypted file assembles at once.
 const ASSEMBLED: u64 = 256 << 10;
 
+/// What a view needs in hand from a position to show anything: one byte of posted runs,
+/// all it assembles of a slice or a decrypted file.
+pub(crate) fn view_span(layout: &Layout) -> u64 {
+    match layout {
+        Layout::Pieces(_) => 1,
+        _ => ASSEMBLED,
+    }
+}
+
 /// What is known of one posted file.
 #[derive(Debug, Default)]
 pub(crate) struct Posted {
