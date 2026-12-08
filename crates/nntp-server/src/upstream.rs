@@ -55,7 +55,7 @@ impl Upstream {
             let status = conn.command(&format!("BODY <{id}>"))?;
             match status.get(..3) {
                 Some("222") => conn.read_body().map(Some),
-                Some("430" | "423") => Ok(None),
+                Some("430" | "423" | "451") => Ok(None),
                 _ => Err(io::Error::other(format!("upstream BODY: {status}"))),
             }
         })
@@ -66,7 +66,7 @@ impl Upstream {
             let status = conn.command(&format!("STAT <{id}>"))?;
             match status.get(..3) {
                 Some("223") => Ok(true),
-                Some("430" | "423") => Ok(false),
+                Some("430" | "423" | "451") => Ok(false),
                 _ => Err(io::Error::other(format!("upstream STAT: {status}"))),
             }
         })

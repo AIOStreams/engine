@@ -49,7 +49,7 @@ pub enum Event {
 #[derive(Debug)]
 pub enum Reply {
     Article(Result<Article, DecodeError>),
-    /// 430 or 423.
+    /// 430, 423 or 451.
     Missing,
     /// STAT found the article, or DATE was answered.
     Present,
@@ -406,7 +406,7 @@ impl Reader {
                 self.body = Some((tag, Body::new(out, keep), expected));
                 return;
             }
-            (_, 430 | 423) => Reply::Missing,
+            (_, 430 | 423 | 451) => Reply::Missing,
             (Kind::Stat, 223) | (Kind::Date, 111) => Reply::Present,
             (_, code) => Reply::Status(code, text(line)),
         };
