@@ -287,7 +287,8 @@ pub struct Session {
     /// Flights by message-id, for requests to share them.
     by_id: HashMap<String, Vec<FlightId>>,
     waiting: IdMap<FetchId, FlightId>,
-    /// Flights whose requests all left while on the wire; their articles are dropped.
+    /// Flights whose requests all left while on the wire; their articles are only cached,
+    /// for a reader coming back.
     abandoned: IdSet<FlightId>,
     resolving: IdMap<u64, usize>,
     ram: Ram,
@@ -569,7 +570,7 @@ impl Session {
                 }
                 self.forget(flight_id);
             }
-            // The reply is read whatever happens; its article isn't kept.
+            // The reply is read whatever happens.
             Place::OnWire(_) => {
                 self.abandoned.insert(flight_id);
             }

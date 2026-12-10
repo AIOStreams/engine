@@ -315,7 +315,6 @@ impl Session {
             Some(f) => (f.release, now.since(f.sent_at), f.ask),
             None => (None, Duration::ZERO, None),
         };
-        let abandoned = self.abandoned.contains(&flight_id);
         if ask.is_some() {
             self.probe_reply(p, flight_id, reply);
             return;
@@ -331,11 +330,7 @@ impl Session {
                 if let Some(release) = release {
                     self.affinity.record(release, p, Outcome::Served, now);
                 }
-                if abandoned {
-                    self.forget(flight_id);
-                } else {
-                    self.deliver(flight_id, article, true);
-                }
+                self.deliver(flight_id, article, true);
             }
             Reply::Article(Err(error)) => {
                 log::debug!("{}: article {tag} undecodable: {error}", self.providers[p].config.name);
