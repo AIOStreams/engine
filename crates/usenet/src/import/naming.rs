@@ -10,7 +10,7 @@ use crate::filetype::{self, Category};
 use crate::nzb::is_probably_obfuscated;
 use crate::par2::{self, Index};
 
-/// Unnamed files whose last articles show whether yEnc names are real, when there are
+/// Unnamed files whose yEnc names show whether those names are real, when there are
 /// more unnamed files than `SAMPLE_ABOVE`; `FIRST_WAVE` go out while those answer, to keep
 /// the connections busy.
 const NAME_SAMPLE: usize = 8;
@@ -220,8 +220,8 @@ impl Import {
         (0..self.names.len()).filter(|&i| self.store.files[i].segments > 0 && !self.subject(i).is_some_and(usable))
     }
 
-    /// How to probe unnamed files: a sample's last articles show whether the posts' yEnc
-    /// names are real; when they aren't, first articles (hashes for PAR2, magic, archive
+    /// How to probe unnamed files: a sample's yEnc names show whether the posts' names are
+    /// real; when they aren't, first articles (hashes for PAR2, magic, archive
     /// headers) serve better.
     fn name_probe(&self) -> Probe {
         let unnamed: Vec<usize> = self.unnamed().collect();
@@ -229,23 +229,25 @@ impl Import {
             return Probe::Last;
         }
         let sample = &unnamed[..NAME_SAMPLE];
-        let lasts: Vec<usize> = sample
+        // A head answers too: a file named from it is never asked for its last article.
+        let answered: Vec<usize> = sample
             .iter()
             .copied()
             .filter(|&i| {
                 let p = &self.store.files[i];
-                p.articles.contains_key(&(p.segments - 1)) || p.failed.contains_key(&(p.segments - 1))
+                let last = p.segments - 1;
+                p.articles.contains_key(&last) || p.failed.contains_key(&last) || p.head().is_some() || p.failed.contains_key(&0)
             })
             .collect();
-        if lasts.len() < NAME_SAMPLE {
+        if answered.len() < NAME_SAMPLE {
             return Probe::Sample(FIRST_WAVE);
         }
-        let real = lasts.iter().filter(|&&i| self.store.files[i].yenc_name.as_deref().is_some_and(usable)).count();
+        let real = answered.iter().filter(|&&i| self.store.files[i].yenc_name.as_deref().is_some_and(usable)).count();
         if real * 2 >= NAME_SAMPLE {
             return Probe::Last;
         }
         // RAR 4 volumes order by the ordinals in their end blocks: fetch those too.
-        let rar4 = lasts.iter().any(|&i| {
+        let rar4 = answered.iter().any(|&i| {
             let p = &self.store.files[i];
             p.articles.get(&(p.segments - 1)).filter(|a| a.has_end()).is_some_and(|a| {
                 rar::tail(&PostedView { store: &self.store, file: i as u32 }, a.data.len() as u64, None).is_ok_and(|t| t.version == Version::Four)
