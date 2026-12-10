@@ -426,6 +426,9 @@ fn send(
     while offset <= end {
         let max = (end + 1 - offset).min(CHUNK as u64) as usize;
         let sent = reader.read(offset, max, &mut |bytes| {
+            if bytes.is_empty() {
+                return still_there(conn);
+            }
             conn.write_all(bytes)?;
             if let Some(progress) = progress {
                 progress.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -441,6 +444,20 @@ fn send(
         offset += sent as u64;
     }
     Ok(keep)
+}
+
+/// Whether the client is still connected. Mid-response it has nothing to send, so the end
+/// of its stream or a reset means it left.
+fn still_there(conn: &TcpStream) -> io::Result<()> {
+    conn.set_nonblocking(true)?;
+    let peeked = conn.peek(&mut [0; 1]);
+    conn.set_nonblocking(false)?;
+    match peeked {
+        Ok(0) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the client left")),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// RFC 9218's lowest urgency, `u=7`, which it reserves for background work.

@@ -8,7 +8,7 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stream::{FileInfo, Stats};
 use usenet::ebml::{Fill, Plan};
 use usenet::layout::Layout;
@@ -16,6 +16,8 @@ use usenet::read::{Check, Read, Release};
 
 /// How long a read may wait for its bytes.
 const DEADLINE: Duration = Duration::from_secs(60);
+/// How often a waiting read checks that its player hasn't left.
+const PROBE: Duration = Duration::from_millis(100);
 const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Articles a request's read-ahead may keep in flight.
 pub const WINDOW: u32 = 32;
@@ -210,7 +212,7 @@ struct Filling {
 }
 
 impl Reader {
-    fn ask(&self, offset: u64, max: usize) -> io::Result<Answer> {
+    fn ask(&self, offset: u64, max: usize, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<Answer> {
         let (reply, answer) = sync_channel(1);
         let sent = self.release.shared.send(Command::Read {
             reader: self.id,
@@ -221,12 +223,17 @@ impl Reader {
         if !sent {
             return Err(io::Error::other(crate::Error::Stopped));
         }
-        match answer.recv_timeout(DEADLINE) {
-            Ok(Answer { read: Read::Failed(stop), .. }) => Err(io::Error::other(format!("{stop:?}"))),
-            Ok(Answer { read: Read::Pending, .. }) => Err(io::Error::other("read left pending")),
-            Ok(answer) => Ok(answer),
-            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "no articles in time")),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(crate::Error::Stopped)),
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(left.min(PROBE)) {
+                Err(RecvTimeoutError::Timeout) if left > PROBE => sink(&[])?,
+                Err(RecvTimeoutError::Timeout) => return Err(io::Error::new(io::ErrorKind::TimedOut, "no articles in time")),
+                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other(crate::Error::Stopped)),
+                Ok(Answer { read: Read::Failed(stop), .. }) => return Err(io::Error::other(format!("{stop:?}"))),
+                Ok(Answer { read: Read::Pending, .. }) => return Err(io::Error::other("read left pending")),
+                Ok(answer) => return Ok(answer),
+            }
         }
     }
 
@@ -240,7 +247,7 @@ impl Reader {
         let mut sent = 0;
         // Until something goes out: a Void being decided holds its bytes back.
         loop {
-            let answer = self.ask(f.input, max)?;
+            let answer = self.ask(f.input, max, sink)?;
             let mut out = |bytes: &[u8]| {
                 if failed.is_none()
                     && let Err(e) = sink(bytes)
@@ -285,7 +292,7 @@ impl stream::Reader for Reader {
             self.filling = Some(filling);
             return read;
         }
-        match self.ask(offset, max)?.read {
+        match self.ask(offset, max, sink)?.read {
             Read::Data(chunks) => {
                 let mut n = 0;
                 for chunk in &chunks {

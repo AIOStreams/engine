@@ -31,7 +31,8 @@ pub trait Reader: Send {
     fn bound(&mut self, _end: u64) {}
 
     /// Waits for bytes at `offset` and hands up to `max` of them to `sink`, in
-    /// order. Returns how many; zero at the end of the file.
+    /// order. Returns how many; zero at the end of the file. While waiting, it may hand
+    /// `sink` no bytes to check the consumer is still there; an error ends the read.
     fn read(
         &mut self,
         offset: u64,
