@@ -17,8 +17,8 @@ use std::sync::Arc;
 /// The most a view of a slice or a decrypted file assembles at once.
 const ASSEMBLED: u64 = 256 << 10;
 
-/// What a view needs in hand from a position to show anything: one byte of posted runs,
-/// all it assembles of a slice or a decrypted file.
+/// How far from a position a view reaches: one byte of posted runs, the window a slice
+/// or a decrypted file assembles.
 pub(crate) fn view_span(layout: &Layout) -> u64 {
     match layout {
         Layout::Pieces(_) => 1,
@@ -426,8 +426,15 @@ impl Store {
             return Ok(Vec::new());
         }
         let Layout::Pieces(pieces) = layout else {
-            let bytes = self.read(layout, start, (end - start).min(ASSEMBLED), keys)?;
-            return Ok(vec![Chunk::Owned(bytes.into_owned())]);
+            // What is in hand goes out without waiting for the rest of the window.
+            let mut len = (end - start).min(ASSEMBLED);
+            loop {
+                match self.read(layout, start, len, keys) {
+                    Ok(bytes) => return Ok(vec![Chunk::Owned(bytes.into_owned())]),
+                    Err(Stop::Need(_)) if len > 1 => len /= 2,
+                    Err(stop) => return Err(stop),
+                }
+            }
         };
         let mut out = Vec::new();
         let mut at = start;
