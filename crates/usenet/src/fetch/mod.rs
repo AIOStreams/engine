@@ -78,6 +78,9 @@ const KEEPALIVE_ID: &str = "keepalive@engine.invalid";
 /// Bytes of articles no reader holds that stay in memory, for a reader going back a little;
 /// keeping more is the disk cache's job.
 const RAM_SPARE: u64 = 16 << 20;
+/// A replacement connection costs its sign-in this many times over, as it also starts
+/// slow while its window grows.
+const REPLACE_COST: f64 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -290,6 +293,8 @@ pub struct Session {
     /// Flights whose requests all left while on the wire; their articles are only cached,
     /// for a reader coming back.
     abandoned: IdSet<FlightId>,
+    /// Flights a read waits for.
+    hurried: IdSet<FlightId>,
     resolving: IdMap<u64, usize>,
     ram: Ram,
     disk: Disk,
@@ -335,6 +340,7 @@ impl Session {
             by_id: HashMap::new(),
             waiting: IdMap::default(),
             abandoned: IdSet::default(),
+            hurried: IdSet::default(),
             resolving: IdMap::default(),
             ram: Ram::default(),
             caching: Caching::default(),
@@ -536,15 +542,52 @@ impl Session {
         }
     }
 
-    /// Moves a queued fetch ahead of the rest of its class.
+    /// A read waits for the fetch: it moves ahead of the rest of its class.
     pub fn hurry(&mut self, fetch: FetchId) {
         let Some(&flight_id) = self.waiting.get(&fetch) else { return };
+        self.hurried.insert(flight_id);
         let flight = &self.flights[&flight_id];
         if let Place::Queued(p) = flight.place
             && self.providers[p].unqueue(flight_id)
         {
             self.providers[p].queue_front(flight_id, flight.priority, self.now);
             self.dirty[p] = true;
+        }
+        self.close_abandoned();
+    }
+
+    /// While a read waits, closes the connections busy only with abandoned articles whose
+    /// rest would take longer than a replacement takes to open and get up to speed: the
+    /// read gets their bandwidth, and their slots come back sooner.
+    fn close_abandoned(&mut self) {
+        let now = self.now;
+        let mut doomed: Vec<(usize, u64)> = Vec::new();
+        for (p, provider) in self.providers.iter().enumerate() {
+            let Some(dial_ms) = provider.dial_ms() else { continue };
+            let (_, provider_pace, _) = provider.measures();
+            let mut slow: Vec<(f64, u64)> = Vec::new();
+            for &conn in &provider.conns {
+                let link = &self.links[&conn];
+                let abandoned = !link.sent.is_empty() && link.sent.iter().all(|s| s.flight.is_some_and(|f| self.abandoned.contains(&f)));
+                let pace = link.pace(now).unwrap_or(provider_pace);
+                if link.state != State::Ready || !abandoned || pace <= 0.0 {
+                    continue;
+                }
+                let bytes: u64 = link.sent.iter().filter_map(|s| self.flights.get(&s.flight?)).map(|f| u64::from(f.bytes)).sum();
+                let left_ms = bytes.saturating_sub(link.front_bytes) as f64 / pace;
+                if left_ms > REPLACE_COST * dial_ms {
+                    slow.push((left_ms, conn));
+                }
+            }
+            slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+            doomed.extend(slow.into_iter().take(provider.may_close(now)).map(|(_, conn)| (p, conn)));
+        }
+        if !doomed.is_empty() {
+            log::debug!("closing {} connections busy with abandoned articles", doomed.len());
+        }
+        for (p, conn) in doomed {
+            self.providers[p].closed_early(now);
+            self.drop_link(conn, None, true);
         }
     }
 
@@ -560,7 +603,9 @@ impl Session {
         if !flight.waiters.is_empty() {
             return;
         }
-        match flight.place {
+        let place = flight.place;
+        self.hurried.remove(&flight_id);
+        match place {
             Place::Loading => {
                 self.forget(flight_id);
             }
@@ -573,6 +618,9 @@ impl Session {
             // The reply is read whatever happens.
             Place::OnWire(_) => {
                 self.abandoned.insert(flight_id);
+                if !self.hurried.is_empty() {
+                    self.close_abandoned();
+                }
             }
         }
     }
@@ -580,6 +628,7 @@ impl Session {
     fn forget(&mut self, flight_id: FlightId) -> Option<Flight> {
         let flight = self.flights.remove(&flight_id)?;
         self.abandoned.remove(&flight_id);
+        self.hurried.remove(&flight_id);
         if let Some(list) = self.by_id.get_mut(&flight.id) {
             list.retain(|f| *f != flight_id);
             if list.is_empty() {

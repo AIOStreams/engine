@@ -209,8 +209,9 @@ impl Session {
             return;
         };
         link.last_byte = now;
-        if !link.front_heard && link.sent.front().is_some_and(|s| s.flight.is_some()) {
-            link.front_heard = true;
+        link.front_bytes += n as u64;
+        if link.front_heard.is_none() && link.sent.front().is_some_and(|s| s.flight.is_some()) {
+            link.front_heard = Some(now);
             let counters = &mut self.providers[link.provider].counters;
             counters.ttfb_ms += now.since(link.front_since).as_millis() as u64;
             counters.ttfb_samples += 1;
@@ -241,8 +242,13 @@ impl Session {
                     let link = self.links.get_mut(&conn).expect("ready link");
                     link.state = State::Ready;
                     link.last_work = self.now;
-                    self.providers[p].signed_in(self.now);
+                    let took = self.now.since(link.opened);
+                    self.providers[p].signed_in(took, self.now);
                     self.dirty[p] = true;
+                    // A replacement signing in may let more close.
+                    if !self.hurried.is_empty() {
+                        self.close_abandoned();
+                    }
                 }
                 Wire::Refused(refusal) => {
                     self.refused(conn, p, refusal);
@@ -265,6 +271,7 @@ impl Session {
         let why = refusal.to_string();
         self.providers[p].dial_failed(&why, now);
         match refusal {
+            Refusal::Limit(_) if self.providers[p].still_counts_closed(now) => self.providers[p].slow_to_release(now),
             Refusal::Limit(_) => self.providers[p].limit_reached(open, now),
             Refusal::Credentials(_) => self.providers[p].sign_in_refused(&why, now),
             Refusal::Other(_) => {
@@ -292,8 +299,7 @@ impl Session {
             return;
         };
         debug_assert_eq!(sent.flight.unwrap_or(tag), tag);
-        link.front_since = now;
-        link.front_heard = false;
+        link.next_front(now);
         if sent.flight.is_some() {
             link.last_work = now;
         }

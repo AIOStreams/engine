@@ -12,6 +12,9 @@ const IDLE_SHARE: f64 = 0.75;
 /// A throttled connection ceiling rises by one this often.
 const THROTTLE_STEP: Duration = Duration::from_secs(5);
 const DIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// How long after closing connections early a full account is put down to the server
+/// still counting them.
+const REPLACE_GRACE: Duration = Duration::from_secs(10);
 /// A provider that signed in before and then refused sign-in is retried after this,
 /// growing five-fold up to five minutes.
 const AUTH_RETRY: Duration = Duration::from_secs(60);
@@ -44,6 +47,18 @@ enum Auth {
     Refused,
     /// Signed in before; tried again after `until`.
     Cooling { until: Time, wait: Duration },
+}
+
+/// What closing connections early has shown of the server.
+struct EarlyCloses {
+    /// Closed and not replaced yet.
+    pending: usize,
+    /// Until when a full account is put down to those.
+    grace_until: Time,
+    /// A replacement signed in, so the rest may close at once.
+    proven: bool,
+    /// A replacement was turned away: none closes early again.
+    refused: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +108,9 @@ pub struct Provider {
     miss_rate: f64,
     /// Bytes per millisecond of one transfer.
     throughput: f64,
+    /// Milliseconds a connection takes to open and sign in.
+    dial_ms: f64,
+    early: EarlyCloses,
     /// Commands on its connections, and how many of them are idle-class work.
     pub in_flight: usize,
     pub idle_in_flight: usize,
@@ -126,6 +144,13 @@ impl Provider {
             service_ms: 0.0,
             miss_rate: 0.0,
             throughput: 0.0,
+            dial_ms: 0.0,
+            early: EarlyCloses {
+                pending: 0,
+                grace_until: Time::ZERO,
+                proven: false,
+                refused: false,
+            },
             in_flight: 0,
             idle_in_flight: 0,
             busy_since: Time::ZERO,
@@ -258,7 +283,8 @@ impl Provider {
         self.queues[class as usize].pop_front().map(|(f, _)| (f, class))
     }
 
-    /// Connections to open for the work waiting, counting those already open or opening.
+    /// Connections to open for the work waiting and to replace those closed early,
+    /// counting those already open or opening.
     pub fn dials_wanted(&self, now: Time) -> usize {
         if !self.can_dial(now) {
             return 0;
@@ -267,14 +293,15 @@ impl Provider {
             .len()
             .min(self.idle_room().saturating_sub(self.idle_in_flight));
         let waiting = self.queues[0].len() + self.queues[1].len() + idle;
-        if waiting == 0 {
+        let owed = if now < self.early.grace_until { self.early.pending } else { 0 };
+        if waiting + owed == 0 {
             return 0;
         }
         if matches!(self.auth, Auth::Cooling { .. }) {
             // One connection tests whether sign-in works again.
             return 1usize.saturating_sub(self.conns.len());
         }
-        let want = (self.in_flight + waiting).div_ceil(self.depth()).min(self.allowed);
+        let want = ((self.in_flight + waiting).div_ceil(self.depth()) + owed).min(self.allowed);
         want.saturating_sub(self.conns.len())
     }
 
@@ -308,13 +335,56 @@ impl Provider {
         (self.allowed * self.depth()).saturating_sub(self.in_flight)
     }
 
-    pub fn signed_in(&mut self, now: Time) {
+    /// A connection signed in `took` after it was opened.
+    pub fn signed_in(&mut self, took: Duration, now: Time) {
         if self.auth != Auth::Fine {
             log::info!("{}: signed in again", self.config.name);
         }
         self.signed_in_at = Some(now);
         self.auth = Auth::Fine;
         self.last_dial_error = None;
+        let ms = took.as_secs_f64() * 1000.0;
+        self.dial_ms = if self.dial_ms == 0.0 { ms } else { self.dial_ms * 0.7 + ms * 0.3 };
+        if self.early.pending > 0 {
+            self.early.pending -= 1;
+            self.early.proven = true;
+        }
+    }
+
+    pub fn dial_ms(&self) -> Option<f64> {
+        (self.dial_ms > 0.0).then_some(self.dial_ms)
+    }
+
+    /// Connections that may close early now: one until a replacement has signed in, then
+    /// any, and none once a replacement was turned away.
+    pub fn may_close(&self, now: Time) -> usize {
+        if self.early.refused || (!self.early.proven && self.still_counts_closed(now)) {
+            0
+        } else if self.early.proven {
+            usize::MAX
+        } else {
+            1
+        }
+    }
+
+    pub fn closed_early(&mut self, now: Time) {
+        self.early.pending += 1;
+        self.early.grace_until = now + REPLACE_GRACE;
+    }
+
+    /// Whether a full account may be down to connections closed early a moment ago.
+    pub fn still_counts_closed(&self, now: Time) -> bool {
+        self.early.pending > 0 && now < self.early.grace_until
+    }
+
+    /// A replacement for a connection closed early was turned away: the server still
+    /// counts the old one, which says nothing of the account's limit.
+    pub fn slow_to_release(&mut self, now: Time) {
+        if !self.early.refused {
+            log::info!("{}: the server counts closed connections a while; keeping them open from now on", self.config.name);
+        }
+        self.early.refused = true;
+        self.dial_after = now + DIAL_BACKOFF;
     }
 
     pub fn answered(&mut self, slot: usize) {
