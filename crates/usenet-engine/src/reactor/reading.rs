@@ -180,7 +180,12 @@ impl Reactor {
     }
 
     pub(super) fn drop_reader(&mut self, id: u64) {
-        if self.readers.remove(&id).is_some() {
+        if let Some(open) = self.readers.remove(&id) {
+            let passed = open.reader.passed();
+            let verified = self.verified.entry(open.target).or_insert_with(|| vec![false; passed.len()]);
+            for (known, &now) in verified.iter_mut().zip(passed) {
+                *known |= now;
+            }
             self.share();
         }
         let fetches: Vec<(Part, FetchId)> = self.parts.iter().filter(|((r, _), _)| *r == id).map(|(&(_, p), &f)| (p, f)).collect();

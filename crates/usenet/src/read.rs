@@ -257,6 +257,16 @@ impl Reader {
         }
     }
 
+    pub fn passed(&self) -> &[bool] {
+        &self.passed
+    }
+
+    pub fn take_passed(&mut self, passed: &[bool]) {
+        for (mine, theirs) in self.passed.iter_mut().zip(passed) {
+            *mine |= *theirs;
+        }
+    }
+
     /// Ends the request at `end`, so nothing past it is fetched.
     pub fn bound(&mut self, end: u64) {
         self.end = end.min(self.size);

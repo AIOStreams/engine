@@ -155,6 +155,8 @@ pub(crate) struct Reactor {
     sizings: IdMap<FetchId, Sizing>,
     targets: IdMap<u64, Damage>,
     flows: IdMap<u64, Flow>,
+    /// Checks a file's readers passed, which its later readers needn't make again.
+    verified: IdMap<u64, Vec<bool>>,
     events: Sender<Event>,
     trust: Trust,
     censuses: IdMap<u64, Auditing>,
@@ -195,6 +197,7 @@ impl Reactor {
             sizings: IdMap::default(),
             targets: IdMap::default(),
             flows: IdMap::default(),
+            verified: IdMap::default(),
             events,
             trust: Trust::default(),
             censuses: IdMap::default(),
@@ -302,10 +305,14 @@ impl Reactor {
                         self.targets.entry(target).or_insert_with(|| Damage::new(layout.size(), &r.holes));
                         self.flows.entry(target).or_default();
                         let window = if background { 1 } else { window };
+                        let mut reader = Reader::new(r, layout, checks, window);
+                        if let Some(passed) = self.verified.get(&target) {
+                            reader.take_passed(passed);
+                        }
                         let open = Open {
                             release,
                             target,
-                            reader: Reader::new(r, layout, checks, window),
+                            reader,
                             waiting: None,
                             background,
                         };
@@ -316,6 +323,7 @@ impl Reactor {
                 Ok(Command::DropTarget(id)) => {
                     self.targets.remove(&id);
                     self.flows.remove(&id);
+                    self.verified.remove(&id);
                 }
                 Ok(Command::Bound { reader, end }) => {
                     if let Some(open) = self.readers.get_mut(&reader) {
