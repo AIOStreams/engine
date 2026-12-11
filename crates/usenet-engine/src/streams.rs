@@ -17,7 +17,7 @@ use usenet::read::{Check, Read, Release};
 /// How long a read may wait for its bytes.
 const DEADLINE: Duration = Duration::from_secs(60);
 /// How often a waiting read checks that its player hasn't left.
-const PROBE: Duration = Duration::from_millis(100);
+const PROBE: Duration = Duration::from_millis(20);
 const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Articles a request's read-ahead may keep in flight.
 pub const WINDOW: u32 = 32;
