@@ -268,11 +268,17 @@ impl Session {
         let now = self.now;
         let open = self.providers[p].conns.len() - 1;
         let slot = self.links[&conn].slot;
+        // Some servers answer their connection limit with a bare 502 too.
+        let refusal = match refusal {
+            Refusal::Denied(line) if self.has_ready(&self.providers[p]) => Refusal::Limit(line),
+            other => other,
+        };
         let why = refusal.to_string();
         self.providers[p].dial_failed(&why, now);
         match refusal {
             Refusal::Limit(_) if self.providers[p].still_counts_closed(now) => self.providers[p].slow_to_release(now),
             Refusal::Limit(_) => self.providers[p].limit_reached(open, now),
+            Refusal::Denied(_) => self.providers[p].cool_down(&why, now),
             Refusal::Credentials(_) => self.providers[p].sign_in_refused(&why, now),
             Refusal::Other(_) => {
                 let options = &self.options;
@@ -367,7 +373,7 @@ impl Session {
                 let why = match reply {
                     Reply::Status(code, line) => {
                         let refusal = Refusal::classify(code, &line, false);
-                        if let Refusal::Limit(_) = refusal {
+                        if let Refusal::Limit(_) | Refusal::Denied(_) = refusal {
                             let open = self.providers[p].conns.len();
                             self.providers[p].limit_reached(open, now);
                         } else {

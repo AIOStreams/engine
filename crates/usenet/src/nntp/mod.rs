@@ -15,6 +15,8 @@ use std::sync::LazyLock;
 pub enum Refusal {
     /// The account's connection limit; transient.
     Limit(String),
+    /// A 502 naming neither a limit nor the credentials.
+    Denied(String),
     Credentials(String),
     Other(String),
 }
@@ -33,8 +35,12 @@ impl Refusal {
         if LIMIT.is_match(&line) {
             return Refusal::Limit(line);
         }
-        if !CREDENTIALS.is_match(&line) && matches!(code, 482 | 502) {
-            return Refusal::Limit(line);
+        if !CREDENTIALS.is_match(&line) {
+            match code {
+                482 => return Refusal::Limit(line),
+                502 => return Refusal::Denied(line),
+                _ => {}
+            }
         }
         if signing_in {
             Refusal::Credentials(line)
@@ -48,6 +54,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::Limit(line) => write!(f, "connection limit: {line}"),
+            Refusal::Denied(line) => write!(f, "access denied: {line}"),
             Refusal::Credentials(line) => write!(f, "sign-in refused: {line}"),
             Refusal::Other(line) => write!(f, "refused: {line}"),
         }

@@ -15,8 +15,8 @@ const DIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// How long after closing connections early a full account is put down to the server
 /// still counting them.
 const REPLACE_GRACE: Duration = Duration::from_secs(10);
-/// A provider that signed in before and then refused sign-in is retried after this,
-/// growing five-fold up to five minutes.
+/// A provider that refuses sign-in after working, or denies access, is retried after
+/// this, growing five-fold up to five minutes.
 const AUTH_RETRY: Duration = Duration::from_secs(60);
 const AUTH_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 const ADDRESS_TTL: Duration = Duration::from_secs(5 * 60);
@@ -45,7 +45,7 @@ enum Auth {
     Fine,
     /// Never signed in: the credentials are wrong until the settings change.
     Refused,
-    /// Signed in before; tried again after `until`.
+    /// Tried again after `until`.
     Cooling { until: Time, wait: Duration },
 }
 
@@ -394,22 +394,25 @@ impl Provider {
     /// Sign-in was refused: wrong credentials if it never worked, else a cool-down.
     pub fn sign_in_refused(&mut self, why: &str, now: Time) {
         self.dial_failed(why, now);
-        self.auth = match self.auth {
-            _ if self.signed_in_at.is_none() => {
-                if self.auth != Auth::Refused {
-                    log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.name);
-                }
-                Auth::Refused
-            }
-            Auth::Cooling { wait, .. } => {
-                let wait = (wait * 5).min(AUTH_RETRY_CAP);
-                Auth::Cooling { until: now + wait, wait }
-            }
+        if self.signed_in_at.is_some() {
+            self.cool_down(why, now);
+            return;
+        }
+        if self.auth != Auth::Refused {
+            log::warn!("{}: sign-in refused, check the credentials: {why}", self.config.name);
+        }
+        self.auth = Auth::Refused;
+    }
+
+    pub fn cool_down(&mut self, why: &str, now: Time) {
+        let wait = match self.auth {
+            Auth::Cooling { wait, .. } => (wait * 5).min(AUTH_RETRY_CAP),
             _ => {
-                log::warn!("{}: sign-in refused after working; retrying in a minute: {why}", self.config.name);
-                Auth::Cooling { until: now + AUTH_RETRY, wait: AUTH_RETRY }
+                log::warn!("{}: retrying in a minute: {why}", self.config.name);
+                AUTH_RETRY
             }
         };
+        self.auth = Auth::Cooling { until: now + wait, wait };
     }
 
     /// The server says the account has no more connections: hold the ceiling at what is
