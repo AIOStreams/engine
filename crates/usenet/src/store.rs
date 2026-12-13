@@ -5,7 +5,7 @@ use crate::archive::crypto::{Keys, decrypt_cbc};
 use crate::archive::{Crypt, Need, Source, Stop};
 use crate::article::Article;
 use crate::fetch::FetchError;
-use crate::layout::{Decrypt, Layout};
+use crate::layout::{Decrypt, Layout, overlaps};
 use crate::nzb::{File, Nzb};
 use crate::read::Chunk;
 use serde::{Deserialize, Serialize};
@@ -378,43 +378,26 @@ impl Store {
         if start >= end {
             return Ok(Cow::Borrowed(&[]));
         }
+        let mut out: Vec<Cow<[u8]>> = Vec::new();
         match layout {
             Layout::Pieces(pieces) => {
-                let mut out: Vec<Cow<[u8]>> = Vec::new();
-                let mut base = 0;
-                for p in pieces {
-                    let p_end = base + p.len;
-                    if start < p_end && end > base {
-                        let from = start.max(base);
-                        let to = end.min(p_end);
-                        out.push(self.read_posted(p.file, p.offset + from - base, to - from)?);
-                    }
-                    base = p_end;
-                    if base >= end {
-                        break;
-                    }
+                for (i, from, len) in overlaps(pieces.iter().map(|p| p.len), start, end) {
+                    out.push(self.read_posted(pieces[i].file, pieces[i].offset + from, len)?);
                 }
-                Ok(join(out))
             }
             Layout::Slice(parent, pieces) => {
-                let mut out: Vec<Cow<[u8]>> = Vec::new();
-                let mut base = 0;
-                for p in pieces {
-                    let p_end = base + p.len;
-                    if start < p_end && end > base {
-                        let from = start.max(base);
-                        let to = end.min(p_end);
-                        out.push(self.read(parent, p.offset + from - base, to - from, keys)?);
-                    }
-                    base = p_end;
-                    if base >= end {
-                        break;
-                    }
+                for (i, from, len) in overlaps(pieces.iter().map(|p| p.len), start, end) {
+                    out.push(self.read(parent, pieces[i].offset + from, len, keys)?);
                 }
-                Ok(join(out))
             }
-            Layout::Decrypt(d) => self.read_decrypted(d, start, end - start, keys).map(Cow::Owned),
+            Layout::Join(parts) => {
+                for (i, from, len) in overlaps(parts.iter().map(Layout::size), start, end) {
+                    out.push(self.read(&parts[i], from, len, keys)?);
+                }
+            }
+            Layout::Decrypt(d) => return self.read_decrypted(d, start, end - start, keys).map(Cow::Owned),
         }
+        Ok(join(out))
     }
 
     /// Up to `max` bytes of `layout` from `start`, as far as they are in hand without a

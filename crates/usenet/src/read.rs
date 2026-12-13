@@ -8,7 +8,7 @@ use crate::archive::rar::{self, Walk};
 use crate::archive::{Crypt, Stop};
 use crate::article::{Article, Keep};
 use crate::fetch::{FetchError, Priority, Request};
-use crate::layout::Layout;
+use crate::layout::{Layout, overlaps};
 use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
 use crate::store::{Byte, Grid, Posted, Store, View, ZEROS, view_span};
@@ -603,7 +603,7 @@ fn guards(layout: &Layout, checks: &[Check]) -> Vec<Guard> {
             }
             _ => return Vec::new(),
         },
-        Layout::Slice(..) => return Vec::new(),
+        Layout::Slice(..) | Layout::Join(_) => return Vec::new(),
     };
     let size = layout.size();
     let mut out = Vec::new();
@@ -651,6 +651,16 @@ fn target_range(layout: &Layout, file: u32, from: u64, to: u64) -> Option<(u64, 
             let (a, b) = target_range(parent, file, from, to)?;
             place(pieces, &|_| Some((a, b)))
         }
+        Layout::Join(parts) => {
+            let mut base = 0;
+            for part in parts {
+                if let Some((a, b)) = target_range(part, file, from, to) {
+                    return Some((base + a, base + b));
+                }
+                base += part.size();
+            }
+            None
+        }
         Layout::Decrypt(d) => {
             let (a, b) = target_range(&d.cipher, file, from, to)?;
             let skip = match d.crypt {
@@ -672,22 +682,19 @@ fn posted_runs(layout: &Layout, start: u64, len: u64, out: &mut Vec<(u32, u64, u
         return;
     }
     match layout {
-        Layout::Pieces(pieces) | Layout::Slice(_, pieces) => {
-            let mut base = 0;
-            for p in pieces {
-                let p_end = base + p.len;
-                if start < p_end && end > base {
-                    let from = start.max(base) - base;
-                    let to = end.min(p_end) - base;
-                    match layout {
-                        Layout::Slice(parent, _) => posted_runs(parent, p.offset + from, to - from, out),
-                        _ => out.push((p.file, p.offset + from, to - from)),
-                    }
-                }
-                base = p_end;
-                if base >= end {
-                    break;
-                }
+        Layout::Pieces(pieces) => {
+            for (i, from, len) in overlaps(pieces.iter().map(|p| p.len), start, end) {
+                out.push((pieces[i].file, pieces[i].offset + from, len));
+            }
+        }
+        Layout::Slice(parent, pieces) => {
+            for (i, from, len) in overlaps(pieces.iter().map(|p| p.len), start, end) {
+                posted_runs(parent, pieces[i].offset + from, len, out);
+            }
+        }
+        Layout::Join(parts) => {
+            for (i, from, len) in overlaps(parts.iter().map(Layout::size), start, end) {
+                posted_runs(&parts[i], from, len, out);
             }
         }
         Layout::Decrypt(d) => {

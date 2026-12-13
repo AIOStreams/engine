@@ -12,6 +12,8 @@ pub enum Layout {
     Decrypt(Box<Decrypt>),
     /// Runs of a layout that can't be flattened into posted files because it decrypts.
     Slice(Box<Layout>, Vec<Piece>),
+    /// Layouts read one after another: runs of volumes that each decrypt on their own.
+    Join(Vec<Layout>),
 }
 
 /// A run of bytes: of a posted file in `Pieces`, of the parent layout in `Slice`.
@@ -43,6 +45,19 @@ impl Layout {
         }])
     }
 
+    /// Layouts read one after another, as one: posted runs stay `Pieces`, and parts that
+    /// decrypt make a `Join`.
+    pub fn joined(mut parts: Vec<Layout>) -> Layout {
+        if parts.iter().all(|p| matches!(p, Layout::Pieces(_))) {
+            let pieces = parts.into_iter().flat_map(|p| if let Layout::Pieces(p) = p { p } else { Vec::new() });
+            return Layout::Pieces(pieces.collect());
+        }
+        match parts.len() {
+            1 => parts.remove(0),
+            _ => Layout::Join(parts),
+        }
+    }
+
     /// The posted files its bytes come from.
     pub fn files(&self) -> Vec<u32> {
         let mut out = Vec::new();
@@ -57,6 +72,7 @@ impl Layout {
             Layout::Pieces(pieces) => out.extend(pieces.iter().map(|p| p.file)),
             Layout::Decrypt(d) => d.cipher.collect_files(out),
             Layout::Slice(parent, _) => parent.collect_files(out),
+            Layout::Join(parts) => parts.iter().for_each(|part| part.collect_files(out)),
         }
     }
 
@@ -64,6 +80,7 @@ impl Layout {
         match self {
             Layout::Pieces(pieces) | Layout::Slice(_, pieces) => pieces.iter().map(|p| p.len).sum(),
             Layout::Decrypt(d) => d.size,
+            Layout::Join(parts) => parts.iter().map(Layout::size).sum(),
         }
     }
 
@@ -72,6 +89,7 @@ impl Layout {
             Layout::Pieces(pieces) => pieces.iter().any(|p| p.inferred),
             Layout::Slice(parent, pieces) => parent.inferred() || pieces.iter().any(|p| p.inferred),
             Layout::Decrypt(d) => d.cipher.inferred(),
+            Layout::Join(parts) => parts.iter().any(Layout::inferred),
         }
     }
 
@@ -114,4 +132,23 @@ impl Layout {
         }
         Layout::Pieces(out)
     }
+}
+
+/// Where `[start, end)` meets consecutive spans of `lens` bytes: each span's index, and
+/// the offset and length within it.
+pub(crate) fn overlaps(lens: impl IntoIterator<Item = u64>, start: u64, end: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+    let mut lens = lens.into_iter().enumerate();
+    let mut base = 0;
+    std::iter::from_fn(move || {
+        while base < end {
+            let (i, len) = lens.next()?;
+            let (lo, hi) = (base, base + len);
+            base = hi;
+            if start < hi {
+                let from = start.max(lo);
+                return Some((i, from - lo, end.min(hi) - from));
+            }
+        }
+        None
+    })
 }

@@ -17,7 +17,7 @@ use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Release, Saved};
 
 /// Records of another version are imported again from their NZB.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub(crate) struct Releases {
     dir: PathBuf,

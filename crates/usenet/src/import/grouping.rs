@@ -445,39 +445,19 @@ impl Import {
     /// Where an entry of set `s` has its bytes.
     pub(super) fn entry_layout(&self, s: usize, e: &Entry) -> Layout {
         let volumes = self.sets[s].kind.volumes();
-        let mut pieces: Vec<Piece> = Vec::new();
-        let mut slices: Vec<Layout> = Vec::new();
-        for run in &e.runs {
-            let piece = Piece {
-                file: 0,
-                offset: run.offset,
-                len: run.len,
-                inferred: run.inferred,
-            };
-            match volumes[run.member as usize].layout.slice(&[piece]) {
-                Layout::Pieces(p) => pieces.extend(p),
-                other => slices.push(other),
-            }
-        }
-        let cipher = if slices.is_empty() {
-            Layout::Pieces(pieces)
-        } else {
-            // Volumes read through decryption (an encrypted archive holding an archive):
-            // rare enough to read volume by volume.
-            let parent = &volumes[e.runs[0].member as usize].layout;
-            Layout::Slice(
-                Box::new(parent.clone()),
-                e.runs
-                    .iter()
-                    .map(|r| Piece {
+        let cipher = Layout::joined(
+            e.runs
+                .iter()
+                .map(|run| {
+                    volumes[run.member as usize].layout.slice(&[Piece {
                         file: 0,
-                        offset: r.offset,
-                        len: r.len,
-                        inferred: r.inferred,
-                    })
-                    .collect(),
-            )
-        };
+                        offset: run.offset,
+                        len: run.len,
+                        inferred: run.inferred,
+                    }])
+                })
+                .collect(),
+        );
         match &e.crypt {
             Some(crypt) => Layout::Decrypt(Box::new(Decrypt {
                 cipher,

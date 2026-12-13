@@ -102,5 +102,6 @@ fn layout_json(layout: &Layout) -> Value {
             "slice": layout_json(parent),
             "pieces": pieces.iter().map(|p| json!([p.offset, p.len, p.inferred])).collect::<Vec<_>>(),
         }),
+        Layout::Join(parts) => json!({ "join": parts.iter().map(layout_json).collect::<Vec<_>>() }),
     }
 }
