@@ -118,54 +118,27 @@ impl Handoff {
             }
             return;
         }
+        // Node sends a stream without its socket once the player has hung up.
+        if message["type"] == "stream" {
+            self.send(&json!({ "type": "closed", "id": message["id"], "bytes": 0 }));
+            return;
+        }
         let key = message["key"].as_str().map(str::to_string);
         match message["cmd"].as_str() {
             Some("NODE_HANDLE") => {
-                let Some(socket) = sockets.pop_front() else {
-                    log::warn!("a handed socket's message came without it");
-                    return;
-                };
+                // Node holds back every later socket until this one is acknowledged.
                 self.send(&json!({ "cmd": "NODE_HANDLE_ACK" }));
-                let handed: Handed = match serde_json::from_value(message["msg"].clone()) {
-                    Ok(handed) => handed,
-                    Err(e) => {
-                        log::warn!("a handed socket came with an unreadable message: {e}");
-                        return;
+                let socket = sockets.pop_front();
+                match (socket, serde_json::from_value::<Handed>(message["msg"].clone())) {
+                    (Some(socket), Ok(handed)) => self.serve(socket, handed, key, api),
+                    (socket, handed) => {
+                        match handed {
+                            Ok(_) => log::warn!("a handed socket's message came without it"),
+                            Err(e) => log::warn!("a handed socket came with an unreadable message: {e}"),
+                        }
+                        drop(socket);
+                        self.send(&json!({ "type": "closed", "id": message["msg"]["id"], "bytes": 0 }));
                     }
-                };
-                if let Some(key) = &key {
-                    self.servers.lock().unwrap().entry(key.clone()).or_default().open += 1;
-                }
-                let progress = Arc::new(Progress::default());
-                let name = handed.id.to_string();
-                self.live.lock().unwrap().insert(
-                    name.clone(),
-                    Live {
-                        id: handed.id.clone(),
-                        progress: progress.clone(),
-                        reported: (0, 0),
-                        socket: socket.try_clone().ok(),
-                    },
-                );
-                let (handoff, api) = (self.clone(), api.clone());
-                let spawned = thread::Builder::new().name("stream-handed".into()).spawn(move || {
-                    // Caught so the copy of the socket kept for stopping it is let go.
-                    let served = panic::catch_unwind(AssertUnwindSafe(|| {
-                        let request = Request::new(&handed.method, &handed.path, handed.headers);
-                        let reply = api.answer(&request);
-                        stream::serve_handed(socket, request, reply, &handed.extra, &progress)
-                    }));
-                    match served {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => log::debug!("handed stream ended: {e}"),
-                        Err(_) => log::warn!("a handed stream failed: {}", handed.path),
-                    }
-                    let (start, bytes) = (progress.start.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed));
-                    log::debug!("{} {}: {bytes} bytes from {start}", handed.method, handed.path);
-                    handoff.closed(&name, handed.id, &progress, key);
-                });
-                if let Err(e) = spawned {
-                    log::warn!("no thread for a handed socket: {e}");
                 }
             }
             // Node's server closing, or counting its connections, asks about those handed over.
@@ -187,6 +160,48 @@ impl Handoff {
                 self.send(&json!({ "cmd": "NODE_SOCKET_COUNT", "key": key, "count": count }));
             }
             _ => {}
+        }
+    }
+
+    /// Answers a handed socket's request on a thread of its own.
+    fn serve(self: &Arc<Self>, socket: TcpStream, handed: Handed, key: Option<String>, api: &Arc<Api>) {
+        if let Some(key) = &key {
+            self.servers.lock().unwrap().entry(key.clone()).or_default().open += 1;
+        }
+        let progress = Arc::new(Progress::default());
+        let name = handed.id.to_string();
+        let id = handed.id.clone();
+        self.live.lock().unwrap().insert(
+            name.clone(),
+            Live {
+                id: id.clone(),
+                progress: progress.clone(),
+                reported: (0, 0),
+                socket: socket.try_clone().ok(),
+            },
+        );
+        let spawned = thread::Builder::new().name("stream-handed".into()).spawn({
+            let (handoff, api, progress, name, key) = (self.clone(), api.clone(), progress.clone(), name.clone(), key.clone());
+            move || {
+                // Caught so the copy of the socket kept for stopping it is let go.
+                let served = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let request = Request::new(&handed.method, &handed.path, handed.headers);
+                    let reply = api.answer(&request);
+                    stream::serve_handed(socket, request, reply, &handed.extra, &progress)
+                }));
+                match served {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::debug!("handed stream ended: {e}"),
+                    Err(_) => log::warn!("a handed stream failed: {}", handed.path),
+                }
+                let (start, bytes) = (progress.start.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed));
+                log::debug!("{} {}: {bytes} bytes from {start}", handed.method, handed.path);
+                handoff.closed(&name, handed.id, &progress, key);
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("no thread for a handed socket: {e}");
+            self.closed(&name, id, &progress, key);
         }
     }
 
