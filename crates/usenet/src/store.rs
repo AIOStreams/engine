@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// The most a view of a slice or a decrypted file assembles at once.
@@ -235,10 +236,16 @@ impl Posted {
     /// The segment holding byte `at`: one in hand that covers it, else where the grid
     /// puts it.
     pub fn segment_at(&self, at: u64) -> u32 {
+        self.place(at).0
+    }
+
+    /// `segment_at`'s answer, and the segments from the grid's guess to it, all in hand but
+    /// the answer.
+    pub fn place(&self, at: u64) -> (u32, RangeInclusive<u32>) {
         for (&segment, a) in &self.articles {
             let (from, to) = a.range.unwrap_or((0, a.size));
             if from <= at && at < to {
-                return segment;
+                return (segment, segment..=segment);
             }
         }
         let before = match (self.part.or(self.hint), self.size()) {
@@ -262,12 +269,12 @@ impl Posted {
                 break;
             };
             if up.is_some_and(|was| was != step) {
-                return s + u32::from(step);
+                return (s + u32::from(step), guess.min(s)..=guess.max(s));
             }
             up = Some(step);
             s = if step { s + 1 } else { s - 1 };
         }
-        s
+        (s, guess.min(s)..=guess.max(s))
     }
 
     pub fn byte(&self, at: u64) -> Byte<'_> {

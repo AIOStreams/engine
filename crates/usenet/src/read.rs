@@ -541,8 +541,9 @@ impl Reader {
     }
 
     /// The articles holding the next `span` bytes from the position, in order, up to
-    /// the request's end. A file whose articles' lengths are unknown ends the plan at its
-    /// first guessed article: where the rest lie depends on what that one shows.
+    /// the request's end, then those in hand that placed them. A file whose articles'
+    /// lengths are unknown ends the plan at its first guessed article: where the rest lie
+    /// depends on what that one shows.
     fn plan(&self, span: u64) -> Vec<Part> {
         let span = span.min(self.end.saturating_sub(self.pos));
         let mut runs = Vec::new();
@@ -556,14 +557,12 @@ impl Reader {
         let mut out: Vec<Part> = Vec::new();
         for (file, start, len) in runs {
             let posted = &self.store.files[file as usize];
-            let first = posted.segment_at(start);
-            if posted.part.or(posted.hint).is_none() && !posted.articles.contains_key(&first) {
-                if out.last() != Some(&Part { file, segment: first }) {
-                    out.push(Part { file, segment: first });
-                }
-                break;
-            }
-            let last = posted.segment_at(start + len.max(1) - 1).max(first);
+            let (first, placed) = posted.place(start);
+            let blind = posted.part.or(posted.hint).is_none() && !posted.articles.contains_key(&first);
+            let last = match blind {
+                true => first,
+                false => posted.segment_at(start + len.max(1) - 1).max(first),
+            };
             for segment in first..=last {
                 if segment > first && posted.is_spare(segment) {
                     continue;
@@ -573,6 +572,12 @@ impl Reader {
                 if out.last() != Some(&part) {
                     out.push(part);
                 }
+            }
+            // Dropped, they would move the start back, and a narrow plan would fetch and
+            // drop them in turn.
+            out.extend(placed.filter(|s| !(first..=last).contains(s)).map(|segment| Part { file, segment }));
+            if blind {
+                break;
             }
         }
         out
