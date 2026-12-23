@@ -116,12 +116,12 @@ impl Entry {
     pub fn reason(&self) -> Option<Reason> {
         if self.incomplete {
             Some(Reason::Incomplete)
-        } else if self.encrypted && self.crypt.is_none() {
-            Some(Reason::Encrypted)
         } else if self.solid {
             Some(Reason::Solid)
         } else if !self.stored {
             Some(Reason::Compressed)
+        } else if self.encrypted && self.crypt.is_none() {
+            Some(Reason::Encrypted)
         } else {
             None
         }
