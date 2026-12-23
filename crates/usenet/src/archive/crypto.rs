@@ -148,6 +148,10 @@ fn rar4_key_iv(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
     for round in 0..RAR4_ROUNDS {
         unit[counter..].copy_from_slice(&round.to_le_bytes()[..3]);
         hash.update(&unit);
+        let buffered = round as usize * unit.len() % 64;
+        if let Some(direct) = unit[..counter].get_mut(64 - buffered..) {
+            direct.as_chunks_mut().0.iter_mut().for_each(expand);
+        }
         if round % interval == 0 {
             iv[(round / interval) as usize] = hash.clone().finalize()[19];
         }
@@ -160,6 +164,21 @@ fn rar4_key_iv(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
         }
     }
     (key, iv)
+}
+
+/// Overwrites a block with the last 16 words of its SHA-1 message schedule, as unrar does
+/// to each whole block it hashes straight from the password; archives' keys depend on it.
+fn expand(block: &mut [u8; 64]) {
+    let mut w = [0u32; 16];
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for i in 16..80 {
+        w[i % 16] = (w[(i - 3) % 16] ^ w[(i - 8) % 16] ^ w[(i - 14) % 16] ^ w[i % 16]).rotate_left(1);
+    }
+    for (bytes, word) in block.as_chunks_mut().0.iter_mut().zip(w) {
+        *bytes = word.to_le_bytes();
+    }
 }
 
 /// 7z: SHA-256 over `2^cycles` rounds of salt, UTF-16LE password and a 64-bit counter;
