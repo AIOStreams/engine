@@ -1,4 +1,11 @@
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use std::net::{Ipv4Addr, SocketAddrV6};
+
+/// Apple systems have no `/proc/net/route`: their routing table is read through `sysctl`.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
+mod routes;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub(super) use routes::{default_gateway, default_gateway_v6};
 
 /// The default route's next hop, where the system can say.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -26,7 +33,14 @@ pub(super) fn default_gateway() -> Option<Ipv4Addr> {
     (!hop.is_unspecified()).then_some(hop)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    windows
+)))]
 pub(super) fn default_gateway() -> Option<Ipv4Addr> {
     None
 }
@@ -88,7 +102,14 @@ pub(super) fn default_gateway_v6(port: u16) -> Option<SocketAddrV6> {
     (!hop.is_unspecified()).then(|| SocketAddrV6::new(hop, port, 0, route.InterfaceIndex))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    windows
+)))]
 pub(super) fn default_gateway_v6(_: u16) -> Option<SocketAddrV6> {
     None
 }
