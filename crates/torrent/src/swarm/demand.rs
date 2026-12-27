@@ -11,7 +11,7 @@ const MIN_URGENT: u64 = 2 << 20;
 const READ_AHEAD_SECS: u64 = 60;
 /// What a read with no bitrate fetches ahead: seconds of its own pace, and at least this.
 const PACE_AHEAD_SECS: f64 = 2.0;
-const PACE_FLOOR: u64 = 32 << 20;
+const PACE_FLOOR: u64 = 128 << 20;
 /// Seconds behind a player kept for it to go back to.
 const BEHIND_SECS: u64 = 10;
 const HEAD: u64 = 2 << 20;
