@@ -3,6 +3,7 @@
 
 use super::config::Provider;
 use super::*;
+use std::io;
 use std::sync::mpsc::channel;
 use std::time::Instant;
 use usenet_engine::Options;
@@ -32,10 +33,19 @@ fn refusal(engine: &Engine, error: Option<String>) -> Value {
     json!({ "ok": false, "code": code, "error": error })
 }
 
+/// On the usenet engine's route.
+fn engine(config: ProviderConfig) -> io::Result<Engine> {
+    let options = Options {
+        route: Some(crate::route("USENET")?),
+        ..Options::default()
+    };
+    Engine::start(vec![config], options)
+}
+
 /// Signs in and asks the server's clock: the time of a second ask, once the connection is
 /// up, is the provider's response time.
 pub(super) fn test(provider: &Provider) -> Value {
-    let engine = match Engine::start(vec![provider.engine_config(0)], Options::default()) {
+    let engine = match engine(provider.engine_config(0)) {
         Ok(engine) => engine,
         Err(e) => return json!({ "ok": false, "code": "unknown", "error": e.to_string() }),
     };
@@ -72,7 +82,7 @@ pub(super) fn speed_test(request: SpeedTest) -> Result<Value, Failure> {
     }
     let config = request.provider.engine_config(0);
     let width = config.connections.max(1) * config.pipeline.max(1);
-    let engine = Engine::start(vec![config], Options::default()).map_err(|e| Failure(500, e.to_string()))?;
+    let engine = engine(config).map_err(|e| Failure(500, e.to_string()))?;
     let (done, results) = channel();
     let fetch = |i: usize| {
         let request = Fetch {
