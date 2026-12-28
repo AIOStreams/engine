@@ -1,7 +1,7 @@
-//! Per-release provider order: a provider that answers 430 for much of one release goes
-//! behind the others for that release only, and comes back once it serves nearly
-//! everything again. Cumulative counts make the demotion sticky, so it doesn't flap as
-//! playback crosses present and missing runs.
+//! Per-release provider order: a provider that answers 430 for several of a release's
+//! articles in a row goes behind the others for that release. It is still asked first now
+//! and then, less often while it keeps missing, and takes its place back once it serves
+//! twice in a row.
 
 use crate::Time;
 use crate::nzb::ContentHash;
@@ -10,9 +10,10 @@ use std::time::Duration;
 
 const TTL: Duration = Duration::from_secs(30 * 60);
 const RELEASES: usize = 512;
-const MIN_SAMPLES: u32 = 4;
-const DEMOTE_AT: f64 = 0.3;
-const RECOVER_AT: f64 = 0.12;
+const MISSES_TO_HOLD_BACK: u32 = 4;
+const SERVES_TO_RESTORE: u32 = 2;
+const FIRST_PROBE: u32 = 4;
+const LAST_PROBE: u32 = 32;
 
 #[derive(Default)]
 pub struct Affinity {
@@ -28,9 +29,12 @@ struct Entry {
 
 #[derive(Default)]
 struct Stat {
-    served: u32,
-    missed: u32,
-    demoted: bool,
+    misses: u32,
+    serves: u32,
+    held_back: bool,
+    probe_every: u32,
+    until_probe: u32,
+    unanswered_probes: u32,
 }
 
 /// What a provider did with one of a release's articles. A STAT saying present is not
@@ -55,17 +59,35 @@ impl Affinity {
         entry.at = now;
         let stat = entry.providers.entry(provider).or_default();
         match outcome {
-            Outcome::Served => stat.served += 1,
-            Outcome::Missed => stat.missed += 1,
-        }
-        let attempts = stat.served + stat.missed;
-        let ratio = stat.missed as f64 / attempts as f64;
-        if !stat.demoted && attempts >= MIN_SAMPLES && ratio >= DEMOTE_AT {
-            stat.demoted = true;
-            log::debug!("provider {provider} demoted for {release}: {} of {attempts} missing", stat.missed);
-        } else if stat.demoted && ratio <= RECOVER_AT {
-            stat.demoted = false;
-            log::debug!("provider {provider} back in order for {release}");
+            Outcome::Served => {
+                stat.misses = 0;
+                if stat.held_back {
+                    stat.unanswered_probes = stat.unanswered_probes.saturating_sub(1);
+                    stat.serves += 1;
+                    stat.until_probe = 0;
+                    if stat.serves >= SERVES_TO_RESTORE {
+                        stat.held_back = false;
+                        log::debug!("provider {provider} back in order for {release}");
+                    }
+                }
+            }
+            Outcome::Missed => {
+                stat.serves = 0;
+                stat.misses += 1;
+                if stat.held_back {
+                    if stat.unanswered_probes > 0 {
+                        stat.unanswered_probes -= 1;
+                        stat.probe_every = (stat.probe_every * 2).min(LAST_PROBE);
+                        stat.until_probe = stat.probe_every;
+                    }
+                } else if stat.misses >= MISSES_TO_HOLD_BACK {
+                    stat.held_back = true;
+                    stat.unanswered_probes = 0;
+                    stat.probe_every = FIRST_PROBE;
+                    stat.until_probe = FIRST_PROBE;
+                    log::debug!("provider {provider} held back for {release}: {} missing in a row", stat.misses);
+                }
+            }
         }
         if self.order.len() > RELEASES
             && let Some(oldest) = self.order.pop_front()
@@ -74,11 +96,23 @@ impl Affinity {
         }
     }
 
-    pub fn is_demoted(&self, release: ContentHash, provider: usize, now: Time) -> bool {
-        self.releases
-            .get(&release)
+    /// Whether the provider keeps its place for the release's next article.
+    pub fn in_place(&mut self, release: ContentHash, provider: usize, now: Time) -> bool {
+        let Some(stat) = self
+            .releases
+            .get_mut(&release)
             .filter(|e| now.since(e.at) <= TTL)
-            .and_then(|e| e.providers.get(&provider))
-            .is_some_and(|s| s.demoted)
+            .and_then(|e| e.providers.get_mut(&provider))
+            .filter(|s| s.held_back)
+        else {
+            return true;
+        };
+        if stat.until_probe == 0 {
+            stat.until_probe = stat.probe_every;
+            stat.unanswered_probes += 1;
+            return true;
+        }
+        stat.until_probe -= 1;
+        false
     }
 }

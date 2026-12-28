@@ -7,8 +7,8 @@ use crate::nzb::ContentHash;
 use std::cmp::Ordering;
 
 /// Primaries then backups. Within each, the healthy ones, or only when none is, the
-/// tripped ones, by `compare`; then those demoted for the release go last.
-pub fn candidates(providers: &[Provider], affinity: &Affinity, release: Option<ContentHash>, now: Time) -> Vec<usize> {
+/// tripped ones, by `compare`; then those held back for the release go last.
+pub fn candidates(providers: &[Provider], affinity: &mut Affinity, release: Option<ContentHash>, now: Time) -> Vec<usize> {
     let mut order = Vec::with_capacity(providers.len());
     for backup in [false, true] {
         let tier: Vec<usize> = (0..providers.len())
@@ -19,28 +19,26 @@ pub fn candidates(providers: &[Provider], affinity: &Affinity, release: Option<C
         chosen.sort_by(|&a, &b| compare(&providers[a], &providers[b], now));
         order.extend(chosen);
     }
-    if let Some(release) = release
-        && order.len() > 1
-    {
-        order.sort_by_key(|&i| affinity.is_demoted(release, i, now));
+    match release {
+        Some(release) if order.len() > 1 => {
+            let (mut kept, held): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|&i| affinity.in_place(release, i, now));
+            kept.extend(held);
+            kept
+        }
+        _ => order,
     }
-    order
 }
 
-/// Configured priority; then a provider missing much more content than the other;
-/// then one with room and no measurement yet, so every provider gets measured; then
-/// one with room over a full one; then the least backlog for its measured speed, or
-/// the most room while neither is measured; then the faster to serve.
+/// Configured priority; then one with room and no measurement yet, so every provider
+/// gets measured; then one with room over a full one; then the least backlog for its
+/// measured speed, or the most room while neither is measured; then the faster to serve.
 fn compare(a: &Provider, b: &Provider, now: Time) -> Ordering {
     let by_priority = a.config.priority.cmp(&b.config.priority);
     if by_priority != Ordering::Equal {
         return by_priority;
     }
-    let (a_miss, a_rate, a_ms) = a.measures();
-    let (b_miss, b_rate, b_ms) = b.measures();
-    if (a_miss - b_miss).abs() > 0.2 {
-        return a_miss.total_cmp(&b_miss);
-    }
+    let (a_rate, a_ms) = a.measures();
+    let (b_rate, b_ms) = b.measures();
     let (a_free, b_free) = (a.free_slots(now), b.free_slots(now));
     let a_unmeasured = a_rate == 0.0 && a_free > 0;
     let b_unmeasured = b_rate == 0.0 && b_free > 0;

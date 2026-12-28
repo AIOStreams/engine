@@ -105,7 +105,6 @@ pub struct Provider {
     rested: bool,
     dial_after: Time,
     service_ms: f64,
-    miss_rate: f64,
     /// Bytes per millisecond of one transfer.
     throughput: f64,
     /// Milliseconds a connection takes to open and sign in.
@@ -142,7 +141,6 @@ impl Provider {
             rested: false,
             dial_after: Time::ZERO,
             service_ms: 0.0,
-            miss_rate: 0.0,
             throughput: 0.0,
             dial_ms: 0.0,
             early: EarlyCloses {
@@ -469,11 +467,6 @@ impl Provider {
             let rate = bytes as f64 / ms;
             self.throughput = if self.throughput == 0.0 { rate } else { self.throughput * 0.8 + rate * 0.2 };
         }
-        self.miss_rate *= 0.8;
-    }
-
-    pub fn answered_missing(&mut self) {
-        self.miss_rate = self.miss_rate * 0.8 + 0.2;
     }
 
     /// Raises a throttled connection ceiling a step when due.
@@ -498,8 +491,8 @@ impl Provider {
         ahead.chain(self.throttle_step_at).min()
     }
 
-    /// Miss rate, bytes a millisecond, and milliseconds an article takes.
-    pub fn measures(&self) -> (f64, f64, f64) {
-        (self.miss_rate, self.throughput, self.service_ms)
+    /// Bytes a millisecond, and milliseconds an article takes.
+    pub fn measures(&self) -> (f64, f64) {
+        (self.throughput, self.service_ms)
     }
 }

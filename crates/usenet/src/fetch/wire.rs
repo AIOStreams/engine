@@ -357,9 +357,7 @@ impl Session {
                 self.fail_over(flight_id, false);
             }
             Reply::Missing => {
-                let provider = &mut self.providers[p];
-                provider.answered_missing();
-                provider.counters.missing += 1;
+                self.providers[p].counters.missing += 1;
                 if let Some(release) = release {
                     self.affinity.record(release, p, Outcome::Missed, now);
                 }

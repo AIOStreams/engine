@@ -391,7 +391,7 @@ impl Session {
             return fetch;
         }
         let flight_id = self.id();
-        let candidates = order::candidates(&self.providers, &self.affinity, request.release, now);
+        let candidates = order::candidates(&self.providers, &mut self.affinity, request.release, now);
         let key = DiskKey::of(&request.id);
         let stored = match self.local.contains(&key) {
             true => Some(Stored::Kept(key)),
@@ -564,7 +564,7 @@ impl Session {
         let mut doomed: Vec<(usize, u64)> = Vec::new();
         for (p, provider) in self.providers.iter().enumerate() {
             let Some(dial_ms) = provider.dial_ms() else { continue };
-            let (_, provider_pace, _) = provider.measures();
+            let (provider_pace, _) = provider.measures();
             let mut slow: Vec<(f64, u64)> = Vec::new();
             for &conn in &provider.conns {
                 let link = &self.links[&conn];
@@ -797,7 +797,7 @@ impl Session {
                     busy: p.in_flight,
                     queued: p.queued(),
                     tripped: p.tripped(now),
-                    rate: (p.measures().1 * 1000.0) as u64,
+                    rate: (p.measures().0 * 1000.0) as u64,
                     last_dial_error: p.last_dial_error.clone(),
                     dial_failed_ago: p.last_dial_error.as_ref().map(|_| now.since(p.dial_failed_at)),
                     signed_in_ago: p.signed_in_at.map(|at| now.since(at)),
