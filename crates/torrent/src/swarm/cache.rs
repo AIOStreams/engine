@@ -269,7 +269,14 @@ impl Torrent {
         let Some(meta) = self.meta.as_ref() else {
             return;
         };
-        self.cached.written(meta.piece_size(piece) as u64);
+        let piece_length = u64::from(meta.piece_length());
+        let fill_blocked = self.is_filling() && !self.cached.has_room_to_write(piece_length);
+        self.cached.written(u64::from(meta.piece_size(piece)));
+        // Background requests can resume now that the write backlog has room.
+        if fill_blocked && self.cached.has_room_to_write(piece_length) {
+            self.wants_dirty = true;
+            self.assign_due = true;
+        }
         if ok || !self.cached.remove(piece) {
             return;
         }
@@ -330,5 +337,50 @@ impl Torrent {
         self.wants_dirty = true;
         self.assign_due = true;
         self.report_readable(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Keep, Torrent, Totals};
+    use crate::metainfo::tests::torrent;
+    use crate::rand::Rng;
+    use crate::{Config, Profile, Source, Time};
+
+    #[test]
+    fn background_download_resumes_when_disk_writes_make_room() {
+        let piece_length = 2 << 20;
+        let source = Source::torrent(&torrent(&[("video.mkv", 64 << 20)], piece_length)).unwrap();
+        let mut swarm = Torrent::new(
+            source,
+            &Config::new(Profile::Server),
+            &mut Rng::new(0),
+            Time::ZERO,
+        );
+        let mut keep = Keep::new(None, Totals::default());
+        keep.resolve(swarm.meta.as_ref().unwrap());
+        swarm.keep = Some(keep);
+        swarm.cache_open = true;
+
+        let mut next_piece = 0;
+        while swarm.cached.has_room_to_write(u64::from(piece_length)) {
+            swarm.cached.writing(next_piece, u64::from(piece_length));
+            next_piece += 1;
+        }
+        let memory = 128 << 20;
+        swarm.assign_due = false;
+        swarm.refresh_wants(memory);
+        assert!(swarm.wants.is_empty());
+
+        swarm.written(0, true);
+        assert!(swarm.assign_due());
+        swarm.refresh_wants(memory);
+        assert_eq!(swarm.wants.first().map(|want| want.piece), Some(next_piece));
+
+        // Further writes should not trigger another pass while there is already room.
+        swarm.assign_due = false;
+        swarm.written(1, true);
+        assert!(!swarm.assign_due());
+        assert!(!swarm.wants_dirty);
     }
 }
