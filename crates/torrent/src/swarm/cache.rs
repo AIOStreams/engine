@@ -269,7 +269,13 @@ impl Torrent {
         let Some(meta) = self.meta.as_ref() else {
             return;
         };
+        let piece_length = meta.piece_length() as u64;
+        let fill_blocked = self.is_filling() && !self.cached.has_room_to_write(piece_length);
         self.cached.written(meta.piece_size(piece) as u64);
+        if fill_blocked && self.cached.has_room_to_write(piece_length) {
+            self.wants_dirty = true;
+            self.assign_due = true;
+        }
         if ok || !self.cached.remove(piece) {
             return;
         }
