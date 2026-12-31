@@ -183,6 +183,7 @@ impl Torrent {
         ctx: &mut Ctx,
     ) -> Read {
         self.last_used = ctx.now;
+        self.time(stream);
         let Some(s) = self.streams.iter_mut().find(|s| s.id == stream) else {
             return Read::Failed(Failure::Closed);
         };

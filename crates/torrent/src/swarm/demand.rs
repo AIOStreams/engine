@@ -75,6 +75,8 @@ pub(crate) struct Stream {
     pub fill_mark: Option<(Time, u64)>,
     /// Bytes a second the end of the data held in order moved over the last window.
     pub filling: Option<f64>,
+    /// Where in the file its duration is looked for, until it is found.
+    pub timing: Option<u64>,
 }
 
 /// A piece some reader is waiting for or will soon reach.
@@ -95,6 +97,7 @@ impl Stream {
             file: None,
             failed: false,
             asked: false,
+            timing: Some(0),
             opts,
             readers: Vec::new(),
             opened: Opened::Nobody,

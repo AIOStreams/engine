@@ -2,6 +2,7 @@ mod action;
 pub mod bencode;
 mod bitfield;
 mod config;
+mod container;
 mod ctx;
 mod discovery;
 mod error;

@@ -190,7 +190,7 @@ Connections open over TCP. A peer that closes on a plaintext handshake is retrie
 
 ### What gets fetched
 
-The scheduler works from where readers are, most pressing first: the newest reader's next few seconds, the file's end until it has been fetched once (players read an index there), other readers' next seconds, then read-ahead at the stream's bitrate. Urgent blocks go to the peer that would deliver them first among those with a proven rate. A block a reader will reach before its peer can deliver it is also asked of a peer that would deliver it clearly sooner.
+The scheduler works from where readers are, most pressing first: the newest reader's next few seconds, the file's end until it has been fetched once (players read an index there), other readers' next seconds, then read-ahead at the stream's bitrate: the file's size over the duration its Matroska or MP4 header holds, else the one given. Urgent blocks go to the peer that would deliver them first among those with a proven rate. A block a reader will reach before its peer can deliver it is also asked of a peer that would deliver it clearly sooner.
 
 Every piece is verified before a reader sees it (SHA-1 for v1, merkle trees for v2, with v2 piece layers fetched from peers when a magnet lacks them). A piece that fails its hash bans the peers whose blocks were wrong, and a reader that was already given bad bytes is told to load the stream again.
 

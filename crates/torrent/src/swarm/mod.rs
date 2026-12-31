@@ -8,6 +8,7 @@ mod messages;
 mod metadata;
 mod peers;
 pub(crate) mod pieces;
+mod runtime;
 mod schedule;
 pub(crate) mod status;
 mod streams;
