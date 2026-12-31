@@ -52,6 +52,14 @@ impl SetKind {
         }
     }
 
+    fn solved_mut(&mut self) -> Option<&mut rarset::Solved> {
+        match self {
+            SetKind::Rar(s) => s.solved.as_mut(),
+            SetKind::Seven(s) => s.solved.as_mut(),
+            SetKind::Disc(s) => s.solved.as_mut(),
+        }
+    }
+
     pub(super) fn volumes(&self) -> &[Volume] {
         match self {
             SetKind::Rar(s) => &s.volumes,
@@ -261,7 +269,10 @@ impl Import {
                 SetKind::Seven(z) => wants.extend(z.step(&self.store, &self.keys, &sizes, &inferred, waiting)),
                 SetKind::Disc(d) => wants.extend(d.step(&self.store, &self.keys, &sizes)),
             }
-            if self.sets[s].kind.solved().is_some() && !self.sets[s].opened_nested {
+            if !self.sets[s].opened_nested
+                && let Some(solved) = self.sets[s].kind.solved_mut()
+            {
+                solved.entries.iter_mut().for_each(|e| e.unlock(&self.keys));
                 self.sets[s].opened_nested = true;
                 match &self.sets[s].kind {
                     SetKind::Disc(d) => {

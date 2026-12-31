@@ -6,6 +6,7 @@ pub mod names;
 pub mod rar;
 pub mod sevenz;
 
+use crypto::Keys;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -24,7 +25,7 @@ pub enum Stop {
     /// The bytes can't be fetched: no provider has them, or none could be asked.
     Missing(Need),
     Bad(&'static str),
-    /// Headers are encrypted and there is no password.
+    /// Headers or files are encrypted and there is no password.
     Encrypted,
     BadPassword,
 }
@@ -76,6 +77,8 @@ pub struct Entry {
     pub encrypted: bool,
     /// What decrypts a stored encrypted file, when the format allows it.
     pub crypt: Option<Crypt>,
+    /// Why the import's password can't decrypt it.
+    pub locked: Option<Reason>,
     /// Some of its bytes are in volumes that are missing or unreadable.
     pub incomplete: bool,
 }
@@ -89,6 +92,19 @@ pub enum Crypt {
     /// 7z AES-256-CBC over a folder's packed bytes; the file starts `plain_offset` into
     /// the decrypted folder.
     SevenZip { cycles: u8, salt: Vec<u8>, iv: [u8; 16], plain_offset: u64 },
+}
+
+impl Crypt {
+    /// Fails without a password, or with one the archive shows to be wrong.
+    pub(crate) fn check(&self, keys: &Keys) -> Result<(), Stop> {
+        keys.password().ok_or(Stop::Encrypted)?;
+        if let Crypt::Rar5 { kdf_log2, salt, check: Some(check), .. } = self
+            && keys.rar5(salt, *kdf_log2)?.check != *check
+        {
+            return Err(Stop::BadPassword);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +129,14 @@ impl Reason {
 }
 
 impl Entry {
+    pub(crate) fn unlock(&mut self, keys: &Keys) {
+        self.locked = match self.crypt.as_ref().map(|c| c.check(keys)) {
+            None | Some(Ok(())) => None,
+            Some(Err(Stop::BadPassword)) => Some(Reason::BadPassword),
+            Some(Err(_)) => Some(Reason::Encrypted),
+        };
+    }
+
     pub fn reason(&self) -> Option<Reason> {
         if self.incomplete {
             Some(Reason::Incomplete)
@@ -123,7 +147,7 @@ impl Entry {
         } else if self.encrypted && self.crypt.is_none() {
             Some(Reason::Encrypted)
         } else {
-            None
+            self.locked
         }
     }
 

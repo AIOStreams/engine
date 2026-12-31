@@ -2,6 +2,7 @@
 //! archives, files in archives in archives, and stored encrypted files.
 
 use crate::archive::Crypt;
+use crate::archive::crypto::Keys;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,15 @@ impl Layout {
             Layout::Slice(parent, pieces) => parent.inferred() || pieces.iter().any(|p| p.inferred),
             Layout::Decrypt(d) => d.cipher.inferred(),
             Layout::Join(parts) => parts.iter().any(Layout::inferred),
+        }
+    }
+
+    pub fn unlocks(&self, keys: &Keys) -> bool {
+        match self {
+            Layout::Pieces(_) => true,
+            Layout::Slice(parent, _) => parent.unlocks(keys),
+            Layout::Decrypt(d) => d.crypt.check(keys).is_ok() && d.cipher.unlocks(keys),
+            Layout::Join(parts) => parts.iter().all(|p| p.unlocks(keys)),
         }
     }
 

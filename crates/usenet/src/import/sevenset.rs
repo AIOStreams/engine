@@ -107,6 +107,7 @@ impl SevenSet {
                         solid: false,
                         encrypted: f.encrypted,
                         crypt: f.crypt,
+                        locked: None,
                         incomplete: false,
                     })
                     .collect();

@@ -123,6 +123,7 @@ impl Releases {
         }
         let record: Record = serde_json::from_slice(&record)?;
         Ok(Some(match Release::restore(nzb, record.saved) {
+            Ok(release) if record.listing.locked(release.keys()) => Kept::Nzb(release.nzb, head.saved.password),
             Ok(release) => Kept::Ready(Box::new(Added {
                 hash,
                 listing: record.listing,

@@ -5,6 +5,7 @@ use super::grouping::SetKind;
 use super::rarset::Failure;
 use super::{DEAD_MIN, MAGIC_BYTES};
 use super::{Import, Want};
+use crate::archive::crypto::Keys;
 use crate::archive::names;
 use crate::archive::{Entry, Reason, Stop};
 use crate::read::{Check, Expect};
@@ -76,6 +77,10 @@ impl Listing {
             }
         }
         out
+    }
+
+    pub fn locked(&self, keys: &Keys) -> bool {
+        self.files.iter().flat_map(|f| &f.inner).filter_map(|i| i.layout.as_ref()).any(|l| !l.unlocks(keys))
     }
 }
 

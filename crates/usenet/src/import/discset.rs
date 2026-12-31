@@ -133,6 +133,7 @@ impl DiscSet {
             solid: false,
             encrypted: false,
             crypt: None,
+            locked: None,
             incomplete: false,
         }
     }

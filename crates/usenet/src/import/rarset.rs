@@ -618,6 +618,7 @@ fn entry(b: &Block, v: usize) -> Entry {
         solid: b.solid,
         encrypted: b.encrypted,
         crypt: if b.encrypted && b.stored { b.crypt.clone() } else { None },
+        locked: None,
         incomplete: b.continues,
     }
 }
