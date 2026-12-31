@@ -65,6 +65,7 @@ impl Health {
                 self.zeroed.add(file, segment, 1);
                 Vec::new()
             }
+            Event::Moved { .. } => Vec::new(),
             Event::Hole { file, segment, kind, failed, .. } => {
                 self.played = true;
                 self.verdict = match failed {
@@ -120,8 +121,9 @@ pub(super) fn standing(release: ContentHash, h: &Health) -> Value {
     json!({ "type": "usenet", "release": release.to_string(), "damage": damage(h, None) })
 }
 
-/// Gathers what the engine reports about each release, keeping missing articles with it,
-/// queueing repairs, and telling the parent when a release's standing changes.
+/// Gathers what the engine reports about each release, keeping missing articles and moved
+/// volumes with it, queueing repairs, and telling the parent when a release's standing
+/// changes.
 pub(super) struct Watcher {
     pub(super) releases: Releases,
     pub(super) health: Healths,
@@ -136,6 +138,12 @@ impl Watcher {
         for event in events {
             let release = match &event {
                 Event::Hole { release, .. } | Event::Census { release, .. } | Event::Zeroed { release, .. } => *release,
+                Event::Moved { release, moves } => {
+                    if let Some(engine) = self.engine.upgrade() {
+                        engine.keep_moves(*release, moves);
+                    }
+                    continue;
+                }
             };
             let mut all = self.health.lock().unwrap();
             let h = all.entry(release).or_default();

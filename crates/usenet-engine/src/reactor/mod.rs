@@ -24,7 +24,7 @@ use usenet::census::{self, Census, Judgement, Snapshot, Trust};
 use usenet::fetch::{self, Action, Ask, FetchError, FetchId, Priority, Probed, Request, Session, Stored};
 use usenet::filetype::{self, Category};
 use usenet::holes::{Damage, Kind, Lost, Runs, Verdict};
-use usenet::layout::Layout;
+use usenet::layout::{Layout, Moves};
 use usenet::nzb::{ContentHash, Nzb};
 use usenet::read::{Check, Part, Read, Reader, Release};
 
@@ -109,6 +109,8 @@ pub enum Event {
     Census { id: u64, release: ContentHash, snapshot: Snapshot, judgement: Judgement },
     /// An article a player read decoded to all zeros.
     Zeroed { release: ContentHash, file: u32, segment: u32 },
+    /// Volumes found posted under each other's numbers: all the release's moves so far.
+    Moved { release: ContentHash, moves: Moves },
 }
 
 /// A read's answer, with the file's padded ranges as they stand.

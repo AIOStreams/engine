@@ -19,7 +19,7 @@ use crate::article::{Article, Keep};
 use crate::fetch::FetchError;
 use crate::filetype::FileType;
 use crate::holes::Runs;
-use crate::layout::Layout;
+use crate::layout::{Layout, Moves};
 use crate::nzb::Nzb;
 use crate::par2::Index;
 use crate::read::Release;
@@ -200,6 +200,7 @@ impl Import {
             keys: self.keys,
             files,
             holes: holes.runs().to_vec(),
+            moves: Moves::default(),
         }
     }
 

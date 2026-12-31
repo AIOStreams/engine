@@ -36,6 +36,39 @@ pub struct Decrypt {
     pub size: u64,
 }
 
+/// Posted files read in place of others: each pair's second wherever a layout reads its
+/// first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moves(Vec<(u32, u32)>);
+
+impl Moves {
+    pub fn new(pairs: impl IntoIterator<Item = (u32, u32)>) -> Moves {
+        let mut pairs: Vec<(u32, u32)> = pairs.into_iter().filter(|(from, to)| from != to).collect();
+        pairs.sort_unstable();
+        Moves(pairs)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn to(&self, file: u32) -> u32 {
+        self.0.binary_search_by_key(&file, |&(from, _)| from).map_or(file, |i| self.0[i].1)
+    }
+
+    /// These, then `next` over the files they read.
+    pub fn then(&mut self, next: &Moves) {
+        let mine: Vec<(u32, u32)> = self.0.iter().map(|&(from, to)| (from, next.to(to))).collect();
+        let theirs = next.0.iter().copied().filter(|&(from, _)| self.to(from) == from);
+        let all: Vec<(u32, u32)> = mine.into_iter().chain(theirs).collect();
+        *self = Moves::new(all);
+    }
+}
+
 impl Layout {
     pub fn posted(file: u32, size: u64) -> Layout {
         Layout::Pieces(vec![Piece {
@@ -91,6 +124,15 @@ impl Layout {
             Layout::Slice(parent, pieces) => parent.inferred() || pieces.iter().any(|p| p.inferred),
             Layout::Decrypt(d) => d.cipher.inferred(),
             Layout::Join(parts) => parts.iter().any(Layout::inferred),
+        }
+    }
+
+    pub fn move_files(&mut self, moves: &Moves) {
+        match self {
+            Layout::Pieces(pieces) => pieces.iter_mut().for_each(|p| p.file = moves.to(p.file)),
+            Layout::Decrypt(d) => d.cipher.move_files(moves),
+            Layout::Slice(parent, _) => parent.move_files(moves),
+            Layout::Join(parts) => parts.iter_mut().for_each(|part| part.move_files(moves)),
         }
     }
 

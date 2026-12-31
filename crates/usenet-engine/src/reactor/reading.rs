@@ -95,8 +95,26 @@ impl Reactor {
                 self.session.hurry(fetch);
             }
             if !padded || open.waiting.is_none() {
-                return;
+                break;
             }
+        }
+        if let Some(moves) = self.readers.get_mut(&id).and_then(|open| open.reader.take_moves()) {
+            self.move_volumes(id, &moves, now);
+        }
+    }
+
+    fn move_volumes(&mut self, id: u64, moves: &Moves, now: Time) {
+        let Some(release) = self.readers.get(&id).map(|open| open.release) else { return };
+        let Some(r) = self.releases.get_mut(&release) else { return };
+        r.moves.then(moves);
+        log::info!("release {}: {} volumes posted under other volumes' numbers", r.nzb.hash, moves.len());
+        let _ = self.events.send(Event::Moved { release: r.nzb.hash, moves: r.moves.clone() });
+        let others: Vec<u64> = self.readers.iter().filter(|&(&other, open)| other != id && open.release == release).map(|(&other, _)| other).collect();
+        for other in others {
+            if let Some(open) = self.readers.get_mut(&other) {
+                open.reader.move_volumes(moves);
+            }
+            self.pump(other, now);
         }
     }
 

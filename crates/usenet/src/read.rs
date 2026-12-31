@@ -8,7 +8,7 @@ use crate::archive::rar::{self, Walk};
 use crate::archive::{Crypt, Stop};
 use crate::article::{Article, Keep};
 use crate::fetch::{FetchError, Priority, Request};
-use crate::layout::{Layout, overlaps};
+use crate::layout::{Layout, Moves, overlaps};
 use crate::nzb::Nzb;
 use crate::holes::{Kind, Lost, Run};
 use crate::store::{Byte, Grid, Posted, Store, View, ZEROS, view_span};
@@ -17,6 +17,7 @@ use crate::ids::{IdMap, IdSet};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::task::Poll;
 
 /// Articles fetched ahead before the player has taken any bytes.
 const FLOOR: u64 = 4;
@@ -24,6 +25,7 @@ const FLOOR: u64 = 4;
 const RAMP: u64 = 4;
 /// A volume's start that shows its first block.
 const HEAD: u64 = 64 << 10;
+const MISPLACED: Stop = Stop::Bad("a volume isn't laid out as the import placed it");
 
 /// Bytes the import placed by the geometry of the volumes around them rather than read
 /// from their own volume: none is served before that volume's head shows them there.
@@ -62,6 +64,8 @@ pub struct Release {
     pub(crate) files: Vec<Posted>,
     /// Articles found missing on every provider.
     pub holes: Vec<Run>,
+    /// Volumes found posted under each other's numbers, over the files the import placed.
+    pub moves: Moves,
 }
 
 /// What a release's files need besides its NZB, kept between runs.
@@ -71,6 +75,8 @@ pub struct Saved {
     grids: Vec<Grid>,
     #[serde(default)]
     pub holes: Vec<Run>,
+    #[serde(default)]
+    pub moves: Moves,
 }
 
 impl Release {
@@ -129,6 +135,7 @@ impl Release {
             password: self.keys.password().map(str::to_string),
             grids: self.files.iter().map(Posted::saved).collect(),
             holes: self.holes.clone(),
+            moves: self.moves.clone(),
         }
     }
 
@@ -144,6 +151,7 @@ impl Release {
             keys: Keys::new(saved.password.as_deref()),
             files,
             holes: saved.holes,
+            moves: saved.moves,
             nzb,
         })
     }
@@ -208,6 +216,10 @@ pub struct Reader {
     checks: Vec<Check>,
     passed: Vec<bool>,
     guards: Vec<Guard>,
+    /// The checks of a misplaced volume's cycle so far, each slot's head naming the next.
+    cycle: Option<Vec<usize>>,
+    unplaced: IdSet<usize>,
+    moved: Option<Moves>,
     /// Lost articles waiting for the owner to pad or give up on.
     lost: Vec<Lost>,
     /// Articles that timed out everywhere once, with the count of articles received then.
@@ -216,7 +228,10 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(release: &Release, layout: Layout, checks: Vec<Check>, window: u32) -> Reader {
+    pub fn new(release: &Release, mut layout: Layout, mut checks: Vec<Check>, window: u32) -> Reader {
+        if !release.moves.is_empty() {
+            move_files(&mut layout, &mut checks, &release.moves);
+        }
         let store = Store {
             files: release.files.iter().map(Posted::grid).collect(),
         };
@@ -238,6 +253,9 @@ impl Reader {
             passed: vec![false; checks.len()],
             checks,
             guards,
+            cycle: None,
+            unplaced: IdSet::default(),
+            moved: None,
             size: layout.size(),
             end: layout.size(),
             layout,
@@ -265,6 +283,17 @@ impl Reader {
         for (mine, theirs) in self.passed.iter_mut().zip(passed) {
             *mine |= *theirs;
         }
+    }
+
+    /// Moves it found, over the files it read then.
+    pub fn take_moves(&mut self) -> Option<Moves> {
+        self.moved.take()
+    }
+
+    pub fn move_volumes(&mut self, moves: &Moves) {
+        move_files(&mut self.layout, &mut self.checks, moves);
+        self.cycle = None;
+        self.unplaced.clear();
     }
 
     /// Ends the request at `end`, so nothing past it is fetched.
@@ -304,21 +333,26 @@ impl Reader {
             self.cancelled.extend(std::mem::take(&mut self.in_flight));
             return Read::End;
         }
+        self.follow(keys);
         let mut limit = self.end;
+        let ahead = self.pos + self.horizon();
         for g in 0..self.guards.len() {
             let Guard { start, end, check } = self.guards[g];
             if self.passed[check] || end <= self.pos {
                 continue;
             }
-            if start > self.pos {
-                limit = limit.min(start);
-                continue;
+            let here = start <= self.pos;
+            // Made once the read-ahead brings its head, so a misplaced volume moves before the
+            // read reaches it.
+            if here || start < ahead {
+                match self.vouch(check, keys) {
+                    Poll::Ready(Ok(())) => continue,
+                    Poll::Ready(Err(stop)) if here => return Read::Failed(stop),
+                    Poll::Pending if here => return Read::Pending,
+                    _ => {}
+                }
             }
-            match verify(&self.store, &self.checks[check], keys) {
-                Ok(()) => self.passed[check] = true,
-                Err(Stop::Need(_)) => return Read::Pending,
-                Err(stop) => return Read::Failed(stop),
-            }
+            limit = limit.min(start);
         }
         match self.store.view(&self.layout, self.pos, max.min(limit - self.pos), keys) {
             Ok(chunks) => {
@@ -505,6 +539,8 @@ impl Reader {
     fn seek(&mut self, offset: u64) {
         self.pos = offset;
         self.consumed = 0;
+        // Its heads are fetched only while the check it started from is in view.
+        self.cycle = None;
         let first: IdSet<Part> = self.plan(FLOOR * self.article).into_iter().collect();
         let stale: Vec<Part> = self.in_flight.iter().filter(|p| !first.contains(p)).copied().collect();
         for part in stale {
@@ -551,6 +587,9 @@ impl Reader {
         for g in &self.guards {
             if !self.passed[g.check] && g.start < self.pos + span && g.end > self.pos {
                 posted_runs(&self.checks[g.check].volume, 0, HEAD, &mut runs);
+                if let Some(&next) = self.cycle.as_ref().filter(|c| c[0] == g.check).and_then(|c| c.last()) {
+                    posted_runs(&self.checks[next].volume, 0, HEAD, &mut runs);
+                }
             }
         }
         posted_runs(&self.layout, self.pos, span, &mut runs);
@@ -582,15 +621,113 @@ impl Reader {
         }
         out
     }
+
+    fn vouch(&mut self, check: usize, keys: &Keys) -> Poll<Result<(), Stop>> {
+        if self.unplaced.contains(&check) {
+            return Poll::Ready(Err(MISPLACED));
+        }
+        if self.cycle.as_ref().is_some_and(|c| c.contains(&check)) {
+            return Poll::Pending;
+        }
+        match verify(&self.store, &self.checks[check], keys) {
+            Ok(Shown::Placed) => {
+                self.passed[check] = true;
+                Poll::Ready(Ok(()))
+            }
+            Ok(Shown::Volume(number)) if self.cycle.is_none() => {
+                let next = whole_file(&self.checks[check].volume).and(self.slot(&self.checks[check].expect.name, number));
+                match next {
+                    Some(next) => {
+                        self.cycle = Some(vec![check, next]);
+                        Poll::Pending
+                    }
+                    None => {
+                        self.unplaced.insert(check);
+                        Poll::Ready(Err(MISPLACED))
+                    }
+                }
+            }
+            Ok(Shown::Volume(_)) | Err(Stop::Need(_)) => Poll::Pending,
+            Err(stop) => Poll::Ready(Err(stop)),
+        }
+    }
+
+    /// A head naming the first slot closes the cycle: each slot's file moves to the slot its
+    /// head names.
+    fn follow(&mut self, keys: &Keys) {
+        let Some(mut cycle) = self.cycle.take() else { return };
+        let (first, last) = (cycle[0], cycle[cycle.len() - 1]);
+        let number = match verify(&self.store, &self.checks[last], keys) {
+            Ok(Shown::Volume(number)) => number,
+            Err(Stop::Need(_)) => {
+                self.cycle = Some(cycle);
+                return;
+            }
+            // Two volumes with one number, or a head that isn't the file's.
+            _ => {
+                self.unplaced.insert(first);
+                return;
+            }
+        };
+        if Some(number) == self.checks[first].expect.number {
+            let files: Vec<u32> = cycle.iter().filter_map(|&c| whole_file(&self.checks[c].volume)).collect();
+            let moves = Moves::new((0..files.len()).map(|i| (files[(i + 1) % files.len()], files[i])));
+            self.move_volumes(&moves);
+            match &mut self.moved {
+                Some(moved) => moved.then(&moves),
+                None => self.moved = Some(moves),
+            }
+            return;
+        }
+        match self.slot(&self.checks[first].expect.name, number) {
+            Some(slot) if !cycle.contains(&slot) => {
+                cycle.push(slot);
+                self.cycle = Some(cycle);
+            }
+            _ => {
+                self.unplaced.insert(first);
+            }
+        }
+    }
+
+    fn slot(&self, name: &str, number: u32) -> Option<usize> {
+        self.checks
+            .iter()
+            .position(|c| c.expect.number == Some(number) && c.expect.name == name && whole_file(&c.volume).is_some())
+    }
 }
 
-/// Whether a checked volume's head shows the block where the import placed it.
-fn verify(store: &Store, check: &Check, keys: &Keys) -> Result<(), Stop> {
+enum Shown {
+    Placed,
+    Volume(u32),
+}
+
+/// What a checked volume's head shows: the block where the import placed it, or the file's
+/// block of the volume with another RAR 5 number.
+fn verify(store: &Store, check: &Check, keys: &Keys) -> Result<Shown, Stop> {
     let head = rar::head(&View { store, layout: &check.volume, keys }, Walk::First, keys)?;
     let e = &check.expect;
-    let fits = head.blocks.first().is_some_and(|b| b.continued && b.name == e.name && b.data == e.data && b.len == e.len)
-        && e.number.is_none_or(|n| head.number == Some(n));
-    if fits { Ok(()) } else { Err(Stop::Bad("a volume isn't laid out as the import placed it")) }
+    let block = head.blocks.first().filter(|b| b.continued && b.name == e.name).ok_or(MISPLACED)?;
+    match (e.number, head.number) {
+        (Some(want), Some(number)) if number != want => Ok(Shown::Volume(number)),
+        (want, number) if block.data == e.data && block.len == e.len && want.is_none_or(|w| number == Some(w)) => Ok(Shown::Placed),
+        _ => Err(MISPLACED),
+    }
+}
+
+fn whole_file(volume: &Layout) -> Option<u32> {
+    match volume {
+        Layout::Pieces(pieces) if pieces.len() == 1 && pieces[0].offset == 0 => Some(pieces[0].file),
+        _ => None,
+    }
+}
+
+fn move_files(layout: &mut Layout, checks: &mut [Check], moves: &Moves) {
+    layout.move_files(moves);
+    for c in checks {
+        c.covers.move_files(moves);
+        c.volume.move_files(moves);
+    }
 }
 
 /// Where each check's posted bytes sit in the file: over its posted runs, or over a
