@@ -77,7 +77,7 @@ pub struct Import {
     /// Each posted file's name, and whether it is settled.
     names: Vec<Option<String>>,
     settled: Vec<bool>,
-    /// The subjects number volumes wrongly; names come from the posts.
+    /// The subjects' volume suffixes were rewritten; names come from the posts.
     distrust: bool,
     par2_file: Option<u32>,
     par2: Option<Option<Index>>,
@@ -241,7 +241,7 @@ impl Import {
             let mut wants = Vec::new();
             self.step_names(&mut wants);
             self.step_par2(&mut wants);
-            if !self.distrust && self.subjects_misnumber() {
+            if !self.distrust && self.subjects_rewritten() {
                 self.distrust_subjects();
             }
             if !self.grouped && self.settled.iter().all(|&s| s) {

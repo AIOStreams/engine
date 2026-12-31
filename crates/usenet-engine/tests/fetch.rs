@@ -1,13 +1,17 @@
 //! The fetch path end to end against scripted servers: TLS, sign-in, pipelining, failover
-//! and the faults providers show.
+//! and the faults providers show; and importing and reading a set posted under rewritten
+//! subjects.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use stream::Source;
 use usenet_engine::usenet::article::Keep;
 use usenet_engine::usenet::fetch::{self, FetchError, Priority, ProviderConfig, Request};
+use usenet_engine::usenet::import::Discs;
 use usenet_engine::usenet::nzb::Nzb;
-use usenet_engine::{Engine, Error, Options};
+use usenet_engine::usenet::yenc::crc32;
+use usenet_engine::{Engine, Error, Options, files};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -29,32 +33,73 @@ impl Drop for Scratch {
     }
 }
 
-/// Posts `size` random bytes in 64 KiB articles; returns the NZB and the bytes.
-fn post(dir: &Path, size: usize) -> (Nzb, Vec<u8>) {
+fn random(size: usize) -> Vec<u8> {
     let mut x = 0x2545_f491_4f6c_dd1du64;
-    let data: Vec<u8> = (0..size)
+    (0..size)
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             x as u8
         })
-        .collect();
-    let file = dir.join("film.mkv");
-    std::fs::write(&file, &data).unwrap();
+        .collect()
+}
+
+/// Posts files in 64 KiB articles; returns the NZB's text.
+fn post_files(dir: &Path, files: &[(String, Vec<u8>)]) -> String {
     let nzb = dir.join("film.nzb");
     let store = dir.join("store");
-    let args = [
-        file.to_str().unwrap(),
-        "--store",
-        store.to_str().unwrap(),
-        "--nzb",
-        nzb.to_str().unwrap(),
-        "--part",
-        "64K",
-    ];
+    let paths: Vec<PathBuf> = files.iter().map(|(name, _)| dir.join(name)).collect();
+    for (path, (_, data)) in paths.iter().zip(files) {
+        std::fs::write(path, data).unwrap();
+    }
+    let mut args: Vec<&str> = paths.iter().map(|p| p.to_str().unwrap()).collect();
+    args.extend(["--store", store.to_str().unwrap(), "--nzb", nzb.to_str().unwrap(), "--part", "64K"]);
     nntp_server::post::run(&nntp_server::Args::parse(&args).unwrap()).unwrap();
-    (Nzb::parse(&std::fs::read(nzb).unwrap()).unwrap(), data)
+    std::fs::read_to_string(nzb).unwrap()
+}
+
+/// Posts `size` random bytes in 64 KiB articles; returns the NZB and the bytes.
+fn post(dir: &Path, size: usize) -> (Nzb, Vec<u8>) {
+    let data = random(size);
+    let nzb = post_files(dir, &[("film.mkv".into(), data.clone())]);
+    (Nzb::parse(nzb.as_bytes()).unwrap(), data)
+}
+
+/// A RAR 5 number: seven bits a byte, padded to `width` bytes.
+fn vint(n: usize, width: usize) -> Vec<u8> {
+    (0..width)
+        .map(|i| (n >> (7 * i)) as u8 & 0x7f | if i + 1 < width { 0x80 } else { 0 })
+        .collect()
+}
+
+/// A RAR 5 header: its CRC, its size and its fields.
+fn rar5_header(fields: &[u8]) -> Vec<u8> {
+    let sized = [vint(fields.len(), 1), fields.to_vec()].concat();
+    [crc32(&sized, 0).to_le_bytes().to_vec(), sized].concat()
+}
+
+/// `data` stored as `film.mkv` in RAR 5 volumes `film.part1.rar`..., each holding `len`
+/// bytes of it.
+fn rar5_volumes(data: &[u8], len: usize) -> Vec<(String, Vec<u8>)> {
+    let last = data.len().div_ceil(len) - 1;
+    let volume = |(i, chunk): (usize, &[u8])| {
+        let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+        // Every volume but the first states its ordinal.
+        out.extend(rar5_header(&if i == 0 { vec![1, 0, 1] } else { vec![1, 0, 3, i as u8] }));
+        let split = if i > 0 { 0x08 } else { 0 } | if i < last { 0x10 } else { 0 };
+        let mut file = vec![2, 0x02 | split];
+        file.extend(vint(chunk.len(), 4));
+        file.push(0);
+        file.extend(vint(data.len(), 4));
+        file.extend([0, 0, 1, 8]);
+        file.extend(b"film.mkv");
+        out.extend(rar5_header(&file));
+        out.extend(chunk);
+        out.extend(rar5_header(&[5, 0, (i < last) as u8]));
+        (format!("film.part{}.rar", i + 1), out)
+    };
+    data.chunks(len).enumerate().map(volume).collect()
 }
 
 fn serve(dir: &Path, flags: &[&str]) -> SocketAddr {
@@ -227,4 +272,49 @@ fn missing_is_definitive_only_when_every_provider_said_so() {
         Err(Error::Fetch(FetchError::Missing { everywhere: true })) => {}
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn orders_volumes_by_their_posts_when_subjects_were_rewritten() {
+    let scratch = Scratch::new("rewritten");
+    let mut data = random(9 * (150 << 10));
+    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let posted = post_files(&scratch.0, &rar5_volumes(&data, 150 << 10));
+    // Padded anew, with two volumes swapped that the import doesn't sample.
+    let rewritten = (1..=9).fold(posted.clone(), |nzb, n| {
+        let to = match n {
+            3 => 7,
+            7 => 3,
+            n => n,
+        };
+        nzb.replace(&format!("film.part{n}.rar"), &format!("film.part{to:03}.rar"))
+    });
+    let engine = Engine::start(
+        vec![provider("only", serve(&scratch.0, &[]), 4)],
+        options(fetch::Options::default()),
+    )
+    .unwrap();
+    let import = |nzb: &str| {
+        let (imported, release) = engine
+            .import_release(Nzb::parse(nzb.as_bytes()).unwrap(), None, Discs::default())
+            .unwrap();
+        let release = engine.open(release);
+        let file = files::named(&imported.listing, &release, None).unwrap().expect("a playable file");
+        let stream = release.stream(file.name, file.layout, file.checks);
+        let mut reader = stream.open().unwrap();
+        let mut out = Vec::new();
+        while out.len() < data.len() {
+            let read = reader.read(out.len() as u64, data.len() - out.len(), &mut |b| {
+                out.extend_from_slice(b);
+                Ok(())
+            });
+            assert!(read.unwrap() > 0, "the stream ended early");
+        }
+        assert!(out == data, "bytes differ from the archived file");
+        imported.articles
+    };
+
+    // Subjects that repeat the posts' names are taken at their word, from a few volumes.
+    assert!(import(&posted) < 9);
+    import(&rewritten);
 }

@@ -102,18 +102,17 @@ fn unique_by_length(index: &Index, length: u64) -> Option<&par2::Description> {
 }
 
 impl Import {
-    /// Whether a subject numbers a volume differently from the yEnc header of an article
-    /// fetched from it: the subjects were rewritten, and their order can't be trusted.
-    pub(super) fn subjects_misnumber(&self) -> bool {
-        let number = |name: &str| {
-            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-            names::rar_volume(name).or_else(|| names::sevenzip_volume(name))
-        };
+    /// Whether a subject ends in another volume suffix than the yEnc header of an article
+    /// fetched from it: the subjects were rewritten, and their order can't be trusted. The
+    /// same number spelled another way (`.part031.rar` for `.part31.rar`) shows it too, as
+    /// the volumes numbered wrongly may be ones the import doesn't read.
+    pub(super) fn subjects_rewritten(&self) -> bool {
+        let suffix = |name: &str| names::base_name(name).map(|(base, _)| name[base.len()..].to_ascii_lowercase());
         (0..self.names.len()).any(|i| {
             let (Some(subject), Some(yenc)) = (self.nzb.files[i].name.as_deref(), self.store.files[i].yenc_name.as_deref()) else {
                 return false;
             };
-            matches!((number(subject), number(yenc)), (Some(a), Some(b)) if a != b)
+            matches!((suffix(subject), suffix(yenc)), (Some(a), Some(b)) if a != b)
         })
     }
 
